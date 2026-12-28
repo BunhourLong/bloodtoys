@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  macos:
+    name: macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood 0.0.25
+        env:
+          ARCHIVE: blood-0.0.25-macos-arm64.tar.gz
+          SHA256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+        run: |
+          set -euo pipefail
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/$ARCHIVE" "$url"
+          echo "$SHA256  $RUNNER_TEMP/$ARCHIVE" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP/blood"
+          test -x "$RUNNER_TEMP/blood/blood"
+          test -s "$RUNNER_TEMP/blood/std-store/sysroot.k2"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Check, lint, and test
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check --frozen
+          blood lint
+          blood test
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Locate MSVC and Windows SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw 'No Visual Studio installation with VC.Tools.x86.x64 found.' }
+          $devShellDll = Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
+          Import-Module $devShellDll
+          $before = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in ($env:PATH -split ';')) { if ($p) { [void]$before.Add($p) } }
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $before.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @('INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir')) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          Write-Host "Entered VsDevShell amd64: $vsPath (SDK $($env:WindowsSDKVersion))"
+
+      - name: Ensure LLVM (clang.exe and lld-link.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Find-LlvmBin {
+            $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+            $lld = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+            if ($clang -and $lld) { return (Split-Path -Parent $clang.Source) }
+            foreach ($dir in @('C:\Program Files\LLVM\bin', 'C:\Program Files (x86)\LLVM\bin')) {
+              if ((Test-Path -LiteralPath (Join-Path $dir 'clang.exe')) -and (Test-Path -LiteralPath (Join-Path $dir 'lld-link.exe'))) {
+                return $dir
+              }
+            }
+            return $null
+          }
+          $llvmBin = Find-LlvmBin
+          if (-not $llvmBin) {
+            Write-Host 'LLVM not found; installing with Chocolatey...'
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install llvm failed ($LASTEXITCODE)" }
+            $llvmBin = Find-LlvmBin
+          }
+          if (-not $llvmBin) { throw 'clang.exe and lld-link.exe not found' }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "LLVM bin: $llvmBin"
+
+      - name: Install Blood 0.0.25
+        shell: pwsh
+        env:
+          ARCHIVE: blood-0.0.25-windows-x86_64.zip
+          SHA256: 5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/$($env:ARCHIVE)"
+          $zip = Join-Path $env:RUNNER_TEMP $env:ARCHIVE
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "Blood download failed ($LASTEXITCODE)" }
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:SHA256.ToLowerInvariant()) {
+            throw "Blood SHA-256 mismatch: expected $($env:SHA256), got $actual"
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'blood'
+          if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $exe = Get-ChildItem -LiteralPath $dir -Filter 'blood.exe' -Recurse -File | Select-Object -First 1
+          if (-not $exe) { throw 'blood.exe not found in the Blood archive' }
+          $bin = $exe.DirectoryName
+          $stdStore = Join-Path $dir 'share\blood\std-store'
+          if (-not (Test-Path -LiteralPath (Join-Path $stdStore 'sysroot.k2'))) {
+            throw 'std-store missing from the installed Blood layout'
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Blood bin: $bin"
+
+      - name: Check, lint, test, and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          clang --version
+          if ($LASTEXITCODE -ne 0) { throw "clang --version failed ($LASTEXITCODE)" }
+          lld-link --version
+          if ($LASTEXITCODE -ne 0) { throw "lld-link --version failed ($LASTEXITCODE)" }
+          blood --version
+          if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
+          blood check --frozen
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
+          blood lint
+          if ($LASTEXITCODE -ne 0) { throw "blood lint failed ($LASTEXITCODE)" }
+          blood test
+          if ($LASTEXITCODE -ne 0) { throw "blood test failed ($LASTEXITCODE)" }
+          blood build bloodtoys.main -o BloodToys.exe
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+
+      - name: Run BloodToys.exe selftest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path (Get-Location) 'BloodToys.exe'
+          $proc = Start-Process -FilePath $exe -ArgumentList '--selftest', '--report', 'selftest.txt' -WorkingDirectory (Get-Location) -Wait -PassThru
+          Write-Host "BloodToys.exe --selftest exit code: $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) { throw "BloodToys.exe --selftest exited $($proc.ExitCode)" }
+          if (-not (Test-Path -LiteralPath 'selftest.txt')) { throw 'selftest.txt was not written' }
+          Get-Content -LiteralPath 'selftest.txt'
+          if (-not (Select-String -LiteralPath 'selftest.txt' -SimpleMatch 'selftest: ok' -Quiet)) {
+            throw "selftest.txt does not contain 'selftest: ok'"
+          }
+
+      - name: Upload BloodToys.exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodtoys-windows-x64
+          path: BloodToys.exe
