@@ -1,6 +1,7 @@
 # Task configuration
 
 - Plan and next task: `plan/PLAN.md` (`Next:` line and queue table) — `plan/` is local-only and gitignored, never committed or pushed
+- Never select `plan/tasks/MANUAL-*.md`: these files are manual only. Loops, "next task" and subagents skip them; run one only when the user names it in the current chat. The model written in that file applies to it, not the table below.
 - Notes: the `## Notes` section of the task file being worked on
 - Gates: created by task 01 — `blood check`, `blood lint`, `blood test` locally (macOS, host-independent tests) and the GitHub Actions `ci` workflow on `windows-latest` (check, lint, test, build `BloodToys.exe`, run `--selftest`); until 01 is done there is no project gate
 - Focused test: `blood test -k TEXT` or `blood test SYMBOL`
