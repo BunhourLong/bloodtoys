@@ -1,0 +1,254 @@
+namespace bloodtoys
+
+/// Window key for the launcher panel.
+@derive(Copy, Eq, Show)
+pub struct PanelWin {}
+
+/// Runtime configuration for one panel process.
+@derive(Copy, Eq, Show)
+pub struct PanelRunConfig {
+    pub start_visible: bool = false
+    pub use_hotkey: bool = false
+    pub exit_on_hide: bool = false
+}
+
+/// App state owned by the Runner loop.
+pub struct PanelAppState {
+    pub panel: PanelState = PanelState {}
+    pub trace: ShowTrace = ShowTrace {}
+    pub origin_x: f32 = 0.0
+    pub origin_y: f32 = 0.0
+    pub focused: bool = false
+    pub host: u64 = 0u64
+    pub config: PanelRunConfig = PanelRunConfig {}
+}
+
+/// Declarative window shell. Windows: borderless topmost FloatingPanel, activating so it takes
+/// keyboard focus, 680x420 logical (scaled by the host for the monitor DPI), positioned from the
+/// app state, hidden via ClosePolicy.Hide. Non-Windows local demo: pkg/ui 0.0.25's macOS
+/// FloatingPanel did not reveal after deferred reveal, so the demo opens a Standard window.
+pub fn shell_app(s: PanelAppState, mut sh: ui.app.Shell<PanelWin, PanelMsg>) {
+    if std.os.target() is .Windows {
+        sh.window_with(PanelWin {}, "BloodToys", ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(PANEL_WIDTH, PANEL_HEIGHT)
+                origin: .Some(ui.app.Point.new(s.origin_x, s.origin_y))
+                focus: ui.PanelFocus.Activating
+                close: .Hide
+                visible: s.panel.is_shown()
+            }
+        })
+    } else {
+        sh.window_with(PanelWin {}, "BloodToys", ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(PANEL_WIDTH, PANEL_HEIGHT)
+                initial_origin: .Some(ui.app.Point.new(120.0, 120.0))
+                close: .Hide
+                visible: s.panel.is_shown()
+            }
+        })
+    }
+    // Native close requests (Alt+F4/WM_CLOSE, Cmd+W): route them through state so visibility and
+    // the next hotkey toggle stay in sync (takes precedence over ClosePolicy.Hide).
+    sh.on_close(PanelMsg.Close)
+    sh.on_change({ info => PanelMsg.FocusChanged(info.focused) })
+    if s.trace.pending {
+        // Zero/deadline-0 one-shot timer: registered at shell time, fired by Runner after this
+        // turn's draw/present pass, and delivered as FrameMarker right after the first frame.
+        sh.at("show-frame", 0u64, PanelMsg.FrameMarker)
+    }
+}
+
+/// Draws the placeholder panel for the Runner.
+pub fn draw_app(_id: PanelWin, s: PanelAppState, mut v: ui.View<PanelMsg>) {
+    draw_panel(s.panel, mut v)
+}
+
+fn place_panel(mut s: PanelAppState) needs { WinMonitors, ui.WindowHost } {
+    let o = panel_screen_origin(s.host)
+    s.origin_x = o.x
+    s.origin_y = o.y
+}
+
+/// Side effects requested by one pure panel transition.
+@derive(Copy, Eq, Show)
+pub struct PanelActions {
+    pub focus_query: bool = false
+    pub quit: bool = false
+    pub reposition: bool = false
+    pub trace_presented: bool = false
+}
+
+/// Pure panel state transition: visibility, query reset, focus/blur edge, placement request,
+/// exit-on-hide, and show-trace bookkeeping. No services; unit-tested in panel_app_tests.blood.
+pub fn apply_panel_msg(mut s: PanelAppState, move msg: PanelMsg, now_ns: u64) -> PanelActions {
+    let actions = PanelActions {}
+    match move msg {
+        PanelMsg.QueryChanged(q) => {
+            s.panel.set_query(q)
+        }
+        PanelMsg.Close => {
+            if s.panel.is_shown() {
+                s.panel.close()
+                s.panel.query = ""
+                s.focused = false
+                s.trace.pending = false
+                if s.config.exit_on_hide {
+                    actions.quit = true
+                }
+            }
+        }
+        PanelMsg.Hotkey => {
+            s.panel.toggle()
+            if s.panel.is_shown() {
+                actions.reposition = true
+                actions.focus_query = true
+                s.trace.on_hotkey(now_ns)
+            } else {
+                s.focused = false
+                s.trace.pending = false
+                s.panel.query = ""
+                if s.config.exit_on_hide {
+                    actions.quit = true
+                }
+            }
+        }
+        PanelMsg.OpenInitial => {
+            if !s.panel.is_shown() {
+                s.panel.open()
+                actions.reposition = true
+                actions.focus_query = true
+            }
+        }
+        PanelMsg.FocusQuery => {
+            actions.focus_query = true
+        }
+        PanelMsg.FocusChanged(f) => {
+            if f {
+                s.focused = true
+            } else {
+                let was = s.focused
+                s.focused = false
+                if was && s.panel.is_shown() {
+                    s.panel.blur()
+                    s.panel.query = ""
+                    s.trace.pending = false
+                    if s.config.exit_on_hide {
+                        actions.quit = true
+                    }
+                }
+            }
+        }
+        PanelMsg.FrameMarker => {
+            if s.trace.pending {
+                if s.panel.is_shown() && s.trace.on_frame_presented(now_ns) {
+                    actions.trace_presented = true
+                } else {
+                    s.trace.pending = false
+                }
+            }
+        }
+    }
+    actions
+}
+
+/// Chooses the hotkey-arrival timestamp for the show trace: the hotkey thread's WM_HOTKEY time
+/// when it is sane (nonzero and not in the future), otherwise the UI-side time.
+pub fn hotkey_arrival_time(arrival_ns: u64, now_ns: u64) -> u64 {
+    if arrival_ns != 0u64 && arrival_ns <= now_ns { arrival_ns } else { now_ns }
+}
+
+/// Applies a panel message and performs its side effects (focus, placement, trace log, quit).
+pub fn update_panel(mut s: PanelAppState, move msg: PanelMsg, mut cmds: ui.Cmds<PanelMsg>, arrival: std.sync.Shared<std.sync.Atomic<u64>>) needs { WinMonitors, ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    let now_ns = std.perf.now_ns()
+    let arrival_ns = arrival.with { a => a.swap(0u64, .AcqRel) }
+    let actions = apply_panel_msg(mut s, move msg, hotkey_arrival_time(arrival_ns, now_ns))
+    if actions.reposition {
+        place_panel(mut s)
+    }
+    if actions.focus_query {
+        cmds.focus(query_id())
+    }
+    if actions.trace_presented && trace_enabled() {
+        log(s.trace.log_line())
+    }
+    if actions.quit {
+        cmds.quit()
+    }
+}
+
+fn trace_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODTOYS_TRACE") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+fn run_ui_loop(mut runner: ui.app.Runner<PanelWin, PanelMsg>, mut state: PanelAppState, arrival: std.sync.Shared<std.sync.Atomic<u64>>) -> u8 needs { ui.WindowHost, WinMonitors, std.sys.Env, std.sys.Fs } {
+    while runner.next(mut state, shell_app, draw_app, { mut s, move msg, mut cmds => update_panel(mut s, move msg, mut cmds, arrival) }) {}
+    0u8
+}
+
+/// Runs the panel app: opens/pre-warms the hidden window, registers Alt+Space on a dedicated
+/// thread (Windows, unless `--panel-demo`), optionally shows the panel immediately, and loops
+/// until exit. Returns 0 cleanly, 2 if the window could not open, 3 if the hotkey was unavailable
+/// (taken or timed out) on a normal hidden start.
+pub fn run_panel(config: PanelRunConfig) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox
+} {
+    let windows = std.os.target() is .Windows
+    let exit_on_hide = config.exit_on_hide || (!windows && config.start_visible)
+    let cfg = PanelRunConfig { start_visible: config.start_visible, use_hotkey: config.use_hotkey, exit_on_hide: exit_on_hide }
+    let state = PanelAppState { config: cfg }
+    let status = std.sync.Shared.new_atomic<u32>(0u32)
+    let tid = std.sync.Shared.new_atomic<u32>(0u32)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let arrival = std.sync.Shared.new_atomic<u64>(0u64)
+    let code: u8 = 0u8
+    scope(max_concurrency = 2) {
+        let runner = ui.app.Runner.open<PanelWin, PanelMsg>()
+        defer runner.close()
+        // First turn opens and paints the hidden panel (pre-warm); the panel is shown only after
+        // it is placed on the target monitor, so nothing flashes at the wrong origin.
+        let alive = runner.next(mut state, shell_app, draw_app, { mut s, move msg, mut cmds => update_panel(mut s, move msg, mut cmds, arrival) })
+        let host = runner.window_handle(PanelWin {})
+        state.host = host
+        if !alive || !runner.is_open(PanelWin {}) || host == 0u64 {
+            log("bloodtoys start: panel window failed to open")
+            code = 2u8
+        } else {
+            let origin = panel_screen_origin(host)
+            state.origin_x = origin.x
+            state.origin_y = origin.y
+            if cfg.start_visible {
+                let _ = runner.send(mut state, PanelWin {}, PanelMsg.OpenInitial, { mut s, move msg, mut cmds => update_panel(mut s, move msg, mut cmds, arrival) })
+            }
+            if cfg.use_hotkey && windows {
+                let task = fork { run_hotkey_listener(host, status, tid, stop, arrival) }
+                let st = wait_hotkey_status(status)
+                let hotkey_ok = st is .Ok
+                if hotkey_ok {
+                    log("bloodtoys start: hotkey Alt+Space: ok")
+                } else if st is .Taken {
+                    log("bloodtoys start: hotkey Alt+Space: taken")
+                } else {
+                    log("bloodtoys start: hotkey Alt+Space: unavailable")
+                }
+                if hotkey_ok || cfg.start_visible {
+                    code = run_ui_loop(mut runner, mut state, arrival)
+                } else {
+                    code = 3u8
+                }
+                stop_hotkey_listener(tid, status, stop)
+                task.join_ok()
+            } else if cfg.start_visible {
+                code = run_ui_loop(mut runner, mut state, arrival)
+            }
+        }
+    }
+    status.release_atomic()
+    tid.release_atomic()
+    stop.release_atomic()
+    arrival.release_atomic()
+    code
+}

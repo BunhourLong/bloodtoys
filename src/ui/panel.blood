@@ -1,0 +1,174 @@
+namespace bloodtoys
+
+/// Messages for the launcher panel view.
+@derive(Eq, Show)
+pub enum PanelMsg {
+    QueryChanged(str)
+    Close
+    Hotkey
+    OpenInitial
+    FocusQuery
+    FocusChanged(bool)
+    FrameMarker
+}
+
+/// Accessible id of the query field.
+pub fn query_id() -> ui.Id { ui.key("panel").child("query-row").child("query") }
+
+priv fn rgb(r: u8, g: u8, b: u8, a: f32) -> ui.Color { ui.Color.srgb(r, g, b, a) }
+
+priv fn insets(l: f32, t: f32, r: f32, b: f32) -> ui.Insets {
+    ui.Insets { left: l, top: t, right: r, bottom: b, specified: true }
+}
+
+/// Placeholder launcher panel using the chosen Fluent tokens (spec `## Chosen design`):
+/// opaque layered dark surface, 8px radius, accent #60CDFF, 44px rows, Segoe UI Variable sizes.
+/// Placeholder content only: masthead title, focused query field, three static rows, footer.
+pub fn draw_panel(s: PanelState, mut v: ui.View<PanelMsg>) {
+    let accent = rgb(96, 205, 255, 1.0)
+    let _ = accent
+    let panel_style = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: rgb(42, 42, 42, 1.0), to: rgb(31, 31, 31, 1.0), vertical: true })
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(rgb(255, 255, 255, 0.085))
+        shadow_blur: 48.0
+        shadow_dy: 20.0
+        shadow_alpha: 0.55
+        clip_children: true
+    })
+    let root = v.open_col("panel", ui.Box { w: ui.Sizing.Fixed { pt: PANEL_WIDTH }, h: ui.Sizing.Fixed { pt: PANEL_HEIGHT }, style: panel_style })
+    draw_mast(mut v)
+    draw_query(mut v, s)
+    v.rect("divider", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(rgb(255, 255, 255, 0.08)) }) })
+    draw_rows(mut v)
+    v.rect("foot-rule", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(rgb(255, 255, 255, 0.075)) }) })
+    draw_foot(mut v)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, PanelMsg.Close)
+    v.key(ui.KeyIn.Hotkey { id: HOTKEY_ID }, ui.Mods {}, PanelMsg.Hotkey)
+    v.end(move root)
+}
+
+priv fn draw_mast(mut v: ui.View<PanelMsg>) {
+    let mast = v.open_row("mast", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 34.0 }, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(14.0, 0.0) })
+    let brand = v.open_row("brand", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: .Center, gap: 8.0 })
+    let logo_style = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: rgb(123, 216, 255, 1.0), to: rgb(46, 134, 219, 1.0) })
+        radius: 4.0
+        border_w: 1.0
+        border: .Some(rgb(255, 255, 255, 0.24))
+    })
+    v.rect("logo", ui.Box { w: ui.Sizing.Fixed { pt: 18.0 }, h: ui.Sizing.Fixed { pt: 18.0 }, style: logo_style })
+    let title_style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(rgb(242, 242, 242, 1.0)) })
+    v.text("title", "BloodToys", title_style)
+    v.end(move brand)
+
+    let chip_style = v.style(ui.Style {
+        bg: .Some(rgb(38, 38, 38, 1.0))
+        radius: 4.0
+        border_w: 1.0
+        border: .Some(rgb(61, 61, 61, 1.0))
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    let chip = v.open_row("hotkey-chip", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: .Center, justify: .Center, style: chip_style })
+    let key_style = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MONO), color: .Some(rgb(201, 201, 201, 1.0)) })
+    v.text("hotkey", "Alt + Space", key_style)
+    v.end(move chip)
+    v.end(move mast)
+}
+
+priv fn draw_query(mut v: ui.View<PanelMsg>, s: PanelState) {
+    let accent = rgb(96, 205, 255, 1.0)
+    let row = v.open_row("query-row", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 50.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) })
+    let field_style = v.style(ui.Style {
+        color: .Some(rgb(255, 255, 255, 1.0))
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+        caret_ink: .Some(accent)
+    })
+    let spec = ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 24.0 }, style: field_style }
+    v.field("query", "Search apps, files, windows…", s.query, spec) { move value => PanelMsg.QueryChanged(value) }
+
+    let filter_style = v.style(ui.Style {
+        bg: .Some(rgb(44, 44, 44, 1.0))
+        radius: 4.0
+        border_w: 1.0
+        border: .Some(rgb(64, 64, 64, 1.0))
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let filter = v.open_row("filter-chip", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: .Center, justify: .Center, style: filter_style })
+    let filter_text = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(214, 214, 214, 1.0)) })
+    v.text("filter", "All", filter_text)
+    v.end(move filter)
+    v.end(move row)
+}
+
+pub struct RowText {
+    key: str
+    title: str
+    sub: str
+    cat: str
+    act: str
+}
+
+priv fn draw_rows(mut v: ui.View<PanelMsg>) {
+    let list = v.open_col("rows", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: 0.0, pad: insets(4.0, 6.0, 4.0, 6.0) })
+    draw_row(mut v, RowText { key: "row-firefox", title: "Firefox", sub: "Mozilla · Web browser", cat: "App", act: "Open" }, true, rgb(255, 143, 77, 1.0), rgb(223, 58, 44, 1.0))
+    draw_row(mut v, RowText { key: "row-explorer", title: "File Explorer", sub: "Windows · Files and folders", cat: "App", act: "Open" }, false, rgb(235, 165, 59, 1.0), rgb(199, 119, 18, 1.0))
+    draw_row(mut v, RowText { key: "row-calculator", title: "Calculator", sub: "Windows · Math", cat: "App", act: "Open" }, false, rgb(91, 155, 255, 1.0), rgb(43, 95, 217, 1.0))
+    v.end(move list)
+}
+
+priv fn draw_row(mut v: ui.View<PanelMsg>, r: RowText, selected: bool, t1: ui.Color, t2: ui.Color) {
+    let accent = rgb(96, 205, 255, 1.0)
+    let row_style = v.style(ui.Style {
+        bg: if selected { .Some(rgb(45, 45, 45, 1.0)) } else { .None }
+        radius: 4.0
+        border_w: if selected { 1.0 } else { 0.0 }
+        border: if selected { .Some(rgb(255, 255, 255, 0.045)) } else { .None }
+        pad: insets(0.0, 0.0, 12.0, 0.0)
+    })
+    let row = v.open_row(r.key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 44.0 }, align: .Center, gap: 11.0, style: row_style })
+    let pill_style = v.style(ui.Style {
+        bg: if selected { .Some(accent) } else { .Some(rgb(0, 0, 0, 0.0)) }
+        radius: 2.0
+    })
+    v.rect("pill", ui.Box { w: ui.Sizing.Fixed { pt: 3.0 }, h: ui.Sizing.Fixed { pt: 16.0 }, style: pill_style })
+    let tile_style = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: t1, to: t2 })
+        radius: 5.0
+        border_w: 1.0
+        border: .Some(rgb(255, 255, 255, 0.13))
+    })
+    v.rect("tile", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, style: tile_style })
+
+    let text_col = v.open_col("text", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 1.0 })
+    let title_style = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(rgb(245, 245, 245, 1.0)) })
+    v.text("title", r.title, title_style)
+    let sub_style = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(rgb(166, 166, 166, 1.0)) })
+    v.text("sub", r.sub, sub_style)
+    v.end(move text_col)
+
+    let meta = v.open_row("meta", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, align: .Center, gap: 10.0 })
+    let cat_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(if selected { rgb(179, 179, 179, 1.0) } else { rgb(150, 150, 150, 1.0) }) })
+    v.text("cat", r.cat, cat_style)
+    let act_style = v.style(ui.Style {
+        font: ui.Font.sized(11.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(if selected { accent } else { rgb(139, 139, 139, 1.0) })
+    })
+    v.text("act", r.act, act_style)
+    v.end(move meta)
+    v.end(move row)
+}
+
+priv fn draw_foot(mut v: ui.View<PanelMsg>) {
+    let foot_style = v.style(ui.Style {
+        bg: .Some(rgb(28, 28, 28, 1.0))
+        pad: ui.Insets.xy(14.0, 0.0)
+    })
+    let foot = v.open_row("footer", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 36.0 }, align: .Center, justify: .SpaceBetween, style: foot_style })
+    let hints_style = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(rgb(173, 173, 173, 1.0)) })
+    v.text("hints", "↑↓ Navigate    ↵ Open    Ctrl ⇧ ↵ Admin    Esc Close", hints_style)
+    let count_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(154, 154, 154, 1.0)) })
+    v.text("count", "3 results", count_style)
+    v.end(move foot)
+}

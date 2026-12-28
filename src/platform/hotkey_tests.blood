@@ -1,0 +1,25 @@
+namespace bloodtoys
+
+test "hotkey status text and exit codes match the CLI contract" {
+    assert status_text(.Ok) == "hotkey Alt+Space: ok\n"
+    assert status_exit_code(.Ok) == 0
+    assert status_text(.Taken) == "hotkey Alt+Space: taken\n"
+    assert status_exit_code(.Taken) == 3
+    assert status_text(.Unsupported) == "hotkey Alt+Space: unsupported\n"
+    assert status_exit_code(.Unsupported) == 4
+    assert status_from_register(true) is .Ok
+    assert status_from_register(false) is .Taken
+    assert status_from_code(1u32) is .Ok
+    assert status_from_code(2u32) is .Taken
+    assert status_from_code(0u32) is .Unsupported
+    assert status_from_code(3u32) is .Unsupported
+}
+
+test "fake hotkey service reports a chosen result" {
+    provide { FakeHotkeys(.Taken) } {
+        assert Hotkeys.check_registration() is .Taken
+    }
+    provide { FakeHotkeys(.Ok) } {
+        assert Hotkeys.check_registration() is .Ok
+    }
+}

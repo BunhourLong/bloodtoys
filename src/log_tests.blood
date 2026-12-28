@@ -1,0 +1,35 @@
+namespace bloodtoys
+
+test "log path prefers the override, then LOCALAPPDATA on Windows, then the temp dir" {
+    assert log_path_from(.Some("x.log"), .Some("C:/Users/a/AppData/Local"), .Some("/tmp"), .Some("/home/a"), true) == "x.log"
+    let win = log_path_from(.None, .Some("C:/Users/a/AppData/Local"), .Some("/tmp"), .Some("/home/a"), true)
+    assert win.contains("BloodToys")
+    assert win.contains("bloodtoys.log")
+    let mac = log_path_from(.None, .None, .Some("/tmp"), .Some("/home/a"), false)
+    assert mac.contains("bloodtoys.log")
+    let fallback = log_path_from(.None, .None, .None, .None, false)
+    assert fallback.contains("bloodtoys.log")
+}
+
+test "bounded log append creates the file and keeps the newest lines under the cap" {
+    provide { std.sys.MemFs } {
+        append_bounded("logs/app.log", "first\n")
+        assert std.sys.Fs.read_text("logs/app.log")? == "first\n"
+        let chunk = ""
+        let i: u64 = 0
+        while i < 50u64 {
+            chunk.push("0123456789")
+            i += 1u64
+        }
+        let line = "$chunk\n"
+        let n: u64 = 0
+        while n < 800u64 {
+            append_bounded("logs/app.log", line)
+            n += 1u64
+        }
+        let text = std.sys.Fs.read_text("logs/app.log")?
+        assert text.len() <= LOG_MAX_BYTES
+        assert text.len() >= LOG_MAX_BYTES - 64u64
+        assert text.ends_with("0123456789\n")
+    }
+}

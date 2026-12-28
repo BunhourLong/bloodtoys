@@ -1,0 +1,101 @@
+namespace bloodtoys
+
+test "panel starts hidden with an empty query" {
+    let s = PanelState {}
+    assert !s.is_shown()
+    assert s.visibility is .Hidden
+    assert s.query == ""
+}
+
+test "open shows the panel and resets the previous query" {
+    let s = PanelState {}
+    s.set_query("fire")
+    assert s.query == "fire"
+    s.close()
+    assert !s.is_shown()
+    assert s.query == "fire"
+    s.open()
+    assert s.is_shown()
+    assert s.query == ""
+}
+
+test "toggle opens a hidden panel and closes a shown one" {
+    let s = PanelState {}
+    s.toggle()
+    assert s.is_shown()
+    s.set_query("abc")
+    s.toggle()
+    assert !s.is_shown()
+    s.toggle()
+    assert s.is_shown()
+    assert s.query == ""
+}
+
+test "close hides a shown panel and leaves a hidden panel hidden" {
+    let s = PanelState {}
+    s.close()
+    assert !s.is_shown()
+    s.open()
+    assert s.is_shown()
+    s.close()
+    assert !s.is_shown()
+}
+
+test "blur hides only a shown panel" {
+    let s = PanelState {}
+    s.blur()
+    assert !s.is_shown()
+    s.open()
+    s.set_query("query")
+    s.blur()
+    assert !s.is_shown()
+    assert s.query == "query"
+}
+
+test "panel origin centres horizontally and sits at 20 percent of the work area" {
+    let o = panel_origin(WorkArea { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 })
+    assert o.x == 620.0
+    assert o.y == 216.0
+}
+
+test "panel origin uses the logical work area of a DPI-scaled monitor" {
+    let w = logical_work_area(0i32, 0i32, 0i32, 0i32, 3840i32, 2160i32, 2.0)
+    assert w.x == 0.0
+    assert w.y == 0.0
+    assert w.w == 1920.0
+    assert w.h == 1080.0
+    let o = panel_origin(w)
+    assert o.x == 620.0
+    assert o.y == 216.0
+    let inset = logical_work_area(0i32, 0i32, 60i32, 0i32, 3840i32, 2160i32, 2.0)
+    assert inset.x == 30.0
+    assert inset.w == 1890.0
+    let off = logical_work_area(-1920i32, 0i32, -1920i32, 0i32, 0i32, 2080i32, 2.0)
+    assert off.x == -1920.0
+    assert off.w == 960.0
+}
+
+test "panel origin handles negative-origin monitors, narrow work areas, and bad scale" {
+    let o = panel_origin(WorkArea { x: -1920.0, y: 0.0, w: 1920.0, h: 1040.0 })
+    assert o.x == -1300.0
+    assert o.y == 208.0
+    let narrow = panel_origin(WorkArea { x: 40.0, y: 10.0, w: 600.0, h: 500.0 })
+    assert narrow.x == 40.0
+    assert narrow.y == 110.0
+    let w = logical_work_area(100i32, 20i32, 100i32, 20i32, 1380i32, 820i32, 0.0)
+    assert w.w == 1280.0
+    assert w.h == 800.0
+}
+
+test "headless panel exposes the title, query field, and three static rows" {
+    let state = PanelState { visibility: .Shown }
+    let w = ui.Scene.open<PanelMsg>(128, PANEL_WIDTH, PANEL_HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw_panel)
+    assert w.a11y.speak(ui.key("panel").child("mast").child("brand").child("title")) == "BloodToys, text"
+    assert w.a11y.speak(query_id()).contains("Search apps, files, windows")
+    let rows = ui.key("panel").child("rows")
+    assert w.a11y.speak(rows.child("row-firefox").child("text").child("title")) == "Firefox, text"
+    assert w.a11y.speak(rows.child("row-explorer").child("text").child("title")) == "File Explorer, text"
+    assert w.a11y.speak(rows.child("row-calculator").child("text").child("title")) == "Calculator, text"
+}

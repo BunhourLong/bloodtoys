@@ -1,0 +1,50 @@
+namespace bloodtoys
+
+/// Visibility of the launcher panel.
+@derive(Copy, Eq, Show)
+pub enum PanelVisibility {
+    Hidden
+    Shown
+}
+
+/// Pure panel visibility and query state. No UI, window, or platform dependencies.
+@derive(Eq, Show)
+pub struct PanelState {
+    pub visibility: PanelVisibility = .Hidden
+    pub query: str = ""
+}
+
+/// Whether the panel is currently visible.
+pub fn PanelState.is_shown(s: PanelState) -> bool { s.visibility is .Shown }
+
+/// Shows the panel and clears the previous query (focus is requested by the caller).
+pub fn PanelState.open(mut s: PanelState) {
+    s.visibility = .Shown
+    s.query = ""
+}
+
+/// Hides the panel. The query is cleared the next time the panel opens.
+pub fn PanelState.close(mut s: PanelState) {
+    s.visibility = .Hidden
+}
+
+/// Toggles between hidden and shown; opening clears the previous query.
+pub fn PanelState.toggle(mut s: PanelState) {
+    if s.visibility is .Shown {
+        s.close()
+    } else {
+        s.open()
+    }
+}
+
+/// Focus loss hides the panel only when it is shown.
+pub fn PanelState.blur(mut s: PanelState) {
+    if s.visibility is .Shown {
+        s.close()
+    }
+}
+
+/// Stores the current query while the panel is open.
+pub fn PanelState.set_query(mut s: PanelState, q: str) {
+    s.query = q.clone()
+}

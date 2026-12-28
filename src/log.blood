@@ -1,0 +1,81 @@
+namespace bloodtoys
+
+/// Bounded diagnostic log size (one file, newest bytes kept).
+pub const LOG_MAX_BYTES: u64 = 64u64 * 1024u64;
+
+/// Pure log-path selection: `BLOODTOYS_LOG_FILE` override, then `%LOCALAPPDATA%\BloodToys\logs`
+/// on Windows, then the temp dir (or home fallback) elsewhere.
+pub fn log_path_from(override: Option<str>, local_app_data: Option<str>, tmp_dir: Option<str>, home: Option<str>, windows: bool) -> str {
+    match override {
+        .Some(p) => p.clone(),
+        .None => if windows {
+            match local_app_data {
+                .Some(d) => "$d/BloodToys/logs/bloodtoys.log",
+                .None => "BloodToys/logs/bloodtoys.log",
+            }
+        } else {
+            match tmp_dir {
+                .Some(t) => "$t/bloodtoys.log",
+                .None => match home {
+                    .Some(h) => "$h/.bloodtoys/bloodtoys.log",
+                    .None => "bloodtoys.log",
+                },
+            }
+        }
+    }
+}
+
+/// Resolves the diagnostic log path from the environment.
+pub fn default_log_path() -> str needs { std.sys.Env } {
+    let override = std.sys.Env.var("BLOODTOYS_LOG_FILE")
+    let local = std.sys.Env.var("LOCALAPPDATA")
+    let tmp = std.sys.Env.var("TMPDIR")
+    let home = std.sys.Env.var("HOME")
+    log_path_from(override, local, tmp, home, std.os.target() is .Windows)
+}
+
+/// Best-effort bounded append. Never fails the app; missing parent directories are created.
+pub fn append_bounded(path: str, line: str) -> () needs { std.sys.Fs } {
+    let _ = try {
+        append_bounded_inner(path, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+fn append_bounded_inner(path: str, line: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?.clone())
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match parent {
+        .Some(p) => if p.len() > 0u64 {
+            std.sys.Fs.make_dir_all(p)?
+        },
+        .None => (),
+    }
+    let existing = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.read_text(path)?
+    } else {
+        ""
+    }
+    let combined = "$existing$line"
+    let out = if combined.len() <= LOG_MAX_BYTES {
+        combined
+    } else {
+        let want = combined.len() - LOG_MAX_BYTES
+        let start = combined.floor_char_boundary(want)
+        combined[start..combined.len()]
+    }
+    std.sys.write_text(path, out)?
+    true
+}
+
+/// Appends one line to the default log path; failures are ignored.
+pub fn log(msg: str) -> () needs { std.sys.Env, std.sys.Fs } {
+    let path = default_log_path()
+    append_bounded(path, "$msg\n")
+}

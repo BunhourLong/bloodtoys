@@ -1,0 +1,105 @@
+namespace bloodtoys
+
+test "no arguments run the hidden app on Windows and stay legacy elsewhere" {
+    let args: [str] = []
+    let win = parse_app_args(args, true)
+    let .Ok(.Run(parsed)) = win else {
+        assert false
+        return
+    }
+    assert parsed.mode is .Run
+    assert !parsed.start_visible
+    assert parsed.use_hotkey
+    assert !parsed.exit_on_hide
+
+    let other = parse_app_args(args, false)
+    assert other is .Ok(.Legacy)
+}
+
+test "panel demo and show flags map to the right run configuration" {
+    let .Ok(.Run(demo)) = parse_app_args(["--panel-demo"], true) else {
+        assert false
+        return
+    }
+    assert demo.mode is .PanelDemo
+    assert demo.start_visible
+    assert !demo.use_hotkey
+    assert demo.exit_on_hide
+
+    let .Ok(.Run(show)) = parse_app_args(["--show"], true) else {
+        assert false
+        return
+    }
+    assert show.mode is .Show
+    assert show.start_visible
+    assert show.use_hotkey
+    assert !show.exit_on_hide
+
+    let .Ok(.Run(run)) = parse_app_args([], true) else {
+        assert false
+        return
+    }
+    assert run.mode is .Run
+    assert !run.start_visible
+    assert run.use_hotkey
+    assert !run.exit_on_hide
+}
+
+test "new flags accept --report, report errors like the legacy parser, and stay legacy for old flags" {
+    let .Ok(.Run(parsed)) = parse_app_args(["--panel-demo", "--report", "panel.txt"], true) else {
+        assert false
+        return
+    }
+    match parsed.report {
+        .Some(path) => assert path == "panel.txt",
+        .None => assert false,
+    }
+
+    let unknown = parse_app_args(["--panel-demo", "--bogus"], true)
+    let .Err(e) = unknown else {
+        assert false
+        return
+    }
+    assert parse_error_text(e) == "unknown flag: --bogus"
+
+    let missing = parse_app_args(["--hotkey-check", "--report"], true)
+    let .Err(e2) = missing else {
+        assert false
+        return
+    }
+    assert parse_error_text(e2) == "missing value for --report"
+
+    let legacy = parse_app_args(["--selftest", "--report", "selftest.txt"], true)
+    assert legacy is .Ok(.Legacy)
+}
+
+test "hotkey check prints ok and writes the report file" {
+    provide { FakeHotkeys(.Ok), std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert run_hotkey_check(.Some("hotkey.txt")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Alt+Space: ok\n"
+        assert std.sys.Fs.read_text("hotkey.txt")? == "hotkey Alt+Space: ok\n"
+    }
+}
+
+test "hotkey check reports taken with exit code 3" {
+    provide { FakeHotkeys(.Taken), std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert run_hotkey_check(.None) == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Alt+Space: taken\n"
+    }
+}
+
+test "hotkey check reports unsupported on platforms without the live backend" {
+    provide { FakeHotkeys(.Unsupported), std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert run_hotkey_check(.None) == 4
+        assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Alt+Space: unsupported\n"
+    }
+}
+
+test "app usage line lists the new flags and keeps the BloodToys prefix" {
+    let u = app_usage_line()
+    assert u.starts_with("usage: BloodToys ")
+    assert u.contains("--panel-demo")
+    assert u.contains("--show")
+    assert u.contains("--hotkey-check")
+    assert u.contains("--report FILE")
+}

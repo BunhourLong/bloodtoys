@@ -1,0 +1,49 @@
+namespace bloodtoys
+
+/// Show-path stage timestamps (task 03 consumes these): hotkey event arrival and first presented
+/// frame. `on_hotkey` runs in the UI update when the hotkey message is handled; `on_frame_presented`
+/// runs right after the event-loop turn that showed the panel returns. No disk IO happens here.
+@derive(Copy, Eq, Show)
+pub struct ShowTrace {
+    pub hotkey_ns: u64 = 0u64
+    pub presented_ns: u64 = 0u64
+    pub pending: bool = false
+    pub shows: u64 = 0u64
+}
+
+/// Marks the arrival of a hotkey event that will show the panel.
+pub fn ShowTrace.on_hotkey(mut t: ShowTrace, now_ns: u64) {
+    t.hotkey_ns = now_ns
+    t.presented_ns = 0u64
+    t.pending = true
+}
+
+/// Records the first frame after `on_hotkey`; returns false when no show is pending.
+pub fn ShowTrace.on_frame_presented(mut t: ShowTrace, now_ns: u64) -> bool {
+    if !t.pending {
+        return false
+    }
+    t.presented_ns = now_ns
+    t.pending = false
+    t.shows += 1u64
+    true
+}
+
+/// Hotkey-arrival to first-frame latency in nanoseconds (0 while pending or unset).
+pub fn ShowTrace.latency_ns(t: ShowTrace) -> u64 {
+    if t.pending || t.presented_ns == 0u64 || t.presented_ns < t.hotkey_ns {
+        return 0u64
+    }
+    t.presented_ns - t.hotkey_ns
+}
+
+/// Hotkey-arrival to first-frame latency in whole microseconds.
+pub fn ShowTrace.latency_us(t: ShowTrace) -> u64 {
+    t.latency_ns() / 1000u64
+}
+
+/// One-line trace record for `--bench`/diagnostic logging (never written on the show path).
+pub fn ShowTrace.log_line(t: ShowTrace) -> str {
+    let us = t.latency_us()
+    "show hotkey_ns=${t.hotkey_ns} frame_ns=${t.presented_ns} latency_us=$us"
+}

@@ -1,0 +1,137 @@
+namespace bloodtoys
+
+test "hotkey toggles the panel, clears the query, requests focus and placement, and starts the trace" {
+    let s = PanelAppState {}
+    s.panel.set_query("fire")
+    let a = apply_panel_msg(mut s, PanelMsg.Hotkey, 1000u64)
+    assert s.panel.is_shown()
+    assert s.panel.query == ""
+    assert a.focus_query && a.reposition && !a.quit && !a.trace_presented
+    assert s.trace.pending
+    assert s.trace.hotkey_ns == 1000u64
+
+    let a2 = apply_panel_msg(mut s, PanelMsg.Hotkey, 2000u64)
+    assert !s.panel.is_shown()
+    assert !a2.focus_query && !a2.reposition && !a2.quit
+    assert !s.trace.pending
+
+    let a3 = apply_panel_msg(mut s, PanelMsg.Hotkey, 3000u64)
+    assert s.panel.is_shown()
+    assert s.panel.query == ""
+    assert a3.focus_query && a3.reposition
+    assert s.trace.pending
+    assert s.trace.hotkey_ns == 3000u64
+}
+
+test "open initial opens once, clears the query, and does not start a show trace" {
+    let s = PanelAppState {}
+    s.panel.set_query("abc")
+    let a = apply_panel_msg(mut s, PanelMsg.OpenInitial, 10u64)
+    assert s.panel.is_shown()
+    assert s.panel.query == ""
+    assert a.focus_query && a.reposition && !a.quit
+    assert !s.trace.pending
+    let b = apply_panel_msg(mut s, PanelMsg.OpenInitial, 20u64)
+    assert s.panel.is_shown()
+    assert !b.focus_query && !b.reposition
+}
+
+test "query changes are stored while the panel is open and Esc restores an empty query on open" {
+    let s = PanelAppState {}
+    let _ = apply_panel_msg(mut s, PanelMsg.OpenInitial, 0u64)
+    let _ = apply_panel_msg(mut s, PanelMsg.QueryChanged("fire"), 1u64)
+    assert s.panel.query == "fire"
+    let c = apply_panel_msg(mut s, PanelMsg.Close, 2u64)
+    assert !s.panel.is_shown() && !c.quit && s.panel.query == ""
+    s.panel.set_query("stale")
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 3u64)
+    assert s.panel.is_shown() && s.panel.query == ""
+}
+
+test "focus loss hides only on the true to false edge while shown" {
+    let s = PanelAppState {}
+    let _ = apply_panel_msg(mut s, PanelMsg.OpenInitial, 0u64)
+    let before = apply_panel_msg(mut s, PanelMsg.FocusChanged(false), 1u64)
+    assert s.panel.is_shown() && !s.focused && !before.quit
+    let got = apply_panel_msg(mut s, PanelMsg.FocusChanged(true), 2u64)
+    assert s.focused && !got.quit
+    let lost = apply_panel_msg(mut s, PanelMsg.FocusChanged(false), 3u64)
+    assert !s.panel.is_shown() && !s.focused && !lost.quit
+    let again = apply_panel_msg(mut s, PanelMsg.FocusChanged(false), 4u64)
+    assert !again.quit && !s.panel.is_shown()
+}
+
+test "demo exit_on_hide quits on Esc and on focus loss, but not when already hidden" {
+    let s = PanelAppState { config: PanelRunConfig { start_visible: true, use_hotkey: false, exit_on_hide: true } }
+    let _ = apply_panel_msg(mut s, PanelMsg.OpenInitial, 0u64)
+    let _ = apply_panel_msg(mut s, PanelMsg.FocusChanged(true), 1u64)
+    let a = apply_panel_msg(mut s, PanelMsg.FocusChanged(false), 2u64)
+    assert !s.panel.is_shown() && a.quit
+    let idle = apply_panel_msg(mut s, PanelMsg.Close, 3u64)
+    assert !idle.quit
+    let _ = apply_panel_msg(mut s, PanelMsg.OpenInitial, 4u64)
+    let b = apply_panel_msg(mut s, PanelMsg.Close, 5u64)
+    assert !s.panel.is_shown() && b.quit
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 6u64)
+    let c = apply_panel_msg(mut s, PanelMsg.Hotkey, 7u64)
+    assert !s.panel.is_shown() && c.quit
+}
+
+test "frame marker stamps the pending show once and pending clears when hidden" {
+    let s = PanelAppState {}
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 100u64)
+    assert s.trace.pending
+    let a = apply_panel_msg(mut s, PanelMsg.FrameMarker, 150u64)
+    assert a.trace_presented
+    assert !s.trace.pending
+    assert s.trace.presented_ns == 150u64
+    assert s.trace.latency_ns() == 50u64
+    let a2 = apply_panel_msg(mut s, PanelMsg.FrameMarker, 200u64)
+    assert !a2.trace_presented
+
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 300u64)
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 400u64)
+    assert s.trace.pending
+    let closed = apply_panel_msg(mut s, PanelMsg.Close, 410u64)
+    assert !s.trace.pending && !closed.quit
+    let a3 = apply_panel_msg(mut s, PanelMsg.FrameMarker, 420u64)
+    assert !a3.trace_presented
+    assert s.trace.presented_ns == 0u64
+}
+
+test "frame marker while hidden clears a pending show without recording a frame" {
+    let s = PanelAppState {}
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 100u64)
+    s.panel.close()
+    let a = apply_panel_msg(mut s, PanelMsg.FrameMarker, 200u64)
+    assert !a.trace_presented
+    assert !s.trace.pending
+    assert s.trace.presented_ns == 0u64
+}
+
+test "focus query message only requests focus" {
+    let s = PanelAppState {}
+    let a = apply_panel_msg(mut s, PanelMsg.FocusQuery, 5u64)
+    assert a.focus_query && !a.reposition && !a.quit && !a.trace_presented
+    assert !s.panel.is_shown()
+}
+
+test "hiding via Esc or hotkey clears the stale query so the hidden frame is ready" {
+    let s = PanelAppState {}
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 1u64)
+    let _ = apply_panel_msg(mut s, PanelMsg.QueryChanged("abc"), 2u64)
+    assert s.panel.query == "abc"
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 3u64)
+    assert !s.panel.is_shown() && s.panel.query == ""
+    let _ = apply_panel_msg(mut s, PanelMsg.Hotkey, 4u64)
+    let _ = apply_panel_msg(mut s, PanelMsg.QueryChanged("xyz"), 5u64)
+    let _ = apply_panel_msg(mut s, PanelMsg.Close, 6u64)
+    assert !s.panel.is_shown() && s.panel.query == ""
+}
+
+test "hotkey arrival timestamp prefers a sane hotkey-thread timestamp and falls back to UI time" {
+    assert hotkey_arrival_time(1000u64, 2000u64) == 1000u64
+    assert hotkey_arrival_time(0u64, 2000u64) == 2000u64
+    assert hotkey_arrival_time(3000u64, 2000u64) == 2000u64
+    assert hotkey_arrival_time(2000u64, 2000u64) == 2000u64
+}

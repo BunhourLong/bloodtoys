@@ -1,0 +1,36 @@
+namespace bloodtoys
+
+test "show trace records hotkey arrival and the first presented frame" {
+    let t = ShowTrace {}
+    assert !t.pending
+    assert t.latency_ns() == 0
+    t.on_hotkey(1_000_000)
+    assert t.pending
+    assert t.hotkey_ns == 1_000_000
+    assert t.presented_ns == 0
+    assert t.on_frame_presented(1_000_500)
+    assert !t.pending
+    assert t.presented_ns == 1_000_500
+    assert t.latency_ns() == 500
+    assert t.latency_us() == 0
+    assert t.shows == 1
+    assert !t.on_frame_presented(2_000_000)
+    assert t.presented_ns == 1_000_500
+    assert t.shows == 1
+}
+
+test "show trace ignores frames without an open and resets on the next hotkey" {
+    let t = ShowTrace {}
+    assert !t.on_frame_presented(123)
+    t.on_hotkey(10_000)
+    assert t.on_frame_presented(12_345)
+    assert t.latency_us() == 2
+    let line = t.log_line()
+    assert line.contains("hotkey_ns=10000")
+    assert line.contains("frame_ns=12345")
+    assert line.contains("latency_us=2")
+    t.on_hotkey(50_000)
+    assert t.pending
+    assert t.presented_ns == 0
+    assert t.latency_ns() == 0
+}

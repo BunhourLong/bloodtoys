@@ -1,0 +1,226 @@
+namespace bloodtoys
+
+/// Hotkey ID registered with Win32 `RegisterHotKey`.
+pub const HOTKEY_ID: u32 = 1u32
+/// Hotkey display name used by `--hotkey-check` and logs.
+pub const HOTKEY_LABEL: str = "Alt+Space"
+/// `MOD_ALT | MOD_NOREPEAT`.
+pub const HOTKEY_MODS: u32 = 0x0001u32 | 0x4000u32
+/// Virtual-key code for Space.
+pub const HOTKEY_VK_SPACE: u32 = 0x20u32
+
+const WM_HOTKEY: u32 = 0x0312u32
+const WM_QUIT: u32 = 0x0012u32
+const STATUS_PENDING: u32 = 0u32
+const STATUS_OK: u32 = 1u32
+const STATUS_TAKEN: u32 = 2u32
+const STATUS_ABORTED: u32 = 3u32
+const PM_NOREMOVE: u32 = 0u32
+
+/// Outcome of trying to own the global hotkey.
+@derive(Copy, Eq, Show)
+pub enum HotkeyStatus {
+    Ok
+    Taken
+    Unsupported
+}
+
+pub fn status_from_register(ok: bool) -> HotkeyStatus {
+    if ok { .Ok } else { .Taken }
+}
+
+/// Decodes the atomic handshake code written by the listener thread (`0` pending, `1` ok, `2` taken).
+pub fn status_from_code(code: u32) -> HotkeyStatus {
+    match code {
+        STATUS_OK => .Ok,
+        STATUS_TAKEN => .Taken,
+        _ => .Unsupported,
+    }
+}
+
+pub fn status_text(s: HotkeyStatus) -> str {
+    match s {
+        .Ok => "hotkey Alt+Space: ok\n",
+        .Taken => "hotkey Alt+Space: taken\n",
+        .Unsupported => "hotkey Alt+Space: unsupported\n",
+    }
+}
+
+pub fn status_exit_code(s: HotkeyStatus) -> u8 {
+    match s {
+        .Ok => 0u8,
+        .Taken => 3u8,
+        .Unsupported => 4u8,
+    }
+}
+
+/// Platform hotkey registration check. `LiveHotkeys` is the production backend; `FakeHotkeys`
+/// keeps `--hotkey-check` tests host-independent (no Win32 calls on macOS/Linux CI).
+pub service Hotkeys {
+    fn check_registration() -> HotkeyStatus
+}
+
+pub layer FakeHotkeys(result: HotkeyStatus): Hotkeys {
+    fn check_registration() -> HotkeyStatus { result }
+}
+
+pub layer LiveHotkeys: Hotkeys needs { WinHotkey } {
+    fn check_registration() -> HotkeyStatus { live_check_registration() }
+}
+
+/// Win32 `MSG` (48 bytes on x64).
+@repr(C) @derive(Copy)
+pub struct WinMsg {
+    hwnd: u64 = 0u64
+    message: u32 = 0u32
+    _pad0: u32 = 0u32
+    w_param: u64 = 0u64
+    l_param: i64 = 0i64
+    time: u32 = 0u32
+    pt_x: i32 = 0i32
+    pt_y: i32 = 0i32
+    _pad1: u32 = 0u32
+}
+
+/// Win32 hotkey APIs used only on the dedicated hotkey thread (Windows target).
+shareable extern service WinHotkey {
+    @target(os = "windows")
+    fn RegisterHotKey(hwnd: u64, id: i32, fs: u32, vk: u32) -> i32 = "RegisterHotKey"
+    @target(os = "windows")
+    fn UnregisterHotKey(hwnd: u64, id: i32) -> i32 = "UnregisterHotKey"
+    @target(os = "windows")
+    fn PeekMessageW(mut msg: WinMsg, hwnd: u64, filter_min: u32, filter_max: u32, remove: u32) -> i32 = "PeekMessageW"
+    @target(os = "windows")
+    fn GetMessageW(mut msg: WinMsg, hwnd: u64, filter_min: u32, filter_max: u32) -> i32 = "GetMessageW"
+    @target(os = "windows")
+    fn PostThreadMessageW(tid: u32, msg: u32, w: u64, l: i64) -> i32 = "PostThreadMessageW"
+    @target(os = "windows")
+    fn GetCurrentThreadId() -> u32 = "GetCurrentThreadId"
+}
+
+/// Thread-safe bridge into `pkg/ui`'s window inbox (`blood_ui_post_event` locks the inbox and
+/// wakes the UI poll). Called from the hotkey thread to deliver `EV_HOTKEY` to the UI thread.
+shareable extern service UiInbox {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// Synchronous registration probe for `--hotkey-check`: registers on the calling thread with
+/// `hwnd = NULL`, then unregisters immediately. Non-Windows targets report `Unsupported`.
+pub fn live_check_registration() -> HotkeyStatus needs { WinHotkey } {
+    if std.os.target() is .Windows {
+        let ok = WinHotkey.RegisterHotKey(0u64, HOTKEY_ID.to_i32(), HOTKEY_MODS, HOTKEY_VK_SPACE) != 0i32
+        if ok {
+            let _ = WinHotkey.UnregisterHotKey(0u64, HOTKEY_ID.to_i32())
+        }
+        status_from_register(ok)
+    } else {
+        .Unsupported
+    }
+}
+
+/// Dedicated hotkey thread: creates its message queue (`PeekMessageW` with PM_NOREMOVE),
+/// publishes its thread id, registers `Alt+Space` with `hwnd = NULL`, then pumps its own
+/// `GetMessageW` loop until `WM_QUIT`. On `WM_HOTKEY` it posts `EV_HOTKEY` into the UI window
+/// inbox (non-blocking; the UI thread never pumps hotkey messages). Writes the handshake status
+/// (`1` ok, `2` taken, `3` aborted before registering) to the shared atomic. Even after a failed
+/// registration the thread stays in its message loop until `WM_QUIT`, so the owner can always
+/// stop and join it safely.
+pub fn run_hotkey_listener(host: u64, status: std.sync.Shared<std.sync.Atomic<u32>>, tid: std.sync.Shared<std.sync.Atomic<u32>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, arrival: std.sync.Shared<std.sync.Atomic<u64>>) needs { WinHotkey, UiInbox } {
+    if std.os.target() is .Windows {
+        let s = status.share()
+        let t = tid.share()
+        let sp = stop.share()
+        let ar = arrival.share()
+        let msg = WinMsg {}
+        // Force creation of this thread's message queue before publishing the thread id, so a
+        // WM_QUIT posted by the owner can never race ahead of the queue.
+        let _ = WinHotkey.PeekMessageW(mut msg, 0u64, 0u32, 0u32, PM_NOREMOVE)
+        let my_tid = WinHotkey.GetCurrentThreadId()
+        t.with { a => a.store(my_tid, .Release) }
+        let stopped = sp.with { a => a.load(.Acquire) }
+        if stopped {
+            s.with { a => a.store(STATUS_ABORTED, .Release) }
+            s.release_atomic()
+            t.release_atomic()
+            sp.release_atomic()
+            ar.release_atomic()
+            return
+        }
+        let ok = WinHotkey.RegisterHotKey(0u64, HOTKEY_ID.to_i32(), HOTKEY_MODS, HOTKEY_VK_SPACE) != 0i32
+        s.with { a => a.store(if ok { STATUS_OK } else { STATUS_TAKEN }, .Release) }
+        loop {
+            let r = WinHotkey.GetMessageW(mut msg, 0u64, 0u32, 0u32)
+            if r <= 0i32 {
+                break
+            }
+            if msg.message == WM_HOTKEY && ok {
+                // Arrival timestamp on the hotkey thread: includes cross-thread wake/poll latency.
+                ar.with { a => a.store(std.perf.now_ns(), .Release) }
+                let _ = UiInbox.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0u64, HOTKEY_ID.to_i64(), 0i64)
+            }
+        }
+        if ok {
+            let _ = WinHotkey.UnregisterHotKey(0u64, HOTKEY_ID.to_i32())
+        }
+        s.release_atomic()
+        t.release_atomic()
+        sp.release_atomic()
+        ar.release_atomic()
+    }
+}
+
+/// Waits (bounded, 2 s) for the listener thread's registration handshake. A timeout or an
+/// aborted start maps to `.Unsupported` so callers never mistake a slow thread for `taken`.
+pub fn wait_hotkey_status(status: std.sync.Shared<std.sync.Atomic<u32>>) -> HotkeyStatus needs { std.tasks.Tasks } {
+    let i: u64 = 0u64
+    loop {
+        let code = status.with { a => a.load(.Acquire) }
+        if code != STATUS_PENDING {
+            return status_from_code(code)
+        }
+        if i >= 2000u64 {
+            return .Unsupported
+        }
+        i += 1u64
+        let slept = try {
+            std.tasks.sleep(std.time.millis(1))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false
+        }
+        if !slept {
+            return .Unsupported
+        }
+    }
+}
+
+/// Stops the listener thread safely: sets the shared stop flag, waits for it to report a status
+/// (registered/taken → post `WM_QUIT` to its live message queue; aborted → it already left), then
+/// returns so the caller can join the task. Never posts to a thread that has not entered its pump.
+pub fn stop_hotkey_listener(tid: std.sync.Shared<std.sync.Atomic<u32>>, status: std.sync.Shared<std.sync.Atomic<u32>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { WinHotkey, std.tasks.Tasks } {
+    stop.with { a => a.store(true, .Release) }
+    if std.os.target() is .Windows {
+        loop {
+            let code = status.with { a => a.load(.Acquire) }
+            if code == STATUS_OK || code == STATUS_TAKEN {
+                let t = tid.with { a => a.load(.Acquire) }
+                if t != 0u32 {
+                    let _ = WinHotkey.PostThreadMessageW(t, WM_QUIT, 0u64, 0i64)
+                }
+                return
+            }
+            if code == STATUS_ABORTED {
+                return
+            }
+            let slept = try {
+                std.tasks.sleep(std.time.millis(1))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false
+            }
+            if !slept {
+                return
+            }
+        }
+    }
+}

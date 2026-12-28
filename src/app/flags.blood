@@ -1,0 +1,166 @@
+namespace bloodtoys
+
+/// App modes selected by the CLI.
+@derive(Copy, Eq, Show)
+pub enum AppMode {
+    Legacy
+    Run
+    PanelDemo
+    Show
+    HotkeyCheck
+}
+
+/// Parsed launcher invocation.
+pub struct ParsedApp {
+    pub mode: AppMode
+    pub start_visible: bool
+    pub use_hotkey: bool
+    pub exit_on_hide: bool
+    pub report: Option<str> = .None
+}
+
+pub enum AppSelection {
+    Legacy
+    Run(ParsedApp)
+}
+
+pub enum AppParseError {
+    UnknownFlag(str)
+    MissingReportPath
+}
+
+/// Usage line covering both legacy and app flags (used by app-mode parse errors).
+pub fn app_usage_line() -> str {
+    "usage: BloodToys [--version] [--selftest] [--panel-demo] [--show] [--hotkey-check] [--report FILE]"
+}
+
+pub fn parse_error_text(e: AppParseError) -> str {
+    match e {
+        .UnknownFlag(flag) => "unknown flag: $flag",
+        .MissingReportPath => "missing value for --report",
+    }
+}
+
+/// Parses task 02's flags while leaving `--version`, `--selftest`, and legacy `--report` to the
+/// task 01 parser. With no arguments, Windows starts the hidden background app; other OSes keep
+/// the legacy version output (no hotkey backend there).
+pub fn parse_app_args(args: [str], windows: bool) -> Result<AppSelection, AppParseError> {
+    let has_new = false
+    for a in args {
+        if a == "--panel-demo" || a == "--show" || a == "--hotkey-check" {
+            has_new = true
+        }
+    }
+    if !has_new {
+        if args.len() == 0u64 && windows {
+            return .Ok(.Run(ParsedApp {
+                mode: .Run
+                start_visible: false
+                use_hotkey: true
+                exit_on_hide: false
+            }))
+        }
+        return .Ok(.Legacy)
+    }
+    let mode = AppMode.Run
+    let report: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--panel-demo" {
+            mode = .PanelDemo
+            i += 1u64
+        } else if a == "--show" {
+            mode = .Show
+            i += 1u64
+        } else if a == "--hotkey-check" {
+            mode = .HotkeyCheck
+            i += 1u64
+        } else if a == "--report" {
+            if i + 1u64 >= args.len() {
+                return .Err(.MissingReportPath)
+            }
+            report = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            return .Err(.UnknownFlag(a.clone()))
+        }
+    }
+    let start_visible = mode is .PanelDemo || mode is .Show
+    let use_hotkey = mode is .Show || mode is .Run
+    let exit_on_hide = mode is .PanelDemo
+    .Ok(.Run(ParsedApp { mode: mode, start_visible: start_visible, use_hotkey: use_hotkey, exit_on_hide: exit_on_hide, report: report }))
+}
+
+pub fn ParsedApp.run_config(p: ParsedApp) -> PanelRunConfig {
+    PanelRunConfig { start_visible: p.start_visible, use_hotkey: p.use_hotkey, exit_on_hide: p.exit_on_hide }
+}
+
+fn emit_text(text: str, report: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let _ = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    match report {
+        .Some(path) => {
+            let wrote = try {
+                std.sys.write_text(path, text)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if wrote {
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("error: cannot write report file: $path")
+                1u8
+            }
+        }
+        .None => 0u8,
+    }
+}
+
+/// `--hotkey-check`: tries to register Alt+Space, prints `hotkey Alt+Space: ok|taken|unsupported`
+/// to stdout and `--report FILE`, exits 0 / 3 / 4.
+pub fn run_hotkey_check(report: Option<str>) -> u8 needs { Hotkeys, std.sys.Stdio, std.sys.Fs } {
+    let st = Hotkeys.check_registration()
+    let code = emit_text(status_text(st), report)
+    if code != 0u8 {
+        return code
+    }
+    status_exit_code(st)
+}
+
+/// Entry point for all CLI invocations (called by `main`).
+pub fn run_app(args: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Hotkeys
+} {
+    let windows = std.os.target() is .Windows
+    let selection = match parse_app_args(args, windows) {
+        .Ok(sel) => sel,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(parse_error_text(e))
+            std.sys.Stdio.eprintln(app_usage_line())
+            return 2u8
+        }
+    }
+    match selection {
+        .Legacy => match parse_args(args) {
+            .Ok(_) => dispatch(args),
+            .Err(e) => {
+                std.sys.Stdio.eprintln(parse_error_message(e))
+                std.sys.Stdio.eprintln(app_usage_line())
+                2u8
+            }
+        },
+        .Run(p) => match p.mode {
+            .HotkeyCheck => run_hotkey_check(p.report),
+            .PanelDemo => run_panel(p.run_config()),
+            .Show => run_panel(p.run_config()),
+            .Run => run_panel(p.run_config()),
+            .Legacy => dispatch(args),
+        },
+    }
+}

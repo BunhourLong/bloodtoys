@@ -1,0 +1,45 @@
+namespace bloodtoys
+
+/// Launcher panel logical size (spec: 680 x 420 logical pixels, scaled by monitor DPI).
+pub const PANEL_WIDTH: f32 = 680.0
+pub const PANEL_HEIGHT: f32 = 420.0
+/// Top edge sits at 20% of the monitor work-area height.
+pub const PANEL_TOP_FRACTION: f32 = 0.2
+
+/// Monitor work area in the host's logical coordinates (top-left origin).
+@derive(Copy, Eq, Show)
+pub struct WorkArea {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Logical panel origin for `ui.app.WindowKind.FloatingPanel.origin`.
+@derive(Copy, Eq, Show)
+pub struct PanelOrigin {
+    pub x: f32
+    pub y: f32
+}
+
+/// Converts a monitor's physical work rectangle and DPI scale into the host's logical coordinate
+/// space. The host anchors each monitor at its physical origin and divides offsets/extents by
+/// the monitor scale, so a left/top work-area inset must be divided by the scale too.
+pub fn logical_work_area(mon_left: i32, mon_top: i32, left: i32, top: i32, right: i32, bottom: i32, scale: f32) -> WorkArea {
+    let s = if scale > 0.0 { scale } else { 1.0 }
+    let pw = right - left
+    let ph = bottom - top
+    WorkArea {
+        x: mon_left.to_f32() + (left - mon_left).to_f32() / s
+        y: mon_top.to_f32() + (top - mon_top).to_f32() / s
+        w: (if pw > 0i32 { pw } else { 0i32 }).to_f32() / s
+        h: (if ph > 0i32 { ph } else { 0i32 }).to_f32() / s
+    }
+}
+
+/// Horizontally centred on `work`, top edge at 20% of its height, clamped to its left edge.
+pub fn panel_origin(work: WorkArea) -> PanelOrigin {
+    let raw_x = work.x + (work.w - PANEL_WIDTH) * 0.5
+    let x = if raw_x < work.x { work.x } else { raw_x }
+    PanelOrigin { x, y: work.y + work.h * PANEL_TOP_FRACTION }
+}

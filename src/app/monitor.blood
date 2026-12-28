@@ -1,0 +1,106 @@
+namespace bloodtoys
+
+/// Win32 `POINT` (8 bytes, passed by value to `MonitorFromPoint`).
+@repr(C) @derive(Copy)
+pub struct WinPoint {
+    x: i32 = 0i32
+    y: i32 = 0i32
+}
+
+/// Win32 `MONITORINFO` (40 bytes on x64).
+@repr(C) @derive(Copy)
+pub struct WinMonitorInfo {
+    cb_size: u32 = 40u32
+    mon_left: i32 = 0i32
+    mon_top: i32 = 0i32
+    mon_right: i32 = 0i32
+    mon_bottom: i32 = 0i32
+    work_left: i32 = 0i32
+    work_top: i32 = 0i32
+    work_right: i32 = 0i32
+    work_bottom: i32 = 0i32
+    flags: u32 = 0u32
+}
+
+/// Win32 monitor queries used to place the panel on the foreground window's monitor (fallback:
+/// cursor monitor, then primary). Used on the UI thread only.
+extern service WinMonitors {
+    @target(os = "windows")
+    fn GetForegroundWindow() -> u64 = "GetForegroundWindow"
+    @target(os = "windows")
+    fn GetCursorPos(mut pt: WinPoint) -> i32 = "GetCursorPos"
+    @target(os = "windows")
+    fn MonitorFromWindow(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    @target(os = "windows")
+    fn MonitorFromPoint(move pt: WinPoint, flags: u32) -> u64 = "MonitorFromPoint"
+    @target(os = "windows")
+    fn GetMonitorInfoW(mon: u64, mut info: WinMonitorInfo) -> i32 = "GetMonitorInfoW"
+    @target(os = "windows")
+    fn GetDpiForMonitor(mon: u64, kind: u32, mut dpi_x: u32, mut dpi_y: u32) -> i32 = "GetDpiForMonitor"
+}
+
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1u32
+const MONITOR_DEFAULTTONEAREST: u32 = 2u32
+const MDT_EFFECTIVE_DPI: u32 = 0u32
+
+fn windows_work_area() -> WorkArea needs { WinMonitors } {
+    if std.os.target() is .Windows {
+        let fg = WinMonitors.GetForegroundWindow()
+        let mon: u64 = 0u64
+        if fg != 0u64 {
+            mon = WinMonitors.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        }
+        if mon == 0u64 {
+            let pt = WinPoint {}
+            if WinMonitors.GetCursorPos(mut pt) != 0i32 {
+                mon = WinMonitors.MonitorFromPoint(move pt, MONITOR_DEFAULTTONEAREST)
+            }
+        }
+        if mon == 0u64 {
+            mon = WinMonitors.MonitorFromPoint(WinPoint { x: 0i32, y: 0i32 }, MONITOR_DEFAULTTOPRIMARY)
+        }
+        let info = WinMonitorInfo {}
+        if mon != 0u64 && WinMonitors.GetMonitorInfoW(mon, mut info) != 0i32 {
+            let dx: u32 = 96u32
+            let dy: u32 = 96u32
+            let scale: f32 = 1.0
+            if WinMonitors.GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, mut dx, mut dy) == 0i32 && dx >= 48u32 {
+                scale = dx.to_f32() / 96.0
+            }
+            logical_work_area(info.mon_left, info.mon_top, info.work_left, info.work_top, info.work_right, info.work_bottom, scale)
+        } else {
+            WorkArea { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+        }
+    } else {
+        WorkArea { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    }
+}
+
+/// Demo fallback on non-Windows hosts: use the display at the pointer (or the primary screen) and
+/// place the panel the same way (20% from the top). macOS rects use a bottom-left origin.
+fn fallback_origin(host: u64) -> PanelOrigin needs { ui.WindowHost } {
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if host != 0u64 && ui.WindowHost.display_at_pointer(host, mut slot) == 1u64 {
+        let m = slot[0]
+        let vis = m.visible_rect()
+        let x = vis.x + (vis.w - PANEL_WIDTH) * 0.5
+        if m.top_left_origin() {
+            PanelOrigin { x, y: vis.y + vis.h * PANEL_TOP_FRACTION }
+        } else {
+            let top = vis.y + vis.h - vis.h * PANEL_TOP_FRACTION
+            PanelOrigin { x, y: top - PANEL_HEIGHT }
+        }
+    } else {
+        PanelOrigin { x: 120.0, y: 120.0 }
+    }
+}
+
+/// Computes the logical panel origin for the current target monitor. Windows: foreground-window
+/// monitor work area (fallback cursor monitor, then primary), scaled by the monitor DPI.
+pub fn panel_screen_origin(host: u64) -> PanelOrigin needs { WinMonitors, ui.WindowHost } {
+    if std.os.target() is .Windows {
+        panel_origin(windows_work_area())
+    } else {
+        fallback_origin(host)
+    }
+}
