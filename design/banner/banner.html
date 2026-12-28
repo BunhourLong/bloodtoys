@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BloodToys banner</title>
+<style>
+  @font-face { font-family: "Anton"; src: url("fonts/Anton-Regular.ttf") format("truetype"); font-weight: 400; font-style: normal; }
+  @font-face { font-family: "Plex Mono"; src: url("fonts/IBMPlexMono-Regular.ttf") format("truetype"); font-weight: 400; font-style: normal; }
+  @font-face { font-family: "Plex Mono"; src: url("fonts/IBMPlexMono-Medium.ttf") format("truetype"); font-weight: 500; font-style: normal; }
+
+  :root {
+    --ground: #0a0a0a;
+    --red: #dc1f3a;
+    --ink: #f2f2f2;
+    --ink-2: #8a8a8a;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--ground); }
+  body { font-family: "Plex Mono", ui-monospace, "SF Mono", Menlo, monospace; color: var(--ink); }
+
+  .banner {
+    position: relative;
+    width: 1200px;
+    height: 630px;
+    overflow: hidden;
+    background: var(--ground);
+  }
+
+  .grain {
+    position: absolute; inset: 0; z-index: 30; pointer-events: none;
+    mix-blend-mode: screen; opacity: 0.16;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='220' height='220'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' seed='7'/><feColorMatrix type='saturate' values='0'/></filter><rect width='100%' height='100%' filter='url(%23n)' opacity='0.5'/></svg>");
+    background-size: 220px 220px;
+  }
+
+  .defs { position: absolute; width: 0; height: 0; }
+
+  .left {
+    position: absolute;
+    left: 58px;
+    top: 54px;
+    width: 560px;
+  }
+
+  .lockup {
+    display: flex;
+    align-items: flex-start;
+    color: var(--red);
+    height: 110px;
+    filter: url(#ink);
+  }
+  .drop { height: 100%; width: auto; flex: none; margin-right: 20px; }
+  .wordmark {
+    font-family: "Anton", Impact, "Arial Narrow Bold", sans-serif;
+    font-weight: 400;
+    font-size: 128px;
+    line-height: 110px;
+    letter-spacing: 0.004em;
+    white-space: nowrap;
+    text-transform: uppercase;
+  }
+
+  .tagline {
+    margin-top: 40px;
+    font-weight: 500;
+    font-size: 23px;
+    line-height: 1.92;
+    letter-spacing: -0.012em;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .tagline .dim { color: var(--ink-2); }
+  .stamp {
+    position: relative;
+    display: inline-block;
+    z-index: 0;
+    padding: 0 calc(0.5ch - 0.04em) 0 0.5ch;
+    color: var(--ground);
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    line-height: 1.5;
+  }
+  .stamp::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: -1px 0;
+    border-radius: 2px;
+    background: var(--red);
+  }
+  .stamp.s1::before { filter: url(#stamp1); }
+  .stamp.s2::before { filter: url(#stamp2); }
+  .stamp.s3::before { filter: url(#stamp3); }
+
+  .hotkey-row {
+    margin-top: 30px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 16px;
+    color: var(--ink-2);
+    letter-spacing: 0.01em;
+  }
+  .key {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 30px;
+    min-width: 34px;
+    padding: 0 10px 1px;
+    border-radius: 6px;
+    background: #1f1f1f;
+    border: 1px solid #3a3a3a;
+    border-bottom-color: #262626;
+    color: var(--ink);
+    font-weight: 500;
+    font-size: 15px;
+    line-height: 1;
+  }
+  .plus { color: #686868; margin: 0 1px; }
+  .hotkey-label { margin-left: 7px; }
+
+  .shot-wrap {
+    position: absolute;
+    right: 52px;
+    top: 246px;
+    width: 540px;
+    transform: rotate(-1.4deg);
+    border-radius: 13px;
+    box-shadow: 13px 14px 0 0 var(--red);
+  }
+  .shot {
+    display: block;
+    width: 540px;
+    height: auto;
+    border-radius: 13px;
+    border: 1px solid #3a3a3a;
+    outline: 1px solid #0a0a0a;
+    outline-offset: -2px;
+  }
+</style>
+</head>
+<body>
+<div class="banner">
+  <svg class="defs" aria-hidden="true">
+    <defs>
+      <filter id="ink" x="-6%" y="-12%" width="112%" height="124%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.016 0.021" numOctaves="2" seed="3" result="n"/>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="3.2" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="stamp1" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"/>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="stamp2" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="19" result="n"/>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="stamp3" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="31" result="n"/>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+    </defs>
+  </svg>
+
+  <div class="left">
+    <div class="lockup">
+      <svg class="drop" viewBox="354 297.48 316 450.54" fill="currentColor" aria-hidden="true">
+        <path d="M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"/>
+      </svg>
+      <div class="wordmark">BLOODTOYS</div>
+    </div>
+
+    <div class="tagline">
+      a <span class="stamp s1">stupidly fast</span> launcher and<br>
+      key remapper for Windows.<br>
+      <span class="stamp s2">native</span> · <span class="stamp s3">one exe</span> · zero runtime.<br>
+      <span class="dim">no .net, webview2, electron or js.</span>
+    </div>
+
+    <div class="hotkey-row">
+      <span class="key">Alt</span><span class="plus">+</span><span class="key">Space</span>
+      <span class="hotkey-label">press anywhere.</span>
+    </div>
+  </div>
+
+  <div class="shot-wrap">
+    <img class="shot" src="../../design/screens/b-fluent-fire.png" alt="BloodToys launcher panel design" width="540">
+  </div>
+
+  <div class="grain"></div>
+</div>
+</body>
+</html>

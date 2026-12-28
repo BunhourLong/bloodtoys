@@ -1,15 +1,49 @@
-# BloodToys
+<p align="center">
+  <img src="docs/assets/banner.png" alt="BloodToys — a stupidly fast launcher and key remapper for Windows, written in Blood" width="100%">
+</p>
 
-BloodToys is a native Windows power-tools app written in [Blood](https://github.com/anomalyco/blood): an instant Alt+Space launcher and keyboard remapping in one portable `BloodToys.exe`. It replaces PowerToys Run / Command Palette and Keyboard Manager with no .NET, WebView2, Electron or JS runtime.
+<p align="center">
+  <img alt="platform: Windows 10/11 x64" src="https://img.shields.io/badge/windows-10%2F11%20x64-dc1f3a?style=flat-square&labelColor=0a0a0a">
+  <img alt="language: Blood 0.0.25" src="https://img.shields.io/badge/blood-0.0.25-dc1f3a?style=flat-square&labelColor=0a0a0a">
+  <img alt="status: pre-alpha" src="https://img.shields.io/badge/status-pre--alpha-e8324c?style=flat-square&labelColor=0a0a0a">
+  <img alt="license: MIT" src="https://img.shields.io/badge/license-MIT-dc1f3a?style=flat-square&labelColor=0a0a0a">
+</p>
 
-**Status: pre-alpha.** The repository is at the foundation stage; features land task by task. The task queue and spec live locally in [plan/PLAN.md](plan/PLAN.md) (gitignored, never pushed).
+**BloodToys** is a native Windows power-tools app written in [Blood](https://github.com/anomalyco/blood): an instant launcher and keyboard remapper in one portable `BloodToys.exe`. It replaces PowerToys Run / Command Palette and Keyboard Manager with no .NET, WebView2, Electron or JS runtime.
 
-## Repository layout
+**Status: pre-alpha.** The foundation, launcher core, calculator, quick commands, history and an Alt+Space panel spike are built and tested. System providers, the production launcher UI and keyboard remapping are still landing.
 
-- `src/` — Blood source: `main.blood` entry, `cli.blood`, `version.blood`, and their tests; later `core/`, `platform/`, `providers/`, `ui/`
-- `plan/` — local-only spec, plan and task files (gitignored)
-- `package.blood`, `package.lock` — package manifest and dependency lock (Blood toolchain 0.0.25)
-- `.github/workflows/ci.yml` — macOS gates and Windows build + selftest CI
+## Preview
+
+<p align="center">
+  <img src="design/screens/b-fluent-fire.png" alt="BloodToys launcher panel design, Fluent direction, showing search results for fire" width="760">
+</p>
+
+<p align="center">
+  <sub>Launcher panel design prototype (Fluent direction). This is the HTML design mockup; the native panel is built against the same tokens and currently runs as the Alt+Space spike.</sub>
+</p>
+
+## What it will do
+
+**Launch** — one Alt+Space panel, nothing else in the way.
+
+- Instant, borderless, topmost panel on the active monitor; press Alt+Space again, `Esc` or click away to hide. *(panel spike in place)*
+- Fuzzy search over apps, files and open windows with frecency ranking. *(launcher core built; providers in progress)*
+- `=` calculator, with a safe expression evaluator and readable formatting. *(core built)*
+- Quick commands: `??` web search, `//` open a URI or path, `>` shell, `$$` system commands. *(core built)*
+- `!!` recent and frequently used items, persisted atomically. *(core built)*
+- `<` window switcher: enumerate, switch and close windows. *(planned)*
+
+**Keys** — keyboard remapping without the PowerToys Keyboard Manager weight.
+
+- Remap keys and shortcuts, per-app rules, pause and health status, with an explicit pass-through when unsure. *(planned)*
+- A low-level keyboard hook that never reacts to its own injected input. *(planned)*
+
+**One exe.** Tray icon, settings and autostart will live in the same `BloodToys.exe`; no installer, no webview, no background updater. *(planned)*
+
+## Performance
+
+The launcher core is pure Blood with no platform dependency, so it is benchmarked on its own. On the reference machine (Apple M5, Blood 0.0.25), a full query over 5,000 apps — prefix parse, fuzzy score/filter, rank, top 8 — measured **p99 ≤ 0.50 ms** in a release build, over 60× inside the 33 ms p99 gate. Methodology and the full tables are in [docs/performance.md](docs/performance.md); Windows numbers will follow with the benchmark lab.
 
 ## Build and test
 
@@ -24,7 +58,7 @@ blood lint
 blood test
 ```
 
-On Windows x64 (Clang 16+ and `lld-link.exe` on PATH; a `.exe` can only be linked on Windows):
+On Windows x64 (Clang 16+ and `lld-link.exe` on PATH with MSVC Build Tools and the Windows SDK — a `.exe` can only be linked on Windows):
 
 ```powershell
 blood check --frozen
@@ -38,11 +72,31 @@ GitHub Actions runs the same gates on macOS and Windows. The Windows job builds 
 
 ## CLI
 
-- `BloodToys.exe` — starts the app (prints `BloodToys 0.1.0` until the UI lands)
-- `--version` — prints `BloodToys 0.1.0`
-- `--selftest` — runs headless checks and exits 0 on success, 1 on failure
-- `--report FILE` — also writes the output to `FILE`
+| Command | What it does |
+| --- | --- |
+| `BloodToys.exe` | Windows: starts hidden in the background and listens for Alt+Space. On macOS/Linux (no hotkey backend) it prints the version. |
+| `--show` | Opens the panel immediately; on Windows it also listens for Alt+Space. |
+| `--panel-demo` | Opens the panel for UI checks without registering a hotkey; exits when hidden. |
+| `--hotkey-check [--report FILE]` | Tries to register Alt+Space; prints `hotkey Alt+Space: ok\|taken\|unsupported` and exits 0 / 3 / 4. |
+| `--version` | Prints `BloodToys 0.1.0`. |
+| `--selftest [--report FILE]` | Runs headless checks and exits 0 on success, 1 on failure. |
+| `--report FILE` | Also writes the output to `FILE` (`--version`, `--selftest`, `--hotkey-check`). |
+
+Set `BLOODTOYS_TRACE=1` to log panel show latency; `BLOODTOYS_LOG_FILE` overrides the log path.
+
+## Repository layout
+
+- `src/core/launch/` — pure launcher core: query parser and provider contract, fuzzy scoring, ranking, frecency, calculator, quick commands, history, fixtures and benchmarks
+- `src/platform/` — platform services and Win32 FFI layers with fakes (hotkey registration, history file)
+- `src/ui/` — panel state machine, placement math, panel screen (`pkg/ui` + `ui.app`)
+- `src/app/` — app runner, CLI flags, monitor placement, show trace
+- `src/` — `main.blood`, `cli.blood`, `log.blood`, `version.blood`
+- `design/` — HTML launcher prototypes, screenshots, and banner source (`design/banner/`)
+- `docs/` — performance record and banner asset
+- `.github/workflows/ci.yml` — macOS gates and Windows build + selftest CI
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The banner and design follow the [Blood](https://github.com/anomalyco/blood) theme; Anton and IBM Plex Mono are used under the SIL Open Font License (see `design/banner/fonts/`).
