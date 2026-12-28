@@ -1,0 +1,110 @@
+namespace bloodtoys
+
+test "version flag prints version to stdout and exits 0" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert dispatch(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "BloodToys 0.1.0\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "version flag writes the same text to --report" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert dispatch(["--version", "--report", "version.txt"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "BloodToys 0.1.0\n"
+        assert std.sys.Fs.read_text("version.txt")? == "BloodToys 0.1.0\n"
+    }
+}
+
+test "no arguments prints version and exits 0" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        let args: [str] = []
+        assert dispatch(args) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "BloodToys 0.1.0\n"
+    }
+}
+
+test "missing stdout still writes the report and exits 0" {
+    provide { std.sys.Stdio.BrokenPipe, std.sys.MemFs } {
+        assert dispatch(["--version", "--report", "version.txt"]) == 0
+        assert std.sys.Fs.read_text("version.txt")? == "BloodToys 0.1.0\n"
+    }
+}
+
+test "selftest passes and reports every check" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.write_text("package.blood", "Package {\n    name: \"bloodtoys\"\n    version: \"0.1.0\"\n}\n")?
+        assert dispatch(["--selftest"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("ok version_matches_manifest\n")
+        assert out.contains("ok version_is_semver\n")
+        assert out.contains("ok cli_parser_round_trips\n")
+        assert out.contains("ok utf8_arguments_survive\n")
+        assert out.ends_with("selftest: ok\n")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "selftest failure writes FAIL, selftest: failed, report, and exits 1" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        std.sys.write_text("package.blood", "Package {\n    name: \"bloodtoys\"\n    version: \"9.9.9\"\n}\n")?
+        assert dispatch(["--selftest", "--report", "selftest.txt"]) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("FAIL version_matches_manifest\n")
+        assert out.contains("ok version_is_semver\n")
+        assert out.ends_with("selftest: failed\n")
+        assert std.sys.Fs.read_text("selftest.txt")? == out
+    }
+}
+
+test "selftest fails when package.blood is missing" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert dispatch(["--selftest"]) == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("FAIL version_matches_manifest\n")
+        assert out.ends_with("selftest: failed\n")
+    }
+}
+
+test "unknown flag writes error and usage to stderr and exits 2" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert dispatch(["--bogus"]) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unknown flag: --bogus\n")
+        assert err.contains("usage: BloodToys ")
+    }
+}
+
+test "report without a path is a parse error" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert dispatch(["--version", "--report"]) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("missing value for --report\n")
+        assert err.contains("usage: BloodToys ")
+    }
+}
+
+test "arg parser canonicalizes order and round-trips" {
+    let .Ok(cli) = parse_args(["--report", "out.txt", "--selftest"]) else {
+        assert false
+        return
+    }
+    let args = to_args(move cli)
+    assert args.len() == 3
+    assert args[0] == "--selftest"
+    assert args[1] == "--report"
+    assert args[2] == "out.txt"
+    assert args_round_trip(["--version"])
+    assert args_round_trip(["--selftest", "--report", "out.txt"])
+    assert args_round_trip(["--report", "out.txt"])
+    assert utf8_args_round_trip()
+}
+
+test "utf8 report path survives parsing and file output" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert dispatch(["--version", "--report", "résumé-测试-😀.txt"]) == 0
+        assert std.sys.Fs.read_text("résumé-测试-😀.txt")? == "BloodToys 0.1.0\n"
+    }
+}

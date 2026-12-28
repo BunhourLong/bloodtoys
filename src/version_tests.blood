@@ -1,0 +1,27 @@
+namespace bloodtoys
+
+test "VERSION matches package.blood" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert version_matches_manifest(VERSION, manifest)
+    }
+}
+
+test "manifest version parsing rejects mismatches and missing versions" {
+    assert version_matches_manifest("0.1.0", "Package {\n    version: \"0.1.0\"\n}\n")
+    assert !version_matches_manifest("0.1.1", "Package {\n    version: \"0.1.0\"\n}\n")
+    assert !version_matches_manifest("0.1.0", "Package {\n    name: \"x\"\n}\n")
+    assert version_matches_manifest("1.2.3", "  version:   \"1.2.3\"  \n")
+}
+
+test "is_semver_core accepts MAJOR.MINOR.PATCH digits only" {
+    assert is_semver_core("0.1.0")
+    assert is_semver_core("10.20.30")
+    assert !is_semver_core("")
+    assert !is_semver_core("1.2")
+    assert !is_semver_core("1.2.3.4")
+    assert !is_semver_core("1..2")
+    assert !is_semver_core("1.2.x")
+    assert !is_semver_core("v1.2.3")
+    assert !is_semver_core("1.2.3-rc1")
+}

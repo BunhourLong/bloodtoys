@@ -1,0 +1,7 @@
+Package {
+    name: "bloodtoys"
+    version: "0.1.0"
+    entry: "bloodtoys.main"
+    toolchain: "0.0.25"
+    ffi: .Some { value: Ffi { windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } } }
+}

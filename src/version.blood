@@ -1,0 +1,41 @@
+namespace bloodtoys
+
+/// Product version; tests keep this equal to the `version` field in `package.blood`.
+pub const VERSION: str = "0.1.0"
+
+/// Whether `s` is a `MAJOR.MINOR.PATCH` version made only of ASCII digits.
+pub fn is_semver_core(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 3 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        for c in part.chars() {
+            if c < '0' || c > '9' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether manifest text declares `version: "<version>"`.
+pub fn version_matches_manifest(version: str, manifest: str) -> bool {
+    for line in manifest.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("version:") {
+            let rest = trimmed[8..trimmed.len()].trim()
+            if rest.len() != version.len() + 2 {
+                return false
+            }
+            if !rest.starts_with("\"") || !rest.ends_with("\"") {
+                return false
+            }
+            return rest[1..1 + version.len()] == version
+        }
+    }
+    false
+}

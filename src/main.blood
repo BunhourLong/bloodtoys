@@ -1,0 +1,5 @@
+namespace bloodtoys
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    dispatch(std.os.args())
+}

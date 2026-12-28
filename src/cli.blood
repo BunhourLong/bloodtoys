@@ -1,0 +1,220 @@
+namespace bloodtoys
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    App
+    Version
+    SelfTest
+}
+
+pub struct Cli {
+    pub action: Action
+    pub report: Option<str>
+}
+
+pub enum ParseError {
+    UnknownFlag(str)
+    MissingReportPath
+}
+
+/// Output text and pass/fail status of the headless selftest.
+pub struct SelftestResult {
+    pub text: str
+    pub ok: bool
+}
+
+pub fn usage_line() -> str {
+    "usage: BloodToys [--version] [--selftest] [--report FILE]"
+}
+
+pub fn parse_error_message(e: ParseError) -> str {
+    match e {
+        .UnknownFlag(flag) => "unknown flag: $flag",
+        .MissingReportPath => "missing value for --report",
+    }
+}
+
+pub fn parse_args(args: [str]) -> Result<Cli, ParseError> {
+    let action = Action.App
+    let report: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--version" {
+            action = .Version
+            i += 1
+        } else if arg == "--selftest" {
+            action = .SelfTest
+            i += 1
+        } else if arg == "--report" {
+            if i + 1 >= args.len() {
+                return .Err(.MissingReportPath)
+            }
+            report = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            return .Err(.UnknownFlag(arg.clone()))
+        }
+    }
+    .Ok(Cli { action, report })
+}
+
+pub fn to_args(move cli: Cli) -> Vec<str> {
+    let args: Vec<str> = []
+    match cli.action {
+        .Version => args.push("--version"),
+        .SelfTest => args.push("--selftest"),
+        .App => (),
+    }
+    match cli.report {
+        .Some(path) => {
+            args.push("--report")
+            args.push(path)
+        }
+        .None => (),
+    }
+    args
+}
+
+pub fn version_text() -> str {
+    "BloodToys $VERSION\n"
+}
+
+fn same_args(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn args_round_trip(args: [str]) -> bool {
+    let .Ok(cli) = parse_args(args) else {
+        return false
+    }
+    let rendered = to_args(move cli)
+    same_args(rendered, args)
+}
+
+pub fn utf8_args_round_trip() -> bool {
+    let args = ["--version", "--report", "résumé-тест-テスト-😀.txt"]
+    if !args_round_trip(args) {
+        return false
+    }
+    let .Ok(cli) = parse_args(args) else {
+        return false
+    }
+    let rendered = to_args(move cli)
+    rendered.len() == 3 && rendered[2] == "résumé-тест-テスト-😀.txt"
+}
+
+pub fn selftest_result(manifest: Option<str>) -> SelftestResult {
+    let out = ""
+    let ok = true
+
+    let manifest_ok = match manifest {
+        .Some(text) => version_matches_manifest(VERSION, text),
+        .None => false,
+    }
+    if manifest_ok {
+        out.push("ok version_matches_manifest\n")
+    } else {
+        out.push("FAIL version_matches_manifest\n")
+        ok = false
+    }
+
+    let semver_ok = is_semver_core(VERSION)
+    if semver_ok {
+        out.push("ok version_is_semver\n")
+    } else {
+        out.push("FAIL version_is_semver\n")
+        ok = false
+    }
+
+    let cli_ok = args_round_trip(["--selftest", "--report", "report.txt"])
+    if cli_ok {
+        out.push("ok cli_parser_round_trips\n")
+    } else {
+        out.push("FAIL cli_parser_round_trips\n")
+        ok = false
+    }
+
+    let utf8_ok = utf8_args_round_trip()
+    if utf8_ok {
+        out.push("ok utf8_arguments_survive\n")
+    } else {
+        out.push("FAIL utf8_arguments_survive\n")
+        ok = false
+    }
+
+    if ok {
+        out.push("selftest: ok\n")
+    } else {
+        out.push("selftest: failed\n")
+    }
+    SelftestResult { text: out, ok }
+}
+
+pub fn run_selftest() -> SelftestResult needs { std.sys.Fs } {
+    let manifest: Option<str> = try {
+        .Some(std.sys.Fs.read_text("package.blood")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    selftest_result(manifest)
+}
+
+fn emit_output(text: str, report: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let _ = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    match report {
+        .Some(path) => {
+            let wrote = try {
+                std.sys.write_text(path, text)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if wrote {
+                0
+            } else {
+                std.sys.Stdio.eprintln("error: cannot write report file: $path")
+                1
+            }
+        }
+        .None => 0,
+    }
+}
+
+pub fn dispatch(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let parsed = parse_args(args)
+    let cli = match parsed {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(parse_error_message(e))
+            std.sys.Stdio.eprintln(usage_line())
+            return 2
+        }
+    }
+    let Cli { action, report } = cli
+    match action {
+        .Version => emit_output(version_text(), report),
+        .SelfTest => {
+            let result = run_selftest()
+            let code = emit_output(result.text, report)
+            if result.ok { code } else { 1 }
+        }
+        .App => emit_output(version_text(), report),
+    }
+}
