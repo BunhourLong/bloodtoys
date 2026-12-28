@@ -1,0 +1,345 @@
+namespace bloodtoys
+
+// Match-score tiers. The 1,000,000 gap between tiers is larger than the largest
+// possible within-tier adjustment (448,000 quality bonus + 200,000 length penalty),
+// so a better tier always beats a worse one regardless of title length or bonuses.
+priv const SCORE_TIER_EXACT: i64 = 5_000_000
+priv const SCORE_TIER_PREFIX: i64 = 4_000_000
+priv const SCORE_TIER_WORD_BOUNDARY: i64 = 3_000_000
+priv const SCORE_TIER_SUBSTRING: i64 = 2_000_000
+priv const SCORE_TIER_SCATTERED: i64 = 1_000_000
+
+priv const SCORE_LENGTH_PENALTY_PER_CHAR: u64 = 100
+priv const SCORE_LENGTH_PENALTY_CAP: u64 = 2_000
+
+/// Case-insensitive normalization used for queries, titles and aliases. ASCII text
+/// takes the byte-wise fast path; non-ASCII text uses Unicode simple lowercase.
+priv fn normalize_text(s: str) -> str {
+    if std.text.is_ascii(s) {
+        return std.text.ascii_lower_str(s)
+    }
+    std.text.lower(s)
+}
+
+/// Penalty that makes a shorter title win when match quality is otherwise equal.
+priv fn length_penalty(title_chars: u64) -> i64 {
+    let n = std.num.min(title_chars, SCORE_LENGTH_PENALTY_CAP)
+    (n * SCORE_LENGTH_PENALTY_PER_CHAR).to_i64()
+}
+
+/// Within-tier quality from match statistics. Kept in [0, 448_000] so it can
+/// never cross a tier boundary.
+priv fn quality_from_stats(boundary_hits: u64, adjacent: u64, start: u64, span: u64, qlen: u64) -> i64 {
+    let b = std.num.min(boundary_hits, 64u64) * 4_000u64
+    let a = std.num.min(adjacent, 64u64) * 2_000u64
+    let start_bonus = (64u64 - std.num.min(start, 64u64)) * 500u64
+    let gap = if span > qlen { span - qlen } else { 0u64 }
+    let span_bonus = (64u64 - std.num.min(gap, 64u64)) * 500u64
+    (b + a + start_bonus + span_bonus).to_i64()
+}
+
+/// Scores a pre-normalized query against a pre-normalized title/alias. Returns
+/// None when the query is not a subsequence. Allocates nothing.
+///
+/// Tier order: exact whole name, prefix, word-boundary subsequence (first matched
+/// character at a word start), contiguous substring, scattered subsequence.
+priv fn match_quality_normalized(query: str, name: str) -> Option<i64> {
+    if query.len() == 0 {
+        return .Some(0)
+    }
+    if query.len() > name.len() {
+        return .None
+    }
+    if std.text.is_ascii(query) && std.text.is_ascii(name) {
+        return match_ascii(query, name)
+    }
+    match_unicode(query, name)
+}
+
+/// Public scoring entry over pre-normalized text: tier + within-tier quality minus
+/// the shorter-title penalty. Allocation-free; exercised under a zero-heap budget.
+priv fn score_normalized(query: str, title: str) -> Option<i64> {
+    if query.len() == 0 {
+        return .Some(0)
+    }
+    match match_quality_normalized(query, title) {
+        .Some(quality) => .Some(quality - length_penalty(std.text.char_count(title))),
+        .None => .None,
+    }
+}
+
+priv fn ascii_word_start(s: str, i: u64) -> bool {
+    if i == 0 {
+        return true
+    }
+    if !std.text.is_ascii_alnum(s.byte(i)) {
+        return false
+    }
+    !std.text.is_ascii_alnum(s.byte(i - 1))
+}
+
+priv fn match_ascii(query: str, name: str) -> Option<i64> {
+    let qn = query.len()
+    let nn = name.len()
+    if nn == qn {
+        if name == query {
+            return .Some(SCORE_TIER_EXACT)
+        }
+        return .None
+    }
+    if name.starts_with(query) {
+        return .Some(SCORE_TIER_PREFIX)
+    }
+    let q0 = query.byte(0)
+
+    // Word-boundary subsequence: try every word start that can begin the query.
+    let best_wb: i64 = -1
+    let p: u64 = 0
+    while p < nn {
+        if name.byte(p) == q0 && ascii_word_start(name, p) {
+            let qi: u64 = 1
+            let ni: u64 = p + 1
+            let first = p
+            let last = p
+            let boundary: u64 = 1
+            let adjacent: u64 = 0
+            let prev = p
+            while qi < qn && ni < nn {
+                if name.byte(ni) == query.byte(qi) {
+                    if ascii_word_start(name, ni) {
+                        boundary += 1
+                    }
+                    if ni == prev + 1 {
+                        adjacent += 1
+                    }
+                    prev = ni
+                    last = ni
+                    qi += 1
+                }
+                ni += 1
+            }
+            if qi == qn {
+                let span = last - first + 1
+                let qual = SCORE_TIER_WORD_BOUNDARY + quality_from_stats(boundary, adjacent, first, span, qn)
+                if qual > best_wb {
+                    best_wb = qual
+                }
+            }
+        }
+        p += 1
+    }
+    if best_wb >= 0 {
+        return .Some(best_wb)
+    }
+
+    // Contiguous substring.
+    let start: u64 = 0
+    while start + qn <= nn {
+        let k: u64 = 0
+        while k < qn && name.byte(start + k) == query.byte(k) {
+            k += 1
+        }
+        if k == qn {
+            let boundary: u64 = 0
+            let s: u64 = 0
+            while s < qn {
+                if ascii_word_start(name, start + s) {
+                    boundary += 1
+                }
+                s += 1
+            }
+            let qual = SCORE_TIER_SUBSTRING + quality_from_stats(boundary, qn - 1, start, qn, qn)
+            return .Some(qual)
+        }
+        start += 1
+    }
+
+    // Scattered subsequence.
+    let qi: u64 = 0
+    let ni: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    let boundary: u64 = 0
+    let adjacent: u64 = 0
+    let prev: u64 = 0
+    let matched: u64 = 0
+    while ni < nn && qi < qn {
+        if name.byte(ni) == query.byte(qi) {
+            if matched == 0 {
+                first = ni
+            } else {
+                if ni == prev + 1 {
+                    adjacent += 1
+                }
+            }
+            if ascii_word_start(name, ni) {
+                boundary += 1
+            }
+            prev = ni
+            last = ni
+            matched += 1
+            qi += 1
+        }
+        ni += 1
+    }
+    if qi < qn {
+        return .None
+    }
+    let span = last - first + 1
+    .Some(SCORE_TIER_SCATTERED + quality_from_stats(boundary, adjacent, first, span, qn))
+}
+
+priv fn unicode_word_start(s: str, at: u64) -> bool {
+    if at == 0 {
+        return true
+    }
+    let d = std.text.decode_char(s, at)
+    if !std.text.is_alphanumeric(d.c) {
+        return false
+    }
+    let prev_at = std.text.char_start_before(s, at)
+    let pd = std.text.decode_char(s, prev_at)
+    !std.text.is_alphanumeric(pd.c)
+}
+
+priv fn match_unicode(query: str, name: str) -> Option<i64> {
+    let qn = std.text.char_count(query)
+    let nn = std.text.char_count(name)
+    if qn == 0 {
+        return .Some(0)
+    }
+    if qn == nn && name == query {
+        return .Some(SCORE_TIER_EXACT)
+    }
+    if qn < nn && name.starts_with(query) {
+        return .Some(SCORE_TIER_PREFIX)
+    }
+    let qbytes = query.len()
+    let nbytes = name.len()
+    let q0d = std.text.decode_char(query, 0)
+    let q0 = q0d.c
+
+    // Word-boundary subsequence. Quality uses scalar indices so a Unicode title
+    // scores the same as an ASCII title with the same scalar structure.
+    let best_wb: i64 = -1
+    let p: u64 = 0
+    let p_idx: u64 = 0
+    while p < nbytes {
+        let nd = std.text.decode_char(name, p)
+        if nd.c == q0 && unicode_word_start(name, p) {
+            let qi: u64 = 1
+            let ni: u64 = p + nd.len
+            let ni_idx: u64 = p_idx + 1
+            let first_idx: u64 = p_idx
+            let last_idx: u64 = p_idx
+            let boundary: u64 = 1
+            let adjacent: u64 = 0
+            let prev_idx: u64 = p_idx
+            let qpos: u64 = q0d.len
+            while qi < qn && ni < nbytes {
+                let ch = std.text.decode_char(name, ni)
+                let qd = std.text.decode_char(query, qpos)
+                if ch.c == qd.c {
+                    if unicode_word_start(name, ni) {
+                        boundary += 1
+                    }
+                    if ni_idx == prev_idx + 1 {
+                        adjacent += 1
+                    }
+                    prev_idx = ni_idx
+                    last_idx = ni_idx
+                    qpos += qd.len
+                    qi += 1
+                }
+                ni += ch.len
+                ni_idx += 1
+            }
+            if qi == qn {
+                let span = last_idx - first_idx + 1
+                let qual = SCORE_TIER_WORD_BOUNDARY + quality_from_stats(boundary, adjacent, first_idx, span, qn)
+                if qual > best_wb {
+                    best_wb = qual
+                }
+            }
+        }
+        p += nd.len
+        p_idx += 1
+    }
+    if best_wb >= 0 {
+        return .Some(best_wb)
+    }
+
+    // Contiguous substring.
+    let start: u64 = 0
+    let start_idx: u64 = 0
+    while start + qbytes <= nbytes {
+        let kpos: u64 = 0
+        let npos: u64 = start
+        let ok: bool = true
+        while ok && kpos < qbytes && npos < nbytes {
+            let ch = std.text.decode_char(name, npos)
+            let qd = std.text.decode_char(query, kpos)
+            if ch.c != qd.c {
+                ok = false
+            } else {
+                kpos += qd.len
+                npos += ch.len
+            }
+        }
+        if ok && kpos == qbytes {
+            let boundary: u64 = 0
+            let bpos: u64 = start
+            while bpos < npos {
+                if unicode_word_start(name, bpos) {
+                    boundary += 1
+                }
+                bpos += std.text.decode_char(name, bpos).len
+            }
+            let qual = SCORE_TIER_SUBSTRING + quality_from_stats(boundary, qn - 1, start_idx, qn, qn)
+            return .Some(qual)
+        }
+        let sd = std.text.decode_char(name, start)
+        start += sd.len
+        start_idx += 1
+    }
+
+    // Scattered subsequence.
+    let qi: u64 = 0
+    let qpos: u64 = 0
+    let ni: u64 = 0
+    let ni_idx: u64 = 0
+    let first_idx: u64 = 0
+    let last_idx: u64 = 0
+    let boundary: u64 = 0
+    let adjacent: u64 = 0
+    let prev_idx: u64 = 0
+    let matched: u64 = 0
+    while ni < nbytes && qi < qn {
+        let ch = std.text.decode_char(name, ni)
+        let qd = std.text.decode_char(query, qpos)
+        if ch.c == qd.c {
+            if matched == 0 {
+                first_idx = ni_idx
+            } else {
+                if ni_idx == prev_idx + 1 {
+                    adjacent += 1
+                }
+            }
+            if unicode_word_start(name, ni) {
+                boundary += 1
+            }
+            prev_idx = ni_idx
+            last_idx = ni_idx
+            matched += 1
+            qi += 1
+            qpos += qd.len
+        }
+        ni += ch.len
+        ni_idx += 1
+    }
+    if qi < qn {
+        return .None
+    }
+    let span = last_idx - first_idx + 1
+    .Some(SCORE_TIER_SCATTERED + quality_from_stats(boundary, adjacent, first_idx, span, qn))
+}

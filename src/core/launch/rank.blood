@@ -1,0 +1,380 @@
+namespace bloodtoys
+
+priv const DEFAULT_MAX_RESULTS: u64 = 8
+
+/// Per-query input: the clock used for frecency decay, the result limit, and the
+/// frecency table. The clock is injected (no hidden wall clock in the pure core).
+priv struct Context {
+    pub now_unix: u64
+    pub max_results: u64
+    pub frecency: FrecencyIndex
+}
+
+priv fn context_new(now_unix: u64) -> Context {
+    Context {
+        now_unix,
+        max_results: DEFAULT_MAX_RESULTS,
+        frecency: frecency_index_new(),
+    }
+}
+
+/// A candidate plus everything the hot scoring loop precomputes once per batch:
+/// normalized title/aliases, the scalar title length and the frecency key.
+priv struct PreparedCandidate {
+    pub candidate: Candidate
+    pub weight: i64
+    pub provider_order: u64
+    pub frecency_key: str
+    title_norm: str
+    title_chars: u64
+    aliases_norm: Vec<str>
+}
+
+priv fn prepare_candidate(move c: Candidate, weight: i64, provider_order: u64) -> PreparedCandidate {
+    let title_norm = normalize_text(c.title)
+    let title_chars = std.text.char_count(title_norm)
+    let aliases_norm: Vec<str> = Vec.with_capacity<str>(c.aliases.len())
+    for a in c.aliases {
+        aliases_norm.push(normalize_text(a))
+    }
+    let key = frecency_key(c.provider, c.id)
+    PreparedCandidate {
+        candidate: c,
+        weight,
+        provider_order,
+        frecency_key: key,
+        title_norm,
+        title_chars,
+        aliases_norm,
+    }
+}
+
+/// Normalizes one candidate batch once; the scoring loop never normalizes text.
+priv fn prepare_candidates(move cs: Vec<Candidate>, weight: i64, provider_order: u64) -> Vec<PreparedCandidate> {
+    let out: Vec<PreparedCandidate> = Vec.with_capacity<PreparedCandidate>(cs.len())
+    for c in move cs {
+        out.push(prepare_candidate(move c, weight, provider_order))
+    }
+    out
+}
+
+/// Match score of one prepared candidate against a normalized query: the best
+/// match quality across the title and aliases, minus the shorter-title penalty.
+priv fn PreparedCandidate.match_score(p: PreparedCandidate, query_norm: str) -> Option<i64> {
+    if query_norm.len() == 0 {
+        return .Some(0)
+    }
+    let best: i64 = -1
+    match match_quality_normalized(query_norm, p.title_norm) {
+        .Some(q) => {
+            if q > best {
+                best = q
+            }
+        }
+        .None => (),
+    }
+    for a in p.aliases_norm {
+        match match_quality_normalized(query_norm, a) {
+            .Some(q) => {
+                if q > best {
+                    best = q
+                }
+            }
+            .None => (),
+        }
+    }
+    if best < 0 {
+        return .None
+    }
+    .Some(best - length_penalty(p.title_chars))
+}
+
+/// Ranking key for one matched candidate. The index points into the prepared batch.
+@derive(Copy, Eq, Show)
+priv struct ScoredEntry {
+    pub index: u64
+    pub final_score: i64
+    pub frecency: i64
+}
+
+priv fn cmp_i64_desc(a: i64, b: i64) -> Ordering {
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_u64_asc(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Tie-break chain shared by both ranking modes after final score/frecency:
+/// title case-insensitive ascending, provider order, item id ascending, then
+/// deterministic fallbacks for malformed duplicate ids.
+priv fn compare_prepared_rest(a: ScoredEntry, b: ScoredEntry, entries: [PreparedCandidate]) -> Ordering {
+    let ea = entries[a.index]
+    let eb = entries[b.index]
+    let t = std.text.cmp(ea.title_norm, eb.title_norm)
+    if t != .Equal {
+        return t
+    }
+    let po = cmp_u64_asc(ea.provider_order, eb.provider_order)
+    if po != .Equal {
+        return po
+    }
+    let id = std.text.cmp(ea.candidate.id, eb.candidate.id)
+    if id != .Equal {
+        return id
+    }
+    let rt = std.text.cmp(ea.candidate.title, eb.candidate.title)
+    if rt != .Equal {
+        return rt
+    }
+    let st = std.text.cmp(ea.candidate.subtitle, eb.candidate.subtitle)
+    if st != .Equal {
+        return st
+    }
+    let ca = std.text.cmp(ea.candidate.category, eb.candidate.category)
+    if ca != .Equal {
+        return ca
+    }
+    let da = cmp_u64_asc(ea.candidate.default_action, eb.candidate.default_action)
+    if da != .Equal {
+        return da
+    }
+    let ic = compare_icon(ea.candidate.icon, eb.candidate.icon)
+    if ic != .Equal {
+        return ic
+    }
+    let al = compare_str_lists(ea.candidate.aliases, eb.candidate.aliases)
+    if al != .Equal {
+        return al
+    }
+    compare_actions(ea.candidate.actions, eb.candidate.actions)
+}
+
+priv fn compare_str_lists(a: [str], b: [str]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n {
+        let c = std.text.cmp(a[i], b[i])
+        if c != .Equal {
+            return c
+        }
+        i += 1
+    }
+    cmp_u64_asc(a.len(), b.len())
+}
+
+priv fn icon_rank(icon: IconRef) -> u64 {
+    match icon {
+        .App { .. } => 0,
+        .File { .. } => 1,
+        .Symbol { .. } => 2,
+        .None => 3,
+    }
+}
+
+priv fn compare_icon(a: IconRef, b: IconRef) -> Ordering {
+    let r = cmp_u64_asc(icon_rank(a), icon_rank(b))
+    if r != .Equal {
+        return r
+    }
+    match (a, b) {
+        (.App { path: pa }, .App { path: pb }) => std.text.cmp(pa, pb),
+        (.File { path: pa }, .File { path: pb }) => std.text.cmp(pa, pb),
+        (.Symbol { name: na }, .Symbol { name: nb }) => std.text.cmp(na, nb),
+        _ => .Equal,
+    }
+}
+
+priv fn compare_actions(a: [CandidateAction], b: [CandidateAction]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n {
+        let id = std.text.cmp(a[i].id, b[i].id)
+        if id != .Equal {
+            return id
+        }
+        let label = std.text.cmp(a[i].label, b[i].label)
+        if label != .Equal {
+            return label
+        }
+        let shortcut = std.text.cmp(a[i].shortcut, b[i].shortcut)
+        if shortcut != .Equal {
+            return shortcut
+        }
+        i += 1
+    }
+    cmp_u64_asc(a.len(), b.len())
+}
+
+/// Non-empty query order: final score desc, frecency desc, title asc, provider order, id.
+priv fn compare_scored(a: ScoredEntry, b: ScoredEntry, entries: [PreparedCandidate]) -> Ordering {
+    let f = cmp_i64_desc(a.final_score, b.final_score)
+    if f != .Equal {
+        return f
+    }
+    let frec = cmp_i64_desc(a.frecency, b.frecency)
+    if frec != .Equal {
+        return frec
+    }
+    compare_prepared_rest(a, b, entries)
+}
+
+/// Empty query order: frecency desc first, then the tie-break chain below
+/// (final score desc, title asc, provider order, id asc).
+priv fn compare_empty(a: ScoredEntry, b: ScoredEntry, entries: [PreparedCandidate]) -> Ordering {
+    let frec = cmp_i64_desc(a.frecency, b.frecency)
+    if frec != .Equal {
+        return frec
+    }
+    let f = cmp_i64_desc(a.final_score, b.final_score)
+    if f != .Equal {
+        return f
+    }
+    compare_prepared_rest(a, b, entries)
+}
+
+priv fn normalize_query(parsed: ParsedQuery) -> str {
+    normalize_text(parsed.text.trim())
+}
+
+priv fn ranked_before(a: ScoredEntry, b: ScoredEntry, entries: [PreparedCandidate], empty: bool) -> Ordering {
+    if empty {
+        compare_empty(a, b, entries)
+    } else {
+        compare_scored(a, b, entries)
+    }
+}
+
+/// Keeps `ranked` sorted and bounded to `limit`: equivalent to sorting every match
+/// and truncating to top N, but allocates only N slots instead of one per match.
+priv fn insert_ranked(
+    mut ranked: Vec<ScoredEntry>,
+    entry: ScoredEntry,
+    limit: u64,
+    entries: [PreparedCandidate],
+    empty: bool,
+) {
+    if limit == 0 {
+        return
+    }
+    if ranked.len() >= limit {
+        let last = ranked[ranked.len() - 1]
+        match ranked_before(entry, last, entries, empty) {
+            .Less => (),
+            _ => return,
+        }
+        ranked[ranked.len() - 1] = entry
+    } else {
+        ranked.push(entry)
+    }
+    let j: u64 = ranked.len() - 1
+    while j > 0 {
+        let cur = ranked[j]
+        let prev = ranked[j - 1]
+        match ranked_before(cur, prev, entries, empty) {
+            .Less => {
+                ranked[j] = prev
+                ranked[j - 1] = cur
+                j -= 1
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Scores, filters, and keeps the sorted top-N of a prepared batch. `query_norm` is
+/// already normalized and trimmed; an empty query ranks every entry by frecency.
+priv fn rank_prepared(entries: [PreparedCandidate], query_norm: str, ctx: Context) -> Vec<Candidate> {
+    let empty = query_norm.len() == 0
+    let limit = std.num.min(ctx.max_results, entries.len())
+    let ranked: Vec<ScoredEntry> = Vec.with_capacity<ScoredEntry>(limit)
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if empty {
+            let frec = frecency_index_boost(ctx.frecency, e.frecency_key, ctx.now_unix)
+            insert_ranked(mut ranked, ScoredEntry { index: i, final_score: e.weight + frec, frecency: frec }, limit, entries, true)
+        } else {
+            match e.match_score(query_norm) {
+                .Some(match_score) => {
+                    let frec = frecency_index_boost(ctx.frecency, e.frecency_key, ctx.now_unix)
+                    insert_ranked(
+                        mut ranked,
+                        ScoredEntry {
+                            index: i,
+                            final_score: match_score + e.weight + frec,
+                            frecency: frec,
+                        },
+                        limit,
+                        entries,
+                        false,
+                    )
+                }
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    let out: Vec<Candidate> = Vec.with_capacity<Candidate>(ranked.len())
+    let k: u64 = 0
+    while k < ranked.len() {
+        out.push(entries[ranked[k].index].candidate.clone())
+        k += 1
+    }
+    out
+}
+
+/// A candidate set of one provider prepared once and reused across keystrokes.
+/// Direct queries for other providers return no results. A non-global batch answers
+/// only direct queries and the empty global query (its defaults view); non-empty
+/// global queries skip it, mirroring registry routing.
+priv struct PreparedBatch {
+    pub provider: ProviderId
+    pub is_global: bool
+    pub weight: i64
+    pub provider_order: u64
+    pub entries: Vec<PreparedCandidate>
+}
+
+priv fn prepared_batch_new(
+    provider: ProviderId,
+    is_global: bool,
+    weight: i64,
+    provider_order: u64,
+    move candidates: Vec<Candidate>,
+) -> PreparedBatch {
+    let entries = prepare_candidates(move candidates, weight, provider_order)
+    PreparedBatch { provider, is_global, weight, provider_order, entries }
+}
+
+priv fn prepared_batch_query(batch: PreparedBatch, input: str, ctx: Context) -> Vec<Candidate> {
+    let parsed = parse_query(input)
+    let qnorm = normalize_query(parsed)
+    match parsed.route {
+        .Direct(target) => {
+            if target != batch.provider {
+                let none: Vec<Candidate> = []
+                return none
+            }
+        }
+        .Global => {
+            if !batch.is_global && qnorm.len() > 0 {
+                let none: Vec<Candidate> = []
+                return none
+            }
+        }
+    }
+    rank_prepared(batch.entries, qnorm, ctx)
+}

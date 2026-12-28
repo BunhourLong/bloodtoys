@@ -1,0 +1,101 @@
+namespace bloodtoys
+
+/// How often and when an item was last launched.
+@derive(Copy, Eq, Show)
+priv struct FrecencyEntry {
+    pub uses: u64 = 0
+    pub last_used_unix: u64 = 0
+}
+
+// Decay tiers (inclusive upper bounds on age) and the points one use is worth in
+// each tier. A fresh use is worth 1,000; a use older than 30 days is worth 100.
+priv const FRECENCY_FRESH_WINDOW_SECS: u64 = 86_400
+priv const FRECENCY_WEEK_WINDOW_SECS: u64 = 604_800
+priv const FRECENCY_MONTH_WINDOW_SECS: u64 = 2_592_000
+priv const FRECENCY_FRESH_POINTS: u64 = 1_000
+priv const FRECENCY_WEEK_POINTS: u64 = 600
+priv const FRECENCY_MONTH_POINTS: u64 = 300
+priv const FRECENCY_OLD_POINTS: u64 = 100
+
+/// The ranking boost of one entry at `now_unix`: 0 when unseen or never used,
+/// strictly increasing with uses, and decaying in the tiers ≤24 h, ≤7 d, ≤30 d, older.
+priv fn frecency_boost(entry: FrecencyEntry, now_unix: u64) -> i64 {
+    if entry.uses == 0 {
+        return 0
+    }
+    let age = if now_unix > entry.last_used_unix {
+        now_unix - entry.last_used_unix
+    } else {
+        0u64
+    }
+    let points = if age <= FRECENCY_FRESH_WINDOW_SECS {
+        FRECENCY_FRESH_POINTS
+    } else if age <= FRECENCY_WEEK_WINDOW_SECS {
+        FRECENCY_WEEK_POINTS
+    } else if age <= FRECENCY_MONTH_WINDOW_SECS {
+        FRECENCY_MONTH_POINTS
+    } else {
+        FRECENCY_OLD_POINTS
+    }
+    let raw = entry.uses.saturating_mul(points)
+    let cap: u64 = 9_223_372_036_854_775_807
+    if raw > cap {
+        return 9_223_372_036_854_775_807
+    }
+    raw.to_i64()
+}
+
+/// Stable key for frecency state: `"provider:id"`.
+priv fn frecency_key(provider: ProviderId, id: str) -> str {
+    let p = provider_id_str(provider)
+    let key = std.text.with_capacity(p.len() + 1 + id.len())
+    key.push(p)
+    std.text.push_byte(mut key, 58u8)
+    key.push(id)
+    key
+}
+
+/// In-memory frecency table. Persistence belongs to the history/frecency task.
+priv struct FrecencyIndex {
+    entries: Map<str, FrecencyEntry>
+}
+
+priv fn frecency_index_new() -> FrecencyIndex {
+    FrecencyIndex { entries: Map.new<str, FrecencyEntry>() }
+}
+
+priv fn frecency_index_set(mut f: FrecencyIndex, key: str, entry: FrecencyEntry) {
+    f.entries.insert(key.clone(), entry)
+}
+
+priv fn frecency_index_set_item(mut f: FrecencyIndex, provider: ProviderId, id: str, entry: FrecencyEntry) {
+    frecency_index_set(mut f, frecency_key(provider, id), entry)
+}
+
+priv fn frecency_index_lookup(f: FrecencyIndex, key: str) -> Option<FrecencyEntry> {
+    match f.entries.lookup(key) {
+        .Some(e) => .Some(e),
+        .None => .None,
+    }
+}
+
+priv fn frecency_index_boost(f: FrecencyIndex, key: str, now_unix: u64) -> i64 {
+    match f.entries.get_view(key) {
+        .Some(entry) => frecency_boost(entry, now_unix),
+        .None => 0,
+    }
+}
+
+/// Records one launch of `provider:id` at `now_unix`.
+priv fn frecency_index_record_use(mut f: FrecencyIndex, provider: ProviderId, id: str, now_unix: u64) {
+    let key = frecency_key(provider, id)
+    let entry = match f.entries.lookup(key) {
+        .Some(e) => FrecencyEntry { uses: e.uses.saturating_add(1), last_used_unix: now_unix },
+        .None => FrecencyEntry { uses: 1, last_used_unix: now_unix },
+    }
+    f.entries.insert(key, entry)
+}
+
+priv fn frecency_index_len(f: FrecencyIndex) -> u64 {
+    f.entries.len()
+}

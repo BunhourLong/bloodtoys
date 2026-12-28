@@ -1,0 +1,8 @@
+namespace bloodtoys.launchbench
+
+/// Local launcher-core benchmark report (`blood run bloodtoys.launchbench.main -- --iterations N`).
+/// Prints p50/p95/p99 for the five query shapes against the P4 gate.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    bloodtoys.run_launch_bench_cli(args)?
+}

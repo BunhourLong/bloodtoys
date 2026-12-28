@@ -1,0 +1,332 @@
+namespace bloodtoys
+
+fn rc(id: str, title: str) -> Candidate {
+    Candidate {
+        provider: .Apps,
+        id: id.clone(),
+        title: title.clone(),
+    }
+}
+
+fn rc_provider(provider: ProviderId, id: str, title: str) -> Candidate {
+    Candidate {
+        provider,
+        id: id.clone(),
+        title: title.clone(),
+    }
+}
+
+fn rc_alias(id: str, title: str, alias: str) -> Candidate {
+    Candidate {
+        provider: .Apps,
+        id: id.clone(),
+        title: title.clone(),
+        aliases: [alias.clone()],
+    }
+}
+
+fn result_ids(results: [Candidate]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in results {
+        out.push(r.id.clone())
+    }
+    out
+}
+
+fn ranked_ids(titles: [str], rot: u64) -> Vec<str> {
+    let cs: Vec<Candidate> = []
+    let n = titles.len()
+    let i: u64 = 0
+    while i < n {
+        let idx = (i * 7 + rot) % n
+        cs.push(rc(titles[idx], titles[idx]))
+        i += 1
+    }
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let res = prepared_batch_query(batch, "code", context_new(0))
+    result_ids(res)
+}
+
+test "empty query orders by frecency then tie-breaks and truncates" {
+    let cs: Vec<Candidate> = [rc("a", "Zulu"), rc("b", "Alpha"), rc("c", "Mike"), rc("d", "Bravo")]
+    let batch = prepared_batch_new(.Apps, true, 10, 0, move cs)
+    let ctx = context_new(5_000)
+    ctx.max_results = 3
+    frecency_index_set_item(mut ctx.frecency, .Apps, "c", FrecencyEntry { uses: 5, last_used_unix: 4_900 })
+    let res = prepared_batch_query(batch, "", ctx)
+    assert res.len() == 3
+    let got = result_ids(res)
+    assert got[0] == "c"
+    assert got[1] == "b"
+    assert got[2] == "d"
+
+    // Whitespace-only global queries behave like the empty query.
+    let ws = prepared_batch_query(batch, "   ", ctx)
+    let ws_ids = result_ids(ws)
+    assert ws_ids[0] == "c"
+    assert ws_ids[1] == "b"
+}
+
+test "empty query defaults to eight results" {
+    let cs: Vec<Candidate> = []
+    let i: u64 = 0
+    while i < 12 {
+        let title = std.text.with_capacity(16)
+        title.push("App ")
+        std.text.push_u64(mut title, i)
+        let id = std.text.with_capacity(8)
+        id.push("a")
+        std.text.push_u64(mut id, i)
+        cs.push(rc(id, title))
+        i += 1
+    }
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let res = prepared_batch_query(batch, "", context_new(0))
+    assert res.len() == 8
+}
+
+test "max_results truncates after sorting and handles zero" {
+    let cs: Vec<Candidate> = [rc("1", "Codex"), rc("2", "Codec"), rc("3", "Code")]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let ctx = context_new(0)
+    ctx.max_results = 2
+    let res = prepared_batch_query(batch, "cod", ctx)
+    assert res.len() == 2
+    assert res[0].id == "3"
+    assert res[1].id == "2"
+    ctx.max_results = 0
+    assert prepared_batch_query(batch, "cod", ctx).len() == 0
+}
+
+test "alias exact match beats title prefix match" {
+    let cs: Vec<Candidate> = [
+        rc_alias("mozilla", "Mozilla Browser", "firefox"),
+        rc("beta", "Firefox Beta"),
+    ]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let res = prepared_batch_query(batch, "firefox", context_new(0))
+    assert res.len() == 2
+    assert res[0].id == "mozilla"
+    assert res[1].id == "beta"
+}
+
+test "unicode and mixed-case aliases match" {
+    let cs: Vec<Candidate> = [rc_alias("cafe", "Coffee Shop", "CAFÉ"), rc("tea", "Thé")]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let res = prepared_batch_query(batch, "café", context_new(0))
+    assert res.len() == 1
+    assert res[0].id == "cafe"
+}
+
+test "non-matching candidates are dropped from prepare_batch results" {
+    let cs: Vec<Candidate> = [rc("fox", "Firefox"), rc("zed", "Zed")]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let res = prepared_batch_query(batch, "fire", context_new(0))
+    assert res.len() == 1
+    assert res[0].id == "fox"
+}
+
+test "frecency enters the final score and uses the injected now_unix" {
+    let cs: Vec<Candidate> = [rc("fox", "Firefox"), rc("beta", "Firefox Beta")]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let ctx_fresh = context_new(200)
+    frecency_index_set_item(mut ctx_fresh.frecency, .Apps, "beta", FrecencyEntry { uses: 1, last_used_unix: 100 })
+    let fresh = prepared_batch_query(batch, "fire", ctx_fresh)
+    assert fresh[0].id == "beta"
+
+    let ctx_old = context_new(4_000_100)
+    frecency_index_set_item(mut ctx_old.frecency, .Apps, "beta", FrecencyEntry { uses: 1, last_used_unix: 100 })
+    let old = prepared_batch_query(batch, "fire", ctx_old)
+    assert old[0].id == "fox"
+}
+
+test "tie-break chain: final score, frecency, title, then item id" {
+    // Different match scores compensated by frecency so the final score ties.
+    // "Code" (length 4) scores 100 higher than "Codec" (length 5); an old
+    // single use of "Codec" adds 100, so both reach the same final score.
+    let cs: Vec<Candidate> = [rc("short", "Code"), rc("long", "Codec")]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let ctx = context_new(4_000_000)
+    frecency_index_set_item(mut ctx.frecency, .Apps, "long", FrecencyEntry { uses: 1, last_used_unix: 0 })
+    let tied = prepared_batch_query(batch, "cod", ctx)
+    assert tied.len() == 2
+    assert tied[0].id == "long"
+    assert tied[1].id == "short"
+
+    // Same score and frecency: case-insensitive title ascending. "copper" sorts
+    // before "cobalt" by raw bytes (C < c), but case-insensitively cobalt wins.
+    let cs2: Vec<Candidate> = [rc("copper", "Copper"), rc("cobalt", "cobalt")]
+    let batch2 = prepared_batch_new(.Apps, true, 0, 0, move cs2)
+    let titled = prepared_batch_query(batch2, "co", context_new(0))
+    assert titled[0].id == "cobalt"
+    assert titled[1].id == "copper"
+
+    // Same title, score and frecency: item id ascending.
+    let cs3: Vec<Candidate> = [rc("b", "Code"), rc("a", "Code")]
+    let batch3 = prepared_batch_new(.Apps, true, 0, 0, move cs3)
+    let by_id = prepared_batch_query(batch3, "code", context_new(0))
+    assert by_id[0].id == "a"
+    assert by_id[1].id == "b"
+}
+
+test "shuffling input candidates does not change the output" {
+    let titles: Vec<str> = [
+        "Code::Blocks",
+        "Codec Tweak Tool",
+        "Visual Studio Code",
+        "Code",
+        "Xcode",
+        "Codex",
+    ]
+    let base = ranked_ids(titles, 0)
+    assert base.len() == 6
+    assert base[0] == "Code"
+    assert base[1] == "Codex"
+    assert base[2] == "Code::Blocks"
+    assert base[3] == "Codec Tweak Tool"
+    assert base[4] == "Visual Studio Code"
+    assert base[5] == "Xcode"
+    let r1 = ranked_ids(titles, 1)
+    let r2 = ranked_ids(titles, 2)
+    let r5 = ranked_ids(titles, 5)
+    assert result_ids_equal(base, r1)
+    assert result_ids_equal(base, r2)
+    assert result_ids_equal(base, r5)
+}
+
+fn result_ids_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+test "repeated queries are deterministic" {
+    let cs: Vec<Candidate> = [rc("a", "Firefox"), rc("b", "File Explorer"), rc("c", "Firefly")]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let ctx = context_new(1234)
+    let first = prepared_batch_query(batch, "fi", ctx)
+    let second = prepared_batch_query(batch, "fi", ctx)
+    assert result_ids_equal(result_ids(first), result_ids(second))
+}
+
+test "prepared batch routes direct queries only to its provider" {
+    let cs: Vec<Candidate> = [rc("fox", "Firefox")]
+    let apps = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    assert prepared_batch_query(apps, "=2+2", context_new(0)).len() == 0
+    let cs2: Vec<Candidate> = [
+        Candidate {
+            provider: .Calculator,
+            id: "calc",
+            title: "2+2 = 4",
+            aliases: ["2+2"],
+        },
+    ]
+    let calc = prepared_batch_new(.Calculator, false, 0, 1, move cs2)
+    let res = prepared_batch_query(calc, "= 2+2", context_new(0))
+    assert res.len() == 1
+    assert res[0].id == "calc"
+    let c2: Vec<Candidate> = [
+        Candidate {
+            provider: .Calculator,
+            id: "calc",
+            title: "2+2 = 4",
+            aliases: ["2+2"],
+        },
+    ]
+    let calc2 = prepared_batch_new(.Calculator, false, 0, 1, move c2)
+    // A non-global batch does not answer plain global queries.
+    assert prepared_batch_query(calc2, "2+2", context_new(0)).len() == 0
+}
+
+test "non-global prepared batch answers empty global queries with its entries" {
+    let cs: Vec<Candidate> = [
+        rc_provider(.Calculator, "a", "Zulu"),
+        rc_provider(.Calculator, "b", "Alpha"),
+    ]
+    let batch = prepared_batch_new(.Calculator, false, 0, 1, move cs)
+    let ctx = context_new(1_000)
+    frecency_index_set_item(mut ctx.frecency, .Calculator, "a", FrecencyEntry { uses: 2, last_used_unix: 1_000 })
+    let empty = prepared_batch_query(batch, "", ctx)
+    assert empty.len() == 2
+    assert empty[0].id == "a"
+    let ws = prepared_batch_query(batch, "   ", context_new(0))
+    assert ws.len() == 2
+    assert ws[0].id == "b"
+    // Non-empty global queries still skip a non-global batch.
+    assert prepared_batch_query(batch, "2+2", context_new(0)).len() == 0
+}
+
+test "duplicate provider ids fall through a full deterministic fallback order" {
+    let ctx = context_new(0)
+    ctx.max_results = 1
+    let cs1: Vec<Candidate> = [
+        dup_candidate("beta", "b", "Beta"),
+        dup_candidate("alpha", "a", "Alpha"),
+    ]
+    let one = prepared_batch_query(prepared_batch_new(.Apps, true, 0, 0, move cs1), "code", ctx)
+    let cs2: Vec<Candidate> = [
+        dup_candidate("alpha", "a", "Alpha"),
+        dup_candidate("beta", "b", "Beta"),
+    ]
+    let two = prepared_batch_query(prepared_batch_new(.Apps, true, 0, 0, move cs2), "code", ctx)
+    assert one.len() == 1
+    assert two.len() == 1
+    assert one[0].aliases[0] == "alpha"
+    assert two[0].aliases[0] == "alpha"
+
+    let full_ctx = context_new(0)
+    let cs3: Vec<Candidate> = [
+        dup_candidate("beta", "b", "Beta"),
+        dup_candidate("alpha", "a", "Alpha"),
+    ]
+    let full = prepared_batch_query(prepared_batch_new(.Apps, true, 0, 0, move cs3), "code", full_ctx)
+    assert full.len() == 2
+    assert full[0].aliases[0] == "alpha"
+    assert full[1].aliases[0] == "beta"
+}
+
+fn dup_candidate(alias: str, icon_name: str, action_label: str) -> Candidate {
+    Candidate {
+        provider: .Apps,
+        id: "dup",
+        title: "Code",
+        subtitle: "Same",
+        aliases: [alias.clone()],
+        icon: .Symbol { name: icon_name.clone() },
+        category: "Apps",
+        actions: [CandidateAction { id: "open", label: action_label.clone(), shortcut: "Enter" }],
+        default_action: 0,
+    }
+}
+
+test "candidate model keeps actions and a default action" {
+    let c = Candidate {
+        provider: .Calculator,
+        id: "calc",
+        title: "2+2 = 4",
+        subtitle: "2 + 2",
+        aliases: ["2+2"],
+        icon: .Symbol { name: "calculator" },
+        category: "Calculator",
+        actions: [
+            CandidateAction { id: "copy", label: "Copy result", shortcut: "Ctrl+C" },
+            CandidateAction { id: "open", label: "Open", shortcut: "Enter" },
+        ],
+        default_action: 1,
+    }
+    assert c.actions.len() == 2
+    assert c.actions[c.default_action].id == "open"
+    assert c.actions[c.default_action].label == "Open"
+    assert c.actions[c.default_action].shortcut == "Enter"
+    assert c.icon is .Symbol { name: "calculator" }
+    assert c.category == "Calculator"
+    assert c.subtitle == "2 + 2"
+}

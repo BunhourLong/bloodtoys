@@ -1,0 +1,79 @@
+namespace bloodtoys
+
+test "unseen and zero-use items get zero boost" {
+    let f = frecency_index_new()
+    assert frecency_index_boost(f, "apps:firefox", 1000) == 0
+    let zero = FrecencyEntry { uses: 0, last_used_unix: 1000 }
+    assert frecency_boost(zero, 1000) == 0
+    let zero_old = FrecencyEntry { uses: 0, last_used_unix: 0 }
+    assert frecency_boost(zero_old, 99_999_999) == 0
+}
+
+test "boost is strictly increasing with uses" {
+    let now: u64 = 10_000
+    let prev = frecency_boost(FrecencyEntry { uses: 1, last_used_unix: 1000 }, now)
+    assert prev > 0
+    let u: u64 = 2
+    while u <= 50 {
+        let cur = frecency_boost(FrecencyEntry { uses: u, last_used_unix: 1000 }, now)
+        assert cur > prev
+        prev = cur
+        u += 1
+    }
+}
+
+test "boost decays in age tiers and hits the exact boundaries" {
+    let last: u64 = 1_000_000
+    let fresh = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last }, last)
+    let fresh_end = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last }, last + 86_400)
+    let week = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last }, last + 86_401)
+    let week_end = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last }, last + 604_800)
+    let month = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last }, last + 604_801)
+    let month_end = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last }, last + 2_592_000)
+    let old = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last }, last + 2_592_001)
+    let ancient = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last }, last + 10_000_000)
+
+    assert fresh == 3_000
+    assert fresh_end == 3_000
+    assert week == 1_800
+    assert week_end == 1_800
+    assert month == 900
+    assert month_end == 900
+    assert old == 300
+    assert ancient == 300
+    assert fresh > week && week > month && month > old
+
+    // A timestamp in the future is treated as fresh (age 0).
+    let future = frecency_boost(FrecencyEntry { uses: 3, last_used_unix: last + 500 }, last)
+    assert future == fresh
+}
+
+test "frecency index keys are provider:id and record_use updates state" {
+    let f = frecency_index_new()
+    assert frecency_key(.Apps, "firefox") == "apps:firefox"
+    assert frecency_key(.Calculator, "2+2") == "calculator:2+2"
+    frecency_index_set_item(mut f, .Apps, "firefox", FrecencyEntry { uses: 2, last_used_unix: 100 })
+    assert frecency_index_len(f) == 1
+    assert frecency_index_lookup(f, "apps:firefox") is .Some(_)
+    assert frecency_index_boost(f, "apps:firefox", 200) == 2_000
+    frecency_index_record_use(mut f, .Apps, "firefox", 300)
+    let e = match frecency_index_lookup(f, "apps:firefox") {
+        .Some(v) => v,
+        .None => FrecencyEntry {},
+    }
+    assert e.uses == 3
+    assert e.last_used_unix == 300
+    frecency_index_record_use(mut f, .Apps, "new", 400)
+    let n = match frecency_index_lookup(f, "apps:new") {
+        .Some(v) => v,
+        .None => FrecencyEntry {},
+    }
+    assert n.uses == 1
+    assert n.last_used_unix == 400
+    assert frecency_index_boost(f, "unknown:key", 400) == 0
+}
+
+test "huge use counts saturate without going negative" {
+    let e = FrecencyEntry { uses: 9_000_000_000_000_000_000, last_used_unix: 0 }
+    assert frecency_boost(e, 0) > 0
+}

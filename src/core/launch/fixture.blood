@@ -1,0 +1,118 @@
+namespace bloodtoys
+
+// Deterministic 5,000-entry fixture for the P4 launcher query budget. The first 18
+// entries are recognizable apps (so queries `f`, `fi`, `fire`, `firef` exercise
+// every match tier); the rest are deterministic generated names with unique ids and
+// realistic executable aliases. No clock, randomness or host services are involved.
+
+priv fn fixture_candidate(i: u64, title: str, alias: str) -> Candidate {
+    let id = std.text.with_capacity(16)
+    id.push("app:")
+    std.text.push_u64(mut id, i)
+    let aliases: Vec<str> = [alias.clone()]
+    let actions: Vec<CandidateAction> = [
+        CandidateAction { id: "open", label: "Open", shortcut: "Enter" },
+    ]
+    Candidate {
+        provider: .Apps,
+        id,
+        title: title.clone(),
+        subtitle: "Application",
+        aliases,
+        icon: .Symbol { name: "app" },
+        category: "Apps",
+        actions,
+        default_action: 0,
+    }
+}
+
+priv fn fixture_generated(i: u64, adjectives: [str], nouns: [str]) -> Candidate {
+    let idx = i - 18
+    let round = idx / 1024
+    let a = adjectives[idx % 32]
+    let b = nouns[(idx / 32) % 32]
+    let title = std.text.with_capacity(40)
+    title.push(a)
+    title.push(" ")
+    title.push(b)
+    if round > 0 {
+        title.push(" ")
+        std.text.push_u64(mut title, round + 1)
+    }
+    let alias = std.text.with_capacity(48)
+    alias.push(a)
+    alias.push(b)
+    if round > 0 {
+        std.text.push_u64(mut alias, round + 1)
+    }
+    alias.push(".exe")
+    fixture_candidate(i, title, alias)
+}
+
+/// Builds `count` deterministic app candidates. With `count == 5000` this is the
+/// P4 fixture (5,000 indexed apps).
+priv fn launch_fixture_candidates(count: u64) -> Vec<Candidate> {
+    let out: Vec<Candidate> = Vec.with_capacity<Candidate>(count)
+    let titles: Vec<str> = [
+        "Firefox",
+        "File Explorer",
+        "Firefly Notes",
+        "Firebase Studio",
+        "Visual Studio Code",
+        "Terminal",
+        "Notepad",
+        "Calculator",
+        "Excel",
+        "Word",
+        "PowerPoint",
+        "Outlook",
+        "Settings",
+        "Steam",
+        "Spotify",
+        "Discord",
+        "Firefox Developer Edition",
+        "Firefly Photos",
+    ]
+    let aliases: Vec<str> = [
+        "firefox.exe",
+        "explorer.exe",
+        "firefly.exe",
+        "firebase-studio.exe",
+        "code.exe",
+        "wt.exe",
+        "notepad.exe",
+        "calc.exe",
+        "excel.exe",
+        "winword.exe",
+        "powerpnt.exe",
+        "outlook.exe",
+        "systemsettings.exe",
+        "steam.exe",
+        "spotify.exe",
+        "discord.exe",
+        "firefox-dev.exe",
+        "firefly-photos.exe",
+    ]
+    let adjectives: Vec<str> = [
+        "Blue", "Rapid", "Silver", "Nova", "Pixel", "Cloud", "Data", "Smart",
+        "Hyper", "Aero", "Lunar", "Quiet", "Bright", "Swift", "Prime", "Core",
+        "Alpha", "Delta", "Orbit", "Nimbus", "Vector", "Fusion", "Echo", "Flux",
+        "Cobalt", "Aurora", "Zenith", "Quartz", "Ember", "Frost", "Titan", "North",
+    ]
+    let nouns: Vec<str> = [
+        "Forge", "Studio", "Viewer", "Manager", "Editor", "Player", "Hub", "Kit",
+        "Sync", "Notes", "Board", "Desk", "Pilot", "Lens", "Grid", "Flow",
+        "Lab", "Pad", "Tracker", "Canvas", "Planner", "Reader", "Finder", "Terminal",
+        "Monitor", "Vault", "Atlas", "Engine", "Compass", "Assistant", "Console", "Bridge",
+    ]
+    let i: u64 = 0
+    while i < count {
+        if i < titles.len() {
+            out.push(fixture_candidate(i, titles[i], aliases[i]))
+        } else {
+            out.push(fixture_generated(i, adjectives, nouns))
+        }
+        i += 1
+    }
+    out
+}

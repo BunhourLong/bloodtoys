@@ -1,0 +1,144 @@
+namespace bloodtoys
+
+fn has_prefix(id: ProviderId, want: str) -> bool {
+    match provider_prefix(id) {
+        .Some(p) => p == want,
+        .None => false,
+    }
+}
+
+test "parse_query routes each direct prefix to its provider" {
+    let eq = parse_query("=2+2")
+    assert eq.route is .Direct(.Calculator)
+    assert eq.text == "2+2"
+    assert parsed_is_direct(eq)
+    assert parsed_provider(eq) is .Some(.Calculator)
+
+    let sh = parse_query(">dir")
+    assert sh.route is .Direct(.Shell)
+    assert sh.text == "dir"
+
+    let web = parse_query("??rust")
+    assert web.route is .Direct(.Web)
+    assert web.text == "rust"
+
+    let uri = parse_query("//example.com")
+    assert uri.route is .Direct(.Uri)
+    assert uri.text == "example.com"
+
+    let win = parse_query("<firefox")
+    assert win.route is .Direct(.Windows)
+    assert win.text == "firefox"
+
+    let hist = parse_query("!!git")
+    assert hist.route is .Direct(.History)
+    assert hist.text == "git"
+}
+
+test "parse_query trims leading spaces only after a direct prefix" {
+    let a = parse_query("= 2+2")
+    assert a.route is .Direct(.Calculator)
+    assert a.text == "2+2"
+    let b = parse_query("=   2+2  ")
+    assert b.route is .Direct(.Calculator)
+    assert b.text == "2+2  "
+    let c = parse_query("??  hello world")
+    assert c.route is .Direct(.Web)
+    assert c.text == "hello world"
+}
+
+test "prefix-only query is still a direct query with empty text" {
+    let eq = parse_query("=")
+    assert eq.route is .Direct(.Calculator)
+    assert eq.text == ""
+    assert parsed_is_direct(eq)
+    assert parsed_is_empty(eq)
+
+    let web = parse_query("??")
+    assert web.route is .Direct(.Web)
+    assert web.text == ""
+    assert parsed_is_empty(web)
+
+    let hist = parse_query("!!")
+    assert hist.route is .Direct(.History)
+    assert hist.text == ""
+    assert parsed_is_empty(hist)
+}
+
+test "unknown leading symbols stay plain global text" {
+    let q = parse_query("?x")
+    assert q.route is .Global
+    assert q.text == "?x"
+    assert !parsed_is_direct(q)
+    assert parsed_provider(q) is .None
+
+    let h = parse_query("#x")
+    assert h.route is .Global
+    assert h.text == "#x"
+
+    let slash = parse_query("/x")
+    assert slash.route is .Global
+    assert slash.text == "/x"
+
+    let bang = parse_query("!x")
+    assert bang.route is .Global
+    assert bang.text == "!x"
+}
+
+test "prefix matches only at position zero" {
+    let q = parse_query(" =2+2")
+    assert q.route is .Global
+    assert q.text == " =2+2"
+    let w = parse_query("x??y")
+    assert w.route is .Global
+    assert w.text == "x??y"
+}
+
+test "empty and whitespace queries are global empty" {
+    let e = parse_query("")
+    assert e.route is .Global
+    assert e.text == ""
+    assert parsed_is_empty(e)
+    assert !parsed_is_direct(e)
+
+    let w = parse_query("   ")
+    assert w.route is .Global
+    assert parsed_is_empty(w)
+}
+
+test "longest prefix first and provider prefixes agree with the parser" {
+    assert has_prefix(.Calculator, "=")
+    assert has_prefix(.Shell, ">")
+    assert has_prefix(.Web, "??")
+    assert has_prefix(.Uri, "//")
+    assert has_prefix(.Windows, "<")
+    assert has_prefix(.History, "!!")
+    assert !has_prefix(.Apps, "=")
+    assert provider_prefix(.Apps) is .None
+    assert provider_prefix(.Files) is .None
+    assert provider_prefix(.Commands) is .None
+
+    // "??" is the web prefix as a whole; "//" is the URI prefix as a whole.
+    let web = parse_query("??x")
+    assert web.route is .Direct(.Web)
+    assert web.text == "x"
+    let uri = parse_query("//a")
+    assert uri.route is .Direct(.Uri)
+    assert uri.text == "a"
+}
+
+test "provider id names round-trip through frecency keys" {
+    assert provider_id_str(.Apps) == "apps"
+    assert provider_id_str(.Calculator) == "calculator"
+    assert provider_id_str(.Web) == "web"
+    assert provider_id_str(.Uri) == "uri"
+    assert provider_id_str(.Shell) == "shell"
+    assert provider_id_str(.Windows) == "windows"
+    assert provider_id_str(.History) == "history"
+    assert provider_id_str(.Files) == "files"
+    assert provider_id_str(.Commands) == "commands"
+    assert parse_provider_id("apps") is .Some(.Apps)
+    assert parse_provider_id("commands") is .Some(.Commands)
+    assert parse_provider_id("nope") is .None
+    assert parse_provider_id("") is .None
+}

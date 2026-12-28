@@ -1,0 +1,114 @@
+namespace bloodtoys
+
+/// Contract every launcher provider implements. `defaults` supplies the empty-query
+/// view; `search` receives the query text (leading-trimmed after a direct prefix).
+/// `prefix`, `is_global` and `weight` describe how the registry routes and ranks it.
+priv trait Provider {
+    fn id(p: Self) -> ProviderId
+    fn prefix(p: Self) -> Option<str>
+    fn is_global(p: Self) -> bool
+    fn weight(p: Self) -> i64
+    fn defaults(p: Self, ctx: Context) -> Vec<Candidate>
+    fn search(p: Self, text: str, ctx: Context) -> Vec<Candidate>
+}
+
+/// Ordered provider list plus the disabled set. Unknown prefixes never touch it;
+/// disabled providers are skipped for search, defaults and direct activation.
+priv struct Registry<P: Provider> {
+    providers: Vec<P>,
+    disabled: Vec<ProviderId>,
+}
+
+priv fn registry_new<P: Provider>(move providers: Vec<P>) -> Registry<P> {
+    let disabled: Vec<ProviderId> = []
+    Registry { providers, disabled }
+}
+
+priv fn registry_register<P: Provider>(mut r: Registry<P>, move p: P) {
+    r.providers.push(move p)
+}
+
+priv fn registry_disable<P: Provider>(mut r: Registry<P>, id: ProviderId) {
+    if registry_is_enabled(r, id) {
+        r.disabled.push(id)
+    }
+}
+
+priv fn registry_enable<P: Provider>(mut r: Registry<P>, id: ProviderId) {
+    let out: Vec<ProviderId> = Vec.with_capacity<ProviderId>(r.disabled.len())
+    let i: u64 = 0
+    while i < r.disabled.len() {
+        let d = r.disabled[i]
+        if d != id {
+            out.push(d)
+        }
+        i += 1
+    }
+    r.disabled = out
+}
+
+priv fn registry_is_enabled<P: Provider>(r: Registry<P>, id: ProviderId) -> bool {
+    for d in r.disabled {
+        if d == id {
+            return false
+        }
+    }
+    true
+}
+
+priv fn registry_len<P: Provider>(r: Registry<P>) -> u64 {
+    r.providers.len()
+}
+
+priv fn append_prepared(
+    mut out: Vec<PreparedCandidate>,
+    move cs: Vec<Candidate>,
+    weight: i64,
+    provider_order: u64,
+) {
+    for c in move cs {
+        out.push(prepare_candidate(move c, weight, provider_order))
+    }
+}
+
+/// The launcher query pipeline: parse → collect candidates from enabled providers
+/// → normalize once per batch → score/filter → sort → top N.
+priv fn query<P: Provider>(registry: Registry<P>, input: str, ctx: Context) -> Vec<Candidate> {
+    let parsed = parse_query(input)
+    let qnorm = normalize_query(parsed)
+    let entries: Vec<PreparedCandidate> = []
+    match parsed.route {
+        .Direct(target) => {
+            if registry_is_enabled(registry, target) {
+                let order: u64 = 0
+                let found: bool = false
+                for p in registry.providers {
+                    if !found && p.id() == target {
+                        let got = p.search(parsed.text, ctx)
+                        append_prepared(mut entries, move got, p.weight(), order)
+                        found = true
+                    }
+                    order += 1
+                }
+            }
+        }
+        .Global => {
+            let empty = qnorm.len() == 0
+            let order: u64 = 0
+            for p in registry.providers {
+                let pid = p.id()
+                if registry_is_enabled(registry, pid) {
+                    if empty {
+                        let got = p.defaults(ctx)
+                        append_prepared(mut entries, move got, p.weight(), order)
+                    } else if p.is_global() {
+                        let got = p.search(parsed.text, ctx)
+                        append_prepared(mut entries, move got, p.weight(), order)
+                    }
+                }
+                order += 1
+            }
+        }
+    }
+    rank_prepared(entries, qnorm, ctx)
+}

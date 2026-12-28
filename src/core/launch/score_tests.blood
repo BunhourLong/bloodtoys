@@ -1,0 +1,125 @@
+namespace bloodtoys
+
+fn score_of(query: str, title: str) -> i64 {
+    let qn = normalize_text(query)
+    let tn = normalize_text(title)
+    match score_normalized(qn, tn) {
+        .Some(v) => v,
+        .None => -1,
+    }
+}
+
+fn quality_of(query: str, name: str) -> i64 {
+    let qn = normalize_text(query)
+    let nn = normalize_text(name)
+    match match_quality_normalized(qn, nn) {
+        .Some(v) => v,
+        .None => -1,
+    }
+}
+
+test "match tiers order exact, prefix, word-boundary, substring, scattered" {
+    let code = score_of("code", "code")
+    let blocks = score_of("code", "Code::Blocks")
+    let tweak = score_of("code", "Codec Tweak Tool")
+    let vsc = score_of("code", "Visual Studio Code")
+    let xcode = score_of("code", "Xcode")
+
+    assert code > blocks
+    assert blocks > tweak
+    assert tweak > vsc
+    assert vsc > xcode
+    assert xcode > 0
+}
+
+test "word-boundary subsequence beats contiguous substring, which beats scattered subsequence" {
+    let wb = score_of("vs", "Visual Studio Code")
+    let substr = score_of("vs", "XvsY")
+    let scattered = score_of("vs", "Canvas")
+    assert wb > substr
+    assert substr > scattered
+    assert scattered > 0
+
+    let initials = score_of("vsc", "Visual Studio Code")
+    let sub = score_of("vsc", "XvscY")
+    let scat = score_of("vsc", "Bravo Sierra Charlie")
+    assert initials > sub
+    assert sub > scat
+    assert scat > 0
+}
+
+test "subsequence rejection drops non-matching candidates" {
+    assert score_of("zzzz", "Firefox") == -1
+    assert score_of("firefoxx", "Firefox") == -1
+    assert score_of("of", "Foo") == -1
+    assert score_of("fi", "Firefox") > 0
+    assert score_of("firefox", "Firefox") > 0
+    assert score_of("", "Firefox") >= 0
+}
+
+test "shorter title wins among otherwise equal matches" {
+    let short = score_of("cod", "Code")
+    let mid = score_of("cod", "Codec")
+    let long = score_of("cod", "Code::Blocks")
+    assert short > mid
+    assert mid > long
+}
+
+test "unicode and mixed-case titles normalize for matching" {
+    assert normalize_text("CAFÉ") == "café"
+    assert normalize_text("ÄBC Σ") == "äbc σ"
+    assert normalize_text("FireFox") == "firefox"
+    assert normalize_text("already lower") == "already lower"
+    assert normalize_text("") == ""
+
+    assert score_of("café", "CAFÉ") == score_of("café", "Café")
+    assert score_of("café", "Café") > score_of("café", "Café Menu")
+    assert score_of("über", "Über Tool") > 0
+    assert score_of("fire", "FIREFOX") > 0
+    assert score_of("é", "Éclair") > 0
+    assert score_of("σ", "Σίγμα") > 0
+    assert score_of("zz", "Café") == -1
+}
+
+test "unicode word-boundary, substring and scattered tiers match ASCII equivalents" {
+    // Same scalar structure with multibyte characters must score exactly like ASCII:
+    // this pins byte-vs-scalar positions, spans and mixed-width adjacency.
+    assert quality_of("éa", "x-éa") == quality_of("ea", "x-ea")
+    assert quality_of("éab", "x-éa-b") == quality_of("eab", "x-ea-b")
+    assert quality_of("éa", "üéa") == quality_of("ea", "xea")
+    assert quality_of("éa", "üxéxa") == quality_of("ea", "yxexa")
+
+    let wb = score_of("café", "Le Café")
+    let sub = score_of("café", "xcaféx")
+    let scat = score_of("café", "xcxaxfxé")
+    assert wb > sub
+    assert sub > scat
+    assert scat > 0
+}
+
+test "zero-allocation scoring over a pre-normalized title" {
+    score_budget_probe()
+}
+
+@budget(max_heap_allocs: 0)
+fn score_budget_probe() {
+    let title = "visual studio code"
+    assert score_normalized("code", title) is .Some(_)
+    assert score_normalized("code", "code") is .Some(_)
+    assert score_normalized("code", "code::blocks") is .Some(_)
+    assert score_normalized("cod", "code") is .Some(_)
+    assert score_normalized("zzzz", title) is .None
+    assert score_normalized("café", "café menu") is .Some(_)
+    assert score_normalized("ü", "über") is .Some(_)
+    assert score_normalized("vs", "visual studio code") is .Some(_)
+    assert score_normalized("iro", "mirror") is .Some(_)
+    assert score_normalized("iro", "xiro") is .Some(_)
+    assert score_normalized("café", "café") is .Some(_)
+    assert score_normalized("café", "le café") is .Some(_)
+    assert score_normalized("café", "xcaféx") is .Some(_)
+    assert score_normalized("café", "xcxaxfxé") is .Some(_)
+    assert score_normalized("zz", "café") is .None
+    assert score_normalized("üö", "xüxö") is .Some(_)
+    assert score_normalized("éa", "x-éa") is .Some(_)
+    assert score_normalized("éa", "üxéxa") is .Some(_)
+}

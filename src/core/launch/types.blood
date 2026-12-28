@@ -1,0 +1,92 @@
+namespace bloodtoys
+
+/// Every source of launcher candidates. The string form is the stable prefix of
+/// frecency keys (`"apps:firefox"`) and config provider keys.
+@derive(Copy, Eq, Show)
+priv enum ProviderId {
+    Apps
+    Calculator
+    Web
+    Uri
+    Shell
+    Windows
+    History
+    Files
+    Commands
+}
+
+priv fn provider_id_str(p: ProviderId) -> str {
+    match p {
+        .Apps => "apps",
+        .Calculator => "calculator",
+        .Web => "web",
+        .Uri => "uri",
+        .Shell => "shell",
+        .Windows => "windows",
+        .History => "history",
+        .Files => "files",
+        .Commands => "commands",
+    }
+}
+
+priv fn parse_provider_id(name: str) -> Option<ProviderId> {
+    if name == "apps" {
+        return .Some(.Apps)
+    }
+    if name == "calculator" {
+        return .Some(.Calculator)
+    }
+    if name == "web" {
+        return .Some(.Web)
+    }
+    if name == "uri" {
+        return .Some(.Uri)
+    }
+    if name == "shell" {
+        return .Some(.Shell)
+    }
+    if name == "windows" {
+        return .Some(.Windows)
+    }
+    if name == "history" {
+        return .Some(.History)
+    }
+    if name == "files" {
+        return .Some(.Files)
+    }
+    if name == "commands" {
+        return .Some(.Commands)
+    }
+    .None
+}
+
+/// Reference to the icon a row shows. The UI resolves it during row painting.
+@derive(Eq, Show)
+priv enum IconRef {
+    App { path: str }
+    File { path: str }
+    Symbol { name: str }
+    None
+}
+
+/// One action a result can run. `shortcut` is the footer/hint text for it.
+@derive(Eq, Show)
+priv struct CandidateAction {
+    pub id: str
+    pub label: str
+    pub shortcut: str = ""
+}
+
+/// One row a provider offers to the launcher. `id` is stable within its provider.
+@derive(Eq, Show)
+priv struct Candidate {
+    pub provider: ProviderId
+    pub id: str
+    pub title: str
+    pub subtitle: str = ""
+    pub aliases: Vec<str> = []
+    pub icon: IconRef = .None
+    pub category: str = ""
+    pub actions: Vec<CandidateAction> = []
+    pub default_action: u64 = 0
+}

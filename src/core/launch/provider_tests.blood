@@ -1,0 +1,296 @@
+namespace bloodtoys
+
+struct FakeProvider {
+    tag: ProviderId,
+    prefix_text: Option<str>,
+    is_global_flag: bool,
+    weight_value: i64,
+    defaults_list: Vec<Candidate>,
+    search_list: Vec<Candidate>,
+    echo: bool,
+}
+
+impl Provider for FakeProvider {
+    fn id(p: FakeProvider) -> ProviderId {
+        p.tag
+    }
+    fn prefix(p: FakeProvider) -> Option<str> {
+        p.prefix_text.clone()
+    }
+    fn is_global(p: FakeProvider) -> bool {
+        p.is_global_flag
+    }
+    fn weight(p: FakeProvider) -> i64 {
+        p.weight_value
+    }
+    fn defaults(p: FakeProvider, ctx: Context) -> Vec<Candidate> {
+        p.defaults_list.clone()
+    }
+    fn search(p: FakeProvider, text: str, ctx: Context) -> Vec<Candidate> {
+        if p.echo {
+            let title = std.text.with_capacity(text.len() + provider_id_str(p.tag).len() + 2)
+            title.push(provider_id_str(p.tag))
+            title.push(":")
+            title.push(text)
+            let out: Vec<Candidate> = []
+            out.push(Candidate {
+                provider: p.tag,
+                id: provider_id_str(p.tag).clone(),
+                title,
+                subtitle: text.clone(),
+                aliases: [text.clone()],
+            })
+            out
+        } else {
+            p.search_list.clone()
+        }
+    }
+}
+
+fn fake(tag: ProviderId, global: bool, weight: i64) -> FakeProvider {
+    FakeProvider {
+        tag,
+        prefix_text: .None,
+        is_global_flag: global,
+        weight_value: weight,
+        defaults_list: [],
+        search_list: [],
+        echo: false,
+    }
+}
+
+fn fake_echo(tag: ProviderId, global: bool) -> FakeProvider {
+    let p = fake(tag, global, 0)
+    p.echo = true
+    p
+}
+
+fn pc(tag: ProviderId, id: str, title: str) -> Candidate {
+    Candidate {
+        provider: tag,
+        id: id.clone(),
+        title: title.clone(),
+    }
+}
+
+fn prov_ids(results: [Candidate]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in results {
+        out.push(r.id.clone())
+    }
+    out
+}
+
+test "direct prefix routes only to its provider and passes trimmed text" {
+    let ps: Vec<FakeProvider> = [
+        fake_echo(.Apps, true),
+        fake_echo(.Calculator, false),
+        fake_echo(.Web, false),
+        fake_echo(.Uri, false),
+        fake_echo(.Shell, false),
+        fake_echo(.Windows, false),
+        fake_echo(.History, false),
+    ]
+    let reg = registry_new(move ps)
+    let res = query(reg, "= 2+2", context_new(0))
+    assert res.len() == 1
+    assert res[0].provider is .Calculator
+    assert res[0].title == "calculator:2+2"
+    assert res[0].subtitle == "2+2"
+
+    let sh = query(reg, "> dir /s", context_new(0))
+    assert sh.len() == 1
+    assert sh[0].provider is .Shell
+    assert sh[0].subtitle == "dir /s"
+
+    let web = query(reg, "??cats", context_new(0))
+    assert web.len() == 1
+    assert web[0].provider is .Web
+    assert web[0].subtitle == "cats"
+
+    let uri = query(reg, "//example.com", context_new(0))
+    assert uri.len() == 1
+    assert uri[0].provider is .Uri
+    assert uri[0].subtitle == "example.com"
+
+    let win = query(reg, "<firefox", context_new(0))
+    assert win.len() == 1
+    assert win[0].provider is .Windows
+    assert win[0].subtitle == "firefox"
+
+    let hist = query(reg, "!!git", context_new(0))
+    assert hist.len() == 1
+    assert hist[0].provider is .History
+    assert hist[0].subtitle == "git"
+}
+
+test "prefix-only query searches the direct provider with empty text instead of defaults" {
+    let calc = fake_echo(.Calculator, false)
+    calc.defaults_list = [
+        Candidate {
+            provider: .Calculator,
+            id: "default",
+            title: "default",
+        },
+    ]
+    let ps: Vec<FakeProvider> = [calc]
+    let reg = registry_new(move ps)
+    let res = query(reg, "=", context_new(0))
+    assert res.len() == 1
+    assert res[0].id == "calculator"
+    assert res[0].subtitle == ""
+}
+
+test "unknown leading symbols stay global plain text" {
+    let ps: Vec<FakeProvider> = [
+        fake_echo(.Apps, true),
+        fake_echo(.Calculator, false),
+    ]
+    let reg = registry_new(move ps)
+    let q = query(reg, "?x", context_new(0))
+    assert q.len() == 1
+    assert q[0].provider is .Apps
+    assert q[0].subtitle == "?x"
+
+    let h = query(reg, "#x", context_new(0))
+    assert h.len() == 1
+    assert h[0].provider is .Apps
+    assert h[0].subtitle == "#x"
+}
+
+test "global queries search only global providers" {
+    let apps = fake(.Apps, true, 0)
+    apps.search_list = [pc(.Apps, "fox", "Firefox")]
+    let calc = fake(.Calculator, false, 0)
+    calc.search_list = [pc(.Calculator, "math", "Firefox math")]
+    let ps: Vec<FakeProvider> = [apps, calc]
+    let reg = registry_new(move ps)
+    let res = query(reg, "fire", context_new(0))
+    assert res.len() == 1
+    assert res[0].id == "fox"
+}
+
+test "empty query uses every enabled provider's defaults in frecency then tie-break order" {
+    let apps = fake(.Apps, true, 100)
+    apps.defaults_list = [
+        pc(.Apps, "z", "Zulu"),
+        pc(.Apps, "a", "Alpha"),
+    ]
+    let calc = fake(.Calculator, false, 500)
+    calc.defaults_list = [pc(.Calculator, "m", "Mike")]
+    let ps: Vec<FakeProvider> = [apps, calc]
+    let reg = registry_new(move ps)
+    let ctx = context_new(1_000)
+    frecency_index_set_item(mut ctx.frecency, .Apps, "z", FrecencyEntry { uses: 2, last_used_unix: 1_000 })
+    let res = query(reg, "", ctx)
+    let got = prov_ids(res)
+    assert got.len() == 3
+    assert got[0] == "z"
+    assert got[1] == "m"
+    assert got[2] == "a"
+}
+
+test "disabled providers are skipped for search, defaults, and direct queries" {
+    let apps = fake_echo(.Apps, true)
+    let calc = fake_echo(.Calculator, false)
+    let ps: Vec<FakeProvider> = [apps, calc]
+    let reg = registry_new(move ps)
+    assert registry_is_enabled(reg, .Calculator)
+
+    registry_disable(mut reg, .Calculator)
+    assert !registry_is_enabled(reg, .Calculator)
+    assert query(reg, "=2+2", context_new(0)).len() == 0
+
+    registry_disable(mut reg, .Apps)
+    assert query(reg, "fire", context_new(0)).len() == 0
+    assert query(reg, "", context_new(0)).len() == 0
+
+    registry_enable(mut reg, .Apps)
+    assert registry_is_enabled(reg, .Apps)
+    assert query(reg, "fire", context_new(0)).len() == 1
+    // Enabling again is idempotent, and re-enabling the calculator restores its route.
+    registry_enable(mut reg, .Apps)
+    registry_enable(mut reg, .Calculator)
+    assert query(reg, "=2+2", context_new(0)).len() == 1
+}
+
+test "provider weight breaks equal matches and provider order breaks remaining ties" {
+    let a = fake(.Apps, true, 0)
+    a.search_list = [pc(.Apps, "same", "Code")]
+    let b = fake(.Web, true, 500)
+    b.search_list = [pc(.Web, "same", "Code")]
+    let ps: Vec<FakeProvider> = [a, b]
+    let reg = registry_new(move ps)
+    let res = query(reg, "code", context_new(0))
+    assert res.len() == 2
+    assert res[0].provider is .Web
+    assert res[1].provider is .Apps
+
+    let c = fake(.Apps, true, 10)
+    c.search_list = [pc(.Apps, "same", "Code")]
+    let d = fake(.Web, true, 10)
+    d.search_list = [pc(.Web, "same", "Code")]
+    let ps2: Vec<FakeProvider> = [c, d]
+    let reg2 = registry_new(move ps2)
+    let res2 = query(reg2, "code", context_new(0))
+    assert res2.len() == 2
+    assert res2[0].provider is .Apps
+    assert res2[1].provider is .Web
+}
+
+test "provider order beats item id ascending in the tie-break chain" {
+    let a = fake(.Apps, true, 10)
+    a.search_list = [pc(.Apps, "z", "Code")]
+    let b = fake(.Web, true, 10)
+    b.search_list = [pc(.Web, "a", "Code")]
+    let ps: Vec<FakeProvider> = [a, b]
+    let reg = registry_new(move ps)
+    let res = query(reg, "code", context_new(0))
+    assert res.len() == 2
+    assert res[0].provider is .Apps
+    assert res[0].id == "z"
+    assert res[1].provider is .Web
+    assert res[1].id == "a"
+}
+
+test "provider result order does not change output" {
+    let a = fake(.Apps, true, 0)
+    a.search_list = [pc(.Apps, "c", "Codec"), pc(.Apps, "b", "Code"), pc(.Apps, "a", "Cobalt")]
+    let ps: Vec<FakeProvider> = [a]
+    let reg = registry_new(move ps)
+    let res = query(reg, "co", context_new(0))
+    let got = prov_ids(res)
+    assert got.len() == 3
+    assert got[0] == "b"
+    assert got[1] == "c"
+    assert got[2] == "a"
+
+    let a2 = fake(.Apps, true, 0)
+    a2.search_list = [pc(.Apps, "a", "Cobalt"), pc(.Apps, "c", "Codec"), pc(.Apps, "b", "Code")]
+    let ps2: Vec<FakeProvider> = [a2]
+    let reg2 = registry_new(move ps2)
+    let res2 = query(reg2, "co", context_new(0))
+    let got2 = prov_ids(res2)
+    assert got2[0] == "b"
+    assert got2[1] == "c"
+    assert got2[2] == "a"
+}
+
+test "provider metadata contract is exposed" {
+    let p = FakeProvider {
+        tag: .Web,
+        prefix_text: .Some("??"),
+        is_global_flag: false,
+        weight_value: 42,
+        defaults_list: [],
+        search_list: [],
+        echo: false,
+    }
+    assert p.id() is .Web
+    assert p.is_global() == false
+    assert p.weight() == 42
+    match p.prefix() {
+        .Some(v) => assert v == "??",
+        .None => assert false,
+    }
+}

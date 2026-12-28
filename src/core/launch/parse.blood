@@ -1,0 +1,78 @@
+namespace bloodtoys
+
+/// A query is either a plain global search or a direct activation of one provider.
+@derive(Copy, Eq, Show)
+priv enum QueryRoute {
+    Global
+    Direct(ProviderId)
+}
+
+/// Result of parsing raw input: the route and the text left for the provider/search.
+@derive(Eq, Show)
+priv struct ParsedQuery {
+    pub route: QueryRoute
+    pub text: str
+}
+
+priv fn direct_query(provider: ProviderId, rest: str) -> ParsedQuery {
+    ParsedQuery {
+        route: .Direct(provider),
+        text: rest.trim_start(),
+    }
+}
+
+/// Parses direct activation prefixes at position 0, longest first. Unknown leading
+/// symbols stay plain global text. Only leading whitespace after a prefix is trimmed.
+priv fn parse_query(input: str) -> ParsedQuery {
+    if input.starts_with("??") {
+        return direct_query(.Web, input[2..input.len()])
+    }
+    if input.starts_with("//") {
+        return direct_query(.Uri, input[2..input.len()])
+    }
+    if input.starts_with("!!") {
+        return direct_query(.History, input[2..input.len()])
+    }
+    if input.starts_with("=") {
+        return direct_query(.Calculator, input[1..input.len()])
+    }
+    if input.starts_with(">") {
+        return direct_query(.Shell, input[1..input.len()])
+    }
+    if input.starts_with("<") {
+        return direct_query(.Windows, input[1..input.len()])
+    }
+    ParsedQuery { route: .Global, text: input.clone() }
+}
+
+/// True when the direct provider's text is empty: a global blank query or a prefix alone.
+priv fn parsed_is_empty(p: ParsedQuery) -> bool {
+    p.text.trim().is_empty()
+}
+
+priv fn parsed_is_direct(p: ParsedQuery) -> bool {
+    match p.route {
+        .Direct(_) => true,
+        .Global => false,
+    }
+}
+
+priv fn parsed_provider(p: ParsedQuery) -> Option<ProviderId> {
+    match p.route {
+        .Direct(id) => .Some(id),
+        .Global => .None,
+    }
+}
+
+/// The canonical direct prefix each built-in direct provider declares to the registry.
+priv fn provider_prefix(provider: ProviderId) -> Option<str> {
+    match provider {
+        .Calculator => .Some("="),
+        .Shell => .Some(">"),
+        .Web => .Some("??"),
+        .Uri => .Some("//"),
+        .Windows => .Some("<"),
+        .History => .Some("!!"),
+        .Apps | .Files | .Commands => .None,
+    }
+}

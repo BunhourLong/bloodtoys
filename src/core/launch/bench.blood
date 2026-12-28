@@ -1,0 +1,240 @@
+namespace bloodtoys
+
+// Launcher core benchmark. `blood bench -k launch` runs the five `bench_launch_query_*`
+// functions below (5,000-entry fixture, real parse → score/filter → sort → top-8
+// pipeline). Blood's stock bench table prints median (p50) and p95; the companion
+// report (`run_launch_bench_cli`, printed by `bloodtoys.launchbench.main`) adds p99
+// and the P4 gate verdict. Setup (fixture build and normalization) happens before
+// the first `b.step()` call and is untimed.
+
+priv const LAUNCH_FIXTURE_APPS: u64 = 5_000
+priv const LAUNCH_P4_P99_GATE_NS: u64 = 33_000_000
+pub const LAUNCH_BENCH_DEFAULT_ITERATIONS: u64 = 2_000
+
+priv fn launch_bench_batch() -> PreparedBatch {
+    let candidates = launch_fixture_candidates(LAUNCH_FIXTURE_APPS)
+    prepared_batch_new(.Apps, true, 100, 0, move candidates)
+}
+
+priv fn launch_bench_context(now_unix: u64) -> Context {
+    let ctx = context_new(now_unix)
+    let i: u64 = 0
+    while i < 128 {
+        let id = std.text.with_capacity(16)
+        id.push("app:")
+        std.text.push_u64(mut id, i)
+        let uses = (i % 9) + 1
+        let age = (i % 45) * 86_400
+        frecency_index_set_item(mut ctx.frecency, .Apps, id, FrecencyEntry {
+            uses,
+            last_used_unix: now_unix - age,
+        })
+        i += 1
+    }
+    ctx
+}
+
+priv fn launch_results_checksum(results: [Candidate]) -> u64 {
+    let acc: u64 = results.len()
+    for r in results {
+        acc = acc.wrapping_add(r.id.len())
+        acc = acc.wrapping_add(r.title.len())
+    }
+    acc
+}
+
+pub fn bench_launch_query_f(mut b: std.perf.Bencher) -> u64 {
+    let batch = launch_bench_batch()
+    let ctx = launch_bench_context(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let results = prepared_batch_query(batch, "f", ctx)
+        acc = acc.wrapping_add(launch_results_checksum(results))
+    }
+    acc
+}
+
+pub fn bench_launch_query_fi(mut b: std.perf.Bencher) -> u64 {
+    let batch = launch_bench_batch()
+    let ctx = launch_bench_context(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let results = prepared_batch_query(batch, "fi", ctx)
+        acc = acc.wrapping_add(launch_results_checksum(results))
+    }
+    acc
+}
+
+pub fn bench_launch_query_fire(mut b: std.perf.Bencher) -> u64 {
+    let batch = launch_bench_batch()
+    let ctx = launch_bench_context(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let results = prepared_batch_query(batch, "fire", ctx)
+        acc = acc.wrapping_add(launch_results_checksum(results))
+    }
+    acc
+}
+
+pub fn bench_launch_query_firef(mut b: std.perf.Bencher) -> u64 {
+    let batch = launch_bench_batch()
+    let ctx = launch_bench_context(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let results = prepared_batch_query(batch, "firef", ctx)
+        acc = acc.wrapping_add(launch_results_checksum(results))
+    }
+    acc
+}
+
+pub fn bench_launch_query_zzzz(mut b: std.perf.Bencher) -> u64 {
+    let batch = launch_bench_batch()
+    let ctx = launch_bench_context(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let results = prepared_batch_query(batch, "zzzz", ctx)
+        acc = acc.wrapping_add(launch_results_checksum(results))
+    }
+    acc
+}
+
+/// One measured query shape of the launch benchmark report.
+priv struct LaunchBenchRow {
+    pub query: str
+    pub samples: u64
+    pub p50_ns: u64
+    pub p95_ns: u64
+    pub p99_ns: u64
+}
+
+/// Nearest-rank quantile index for `permille` in 0..=1000 over `n` sorted samples.
+priv fn quantile_index(n: u64, permille: u64) -> u64 {
+    if n == 0 {
+        return 0
+    }
+    let rank = (n * permille + 999) / 1_000
+    if rank < 1 {
+        0
+    } else {
+        let idx = rank - 1
+        if idx >= n { n - 1 } else { idx }
+    }
+}
+
+/// Times one full pipeline call per iteration (parse → score/filter 5,000 entries →
+/// sort → top 8) for each of the five query shapes, returning p50/p95/p99 in ns.
+priv fn launch_bench_report(iterations: u64) -> Vec<LaunchBenchRow> {
+    let queries: Vec<str> = ["f", "fi", "fire", "firef", "zzzz"]
+    let rows: Vec<LaunchBenchRow> = []
+    let batch = launch_bench_batch()
+    let ctx = launch_bench_context(1_700_000_000)
+    for q in queries {
+        let warmup: u64 = 0
+        while warmup < 100 {
+            let r = prepared_batch_query(batch, q, ctx)
+            warmup = warmup.wrapping_add(1).wrapping_add(launch_results_checksum(r) & 1)
+        }
+        let durations: Vec<u64> = Vec.with_capacity<u64>(iterations)
+        let checksum: u64 = 0
+        let i: u64 = 0
+        while i < iterations {
+            let t0 = std.perf.now_ns()
+            let r = prepared_batch_query(batch, q, ctx)
+            let t1 = std.perf.now_ns()
+            durations.push(t1 - t0)
+            checksum = checksum.wrapping_add(launch_results_checksum(r))
+            i += 1
+        }
+        checksum.black_box()
+        durations.sort_u64()
+        let n = durations.len()
+        rows.push(LaunchBenchRow {
+            query: q.clone(),
+            samples: n,
+            p50_ns: durations[quantile_index(n, 500)],
+            p95_ns: durations[quantile_index(n, 950)],
+            p99_ns: durations[quantile_index(n, 990)],
+        })
+    }
+    rows
+}
+
+priv fn push_ms(mut out: str, ns: u64) {
+    std.text.push_u64(mut out, ns / 1_000_000)
+    out.push(".")
+    let frac = (ns % 1_000_000) / 1_000
+    if frac < 10 {
+        out.push("00")
+    } else if frac < 100 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, frac)
+    out.push(" ms")
+}
+
+priv fn format_launch_bench_report(rows: [LaunchBenchRow], iterations: u64) -> str {
+    let out = std.text.with_capacity(1024)
+    out.push("launcher core benchmark: 5000-entry fixture, ")
+    std.text.push_u64(mut out, iterations)
+    out.push(" samples/query\n")
+    out.push("  query   p50          p95          p99          P4 gate (p99 <= 33 ms)\n")
+    let all_pass = true
+    for row in rows {
+        out.push("  ")
+        out.push(row.query)
+        let pad = if row.query.len() < 6 { 6 - row.query.len() } else { 1 }
+        let p: u64 = 0
+        while p < pad {
+            out.push(" ")
+            p += 1
+        }
+        out.push("  p50=")
+        push_ms(mut out, row.p50_ns)
+        out.push("  p95=")
+        push_ms(mut out, row.p95_ns)
+        out.push("  p99=")
+        push_ms(mut out, row.p99_ns)
+        if row.p99_ns <= LAUNCH_P4_P99_GATE_NS {
+            out.push("  PASS\n")
+        } else {
+            out.push("  FAIL\n")
+            all_pass = false
+        }
+    }
+    if all_pass {
+        out.push("P4: PASS (every query shape p99 <= 33 ms)\n")
+    } else {
+        out.push("P4: FAIL (a query shape missed the 33 ms p99 gate)\n")
+    }
+    out
+}
+
+/// Entry point behind `blood run bloodtoys.launchbench.main [--iterations N]`.
+pub fn run_launch_bench_cli(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let iterations = LAUNCH_BENCH_DEFAULT_ITERATIONS
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--iterations" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("missing value for --iterations")
+                return 2u8
+            }
+            let n = std.text.parse_u64(args[i + 1]) ?? 0
+            if n == 0 {
+                std.sys.Stdio.eprintln("invalid --iterations: ${args[i + 1]}")
+                return 2u8
+            }
+            iterations = n
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("unknown flag: $a")
+            std.sys.Stdio.eprintln("usage: blood run bloodtoys.launchbench.main -- [--iterations N]")
+            return 2u8
+        }
+    }
+    let rows = launch_bench_report(iterations)
+    let text = format_launch_bench_report(rows, iterations)
+    std.sys.Stdio.write_out(text)?
+    0u8
+}
