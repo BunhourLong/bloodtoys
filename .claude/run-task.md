@@ -2,6 +2,7 @@
 
 - Plan and next task: `plan/PLAN.md` (`Next:` line and queue table) — `plan/` is local-only and gitignored, never committed or pushed
 - Never select `plan/tasks/MANUAL-*.md`: these files are manual only. Loops, "next task" and subagents skip them; run one only when the user names it in the current chat. The model written in that file applies to it, not the table below.
+- UI gate: before any UI code, every screen the task draws must be `approved` in `design/approvals.md`, with the user's own words from the chat. If not: build the HTML prototype, add a `waiting` row, set the task to `needs user approval` in `PLAN.md`, tell the user which file to open, and stop that task. Never approve on the user's behalf; reviewers cannot either.
 - Notes: the `## Notes` section of the task file being worked on
 - Gates: created by task 01 — `blood check`, `blood lint`, `blood test` locally (macOS, host-independent tests) and the GitHub Actions `ci` workflow on `windows-latest` (check, lint, test, build `BloodToys.exe`, run `--selftest`); until 01 is done there is no project gate
 - Focused test: `blood test -k TEXT` or `blood test SYMBOL`
