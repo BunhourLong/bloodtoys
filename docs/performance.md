@@ -2,8 +2,9 @@
 
 The full `--bench` suite, the reference-machine record block, the first baseline table and the
 PowerToys Run comparison procedure belong to task 03 (blocked on task 02's Windows checkpoint).
-This file currently carries the task 06 launcher-core section and the task 07 calculator-provider
-section. Task 03 will add the remaining sections and the Windows `BloodToys.exe --bench` numbers.
+This file currently carries the task 06 launcher-core section, the task 07 calculator-provider
+section, and the task 10 quick-commands-provider section. Task 03 will add the remaining sections
+and the Windows `BloodToys.exe --bench` numbers.
 
 ## Launcher core (task 06)
 
@@ -150,3 +151,67 @@ Run-to-run noise on the shared machine is ~10–20%.
   bloodtoys.launchbench.main -- --iterations 2000`: p99 0.221–0.251 ms across `f`, `fi`, `fire`,
   `firef`, `zzzz`, all PASS against P4's 33 ms p99 gate. The calculator's ~12 ns miss cost per
   global keystroke is negligible beside the 0.25 ms app batch.
+
+## Quick commands providers (task 10)
+
+The four quick-command providers live in `src/core/launch/{web,uri,shell,commands}.blood` and
+implement task 06's `Provider` contract. They are pure Blood with no Win32, process, network or
+clock access, and each result row carries a typed `ActionTarget` (`Url`, `Shell` or `System`) that
+the UI/platform layer executes only on an explicit Enter:
+
+- **Web (`??`)** — direct-only; builds one default-browser search row with an RFC 3986
+  percent-encoded query (`https://www.google.com/search?q=…`, space `%20`).
+- **URI (`//`)** — direct-only; normalizes bare addresses to `https://`, lowercases an allowlisted
+  scheme (`http`, `https`, `mailto`, `ftp`, `file`, `ms-settings`), treats `host:port` as bare,
+  and rejects unsafe schemes (`javascript:`, `data:`, `cmd:`, …), whitespace/control bytes, `"` and `\`.
+- **Shell (`>`)** — direct-only; shows exactly the trimmed command and puts the identical string in
+  `.Shell { command }`; never executes anything and never answers a global query.
+- **System commands (`$` + global keywords)** — 21-row catalog: lock, sleep, restart, shut down,
+  sign out, recycle bin, plus 15 Settings/Windows Security pages. Direct `$` filters with 1+ chars;
+  global keyword matching requires 3+ ASCII chars and a title/alias/word prefix, so ordinary
+  keystrokes add no command noise. Weight 50 ranks keyword matches below exact app matches.
+- **Allocation:** commands global miss (21 rows scanned, no match), short query, rejected URI,
+  empty shell/web or non-direct input all allocate nothing, proven by
+  `@budget(max_heap_allocs: 0) quick_budget_probe` in `src/core/launch/commands_tests.blood`.
+  Row building allocates only on a hit (3–9 allocations for one candidate).
+
+### How to run
+
+```sh
+blood bench -k quick
+blood bench -k quick --json
+```
+
+### Measured numbers (2026-12-29)
+
+Machine: Apple M5, 16 GB RAM, macOS 26.6.2 (arm64), Blood 0.0.25. `blood bench` builds `-O3`.
+Allocation counts and heap bytes are from `blood bench -k quick --json`.
+
+| Benchmark | median | p95 | allocs/iter | heap bytes/iter |
+|---|---|---|---|---|
+| `bench_quick_web_search` (full row, `weather in Da Nang`) | 106.6 ns | 115.4 ns | 9 | 1,856 B |
+| `bench_quick_uri_normalize` (`example.com/path?q=1`) | 21.6 ns | 24.8 ns | 1 | 64 B |
+| `bench_quick_uri_search` (full row) | 61.4 ns | 65.2 ns | 6 | 1,592 B |
+| `bench_quick_shell_search` (full row, `ipconfig /all`) | 25.9 ns | 28.0 ns | 3 | 1,328 B |
+| `bench_quick_commands_global_miss` (`firefox` in `CommandsProvider.search`) | 747.4 ns | 787.1 ns | 0 | 0 B |
+| `bench_quick_commands_global_hit` (`lock`) | 805.5 ns | 820.7 ns | 4 | 1,432 B |
+| `bench_quick_commands_global_wide` (`settings`, 15 rows) | 985.2 ns | 1,026.5 ns | 48 | 15,432 B |
+| `bench_quick_commands_direct_all` (`$`, all 21 rows) | 1,106.3 ns | 1,389.9 ns | 67 | 25,520 B |
+
+Run-to-run noise on the shared machine is ~10–20% (the same table measured 996–1,112 ns for the
+commands benchmarks before the token-boundary fix). The ~0.75–1.0 µs commands global miss is 21
+title/alias/token scans with zero allocation — about 0.3–0.4% of the 0.22 ms 5,000-app query batch
+below, so it does not move the P4 budget.
+
+### Budget check
+
+- **R5** — `quick_budget_probe` (`@budget(max_heap_allocs: 0)`) covers command global miss
+  (`firefox`), short global query (`lo`), command direct miss (`zzzz`), non-ASCII query, rejected
+  web/uri/shell fast paths and global URI input. All pass with 0 allocations.
+- **R8** — numbers recorded here and in `plan/tasks/10-quick-commands.md` Notes.
+- **P4 (no regression)** — `blood bench -k launch` after task 10: medians 217.7–232.3 µs, p95
+  220.7–326.9 µs (task 07: 212.3–240.6 µs median, 218.9–346.5 µs p95 — same query path,
+  shared-machine noise; the `f` p95 spike is the noisy outlier). `blood run --release
+  bloodtoys.launchbench.main -- --iterations 2000`: p99 0.240–0.272 ms across `f`, `fi`, `fire`,
+  `firef`, `zzzz`, all PASS against P4's 33 ms p99 gate. `CommandsProvider` adds ≤ ~1.1 µs and
+  0 allocations to a global miss.

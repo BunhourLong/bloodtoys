@@ -1,0 +1,102 @@
+namespace bloodtoys
+
+// Quick command provider benchmarks: `blood bench -k quick` runs the eight
+// `bench_quick_*` functions below. Row-building benchmarks include the candidate
+// allocation; the global miss measures the cost CommandsProvider adds to ordinary
+// keystrokes (zero allocation on a miss).
+
+priv fn quick_rows_checksum(rows: [Candidate]) -> u64 {
+    let acc: u64 = rows.len()
+    for r in rows {
+        acc = acc.wrapping_add(r.id.len()).wrapping_add(r.title.len())
+    }
+    acc
+}
+
+pub fn bench_quick_web_search(mut b: std.perf.Bencher) -> u64 {
+    let p = web_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("weather in Da Nang", true, ctx)
+        acc = acc.wrapping_add(quick_rows_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_quick_uri_normalize(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        match uri_normalize("example.com/path?q=1") {
+            .Some(u) => acc = acc.wrapping_add(u.len()),
+            .None => acc = acc.wrapping_add(1),
+        }
+    }
+    acc
+}
+
+pub fn bench_quick_uri_search(mut b: std.perf.Bencher) -> u64 {
+    let p = uri_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("example.com/path?q=1", true, ctx)
+        acc = acc.wrapping_add(quick_rows_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_quick_shell_search(mut b: std.perf.Bencher) -> u64 {
+    let p = shell_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("ipconfig /all", true, ctx)
+        acc = acc.wrapping_add(quick_rows_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_quick_commands_global_miss(mut b: std.perf.Bencher) -> u64 {
+    let p = commands_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("firefox", false, ctx)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
+pub fn bench_quick_commands_global_hit(mut b: std.perf.Bencher) -> u64 {
+    let p = commands_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("lock", false, ctx)
+        acc = acc.wrapping_add(quick_rows_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_quick_commands_global_wide(mut b: std.perf.Bencher) -> u64 {
+    let p = commands_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("settings", false, ctx)
+        acc = acc.wrapping_add(quick_rows_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_quick_commands_direct_all(mut b: std.perf.Bencher) -> u64 {
+    let p = commands_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("", true, ctx)
+        acc = acc.wrapping_add(quick_rows_checksum(rows))
+    }
+    acc
+}

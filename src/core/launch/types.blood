@@ -69,12 +69,44 @@ priv enum IconRef {
     None
 }
 
+/// A Windows system command a row can run. `.RecycleBin` opens the Recycle Bin
+/// window (it does not empty it). `.SettingsPage { uri }` opens a Settings or
+/// Windows Security page URI such as `ms-settings:display` or
+/// `windowsdefender://network`.
+@derive(Eq, Show)
+priv enum SystemCommand {
+    Lock
+    Sleep
+    Restart
+    Shutdown
+    SignOut
+    RecycleBin
+    SettingsPage { uri: str }
+}
+
+/// What running an action does. The pure core only describes the target; the
+/// UI/platform layer executes it, and only on an explicit Enter on the selected
+/// row. `.Url` is the only target that opens a network destination (default
+/// browser/handler). `.Shell` must run `command` byte-for-byte as shown in the
+/// row title and never from a global query. `.System` maps to a Win32/Windows
+/// URI system action.
+@derive(Eq, Show)
+priv enum ActionTarget {
+    None
+    Url { url: str }
+    Shell { command: str }
+    System { command: SystemCommand }
+}
+
 /// One action a result can run. `shortcut` is the footer/hint text for it.
+/// `target` carries the executable payload for providers that need one; actions
+/// without a target (for example the calculator's Copy) use `.None`.
 @derive(Eq, Show)
 priv struct CandidateAction {
     pub id: str
     pub label: str
     pub shortcut: str = ""
+    pub target: ActionTarget = .None
 }
 
 /// One row a provider offers to the launcher. `id` is stable within its provider.

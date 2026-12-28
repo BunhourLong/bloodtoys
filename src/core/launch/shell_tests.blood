@@ -1,0 +1,74 @@
+namespace bloodtoys
+
+test "shell provider metadata and defaults" {
+    let p = shell_provider()
+    assert p.id() is .Shell
+    assert !p.is_global()
+    assert p.weight() == 300
+    match p.prefix() {
+        .Some(v) => assert v == ">",
+        .None => assert false,
+    }
+    assert p.defaults(context_new(0)).len() == 0
+}
+
+test "shell provider shows the exact trimmed command and carries it in the target" {
+    let p = shell_provider()
+    let ctx = context_new(0)
+    let rows = p.search("  ipconfig /all  ", true, ctx)
+    assert rows.len() == 1
+    let r = rows[0]
+    assert r.provider is .Shell
+    assert r.id == "run:ipconfig /all"
+    assert r.title == "ipconfig /all"
+    assert r.subtitle == "PowerShell · Shell command"
+    assert r.aliases.len() == 0
+    assert r.category == "Command"
+    assert r.default_action == 0
+    match r.icon {
+        .Symbol { name } => assert name == "square-terminal",
+        _ => assert false,
+    }
+    assert r.actions.len() == 1
+    assert r.actions[0].id == "run"
+    assert r.actions[0].label == "Run"
+    assert r.actions[0].shortcut == "Enter"
+    assert r.actions[0].target is .Shell { command: "ipconfig /all" }
+    match r.actions[0].target {
+        .Shell { command } => assert command == r.title,
+        _ => assert false,
+    }
+}
+
+test "shell provider preserves internal spacing and rejects empty or non-direct input" {
+    let p = shell_provider()
+    let ctx = context_new(0)
+    let rows = p.search("  echo   hi ", true, ctx)
+    assert rows.len() == 1
+    assert rows[0].title == "echo   hi"
+    assert rows[0].actions[0].target is .Shell { command: "echo   hi" }
+
+    assert p.search("", true, ctx).len() == 0
+    assert p.search("   ", true, ctx).len() == 0
+    assert p.search("ipconfig", false, ctx).len() == 0
+    assert p.search("echo   hi", false, ctx).len() == 0
+}
+
+test "shell provider answers only the > route through query" {
+    let ps: Vec<ShellProvider> = [shell_provider()]
+    let reg = registry_new(move ps)
+    let ctx = context_new(0)
+    let res = query(reg, ">  echo   hi ", ctx)
+    assert res.len() == 1
+    assert res[0].provider is .Shell
+    assert res[0].title == "echo   hi"
+    assert res[0].id == "run:echo   hi"
+    assert res[0].actions[0].target is .Shell { command: "echo   hi" }
+
+    assert query(reg, "ipconfig", ctx).len() == 0
+    assert query(reg, ">", ctx).len() == 0
+    assert query(reg, ">   ", ctx).len() == 0
+
+    registry_disable(mut reg, .Shell)
+    assert query(reg, "> ipconfig", ctx).len() == 0
+}

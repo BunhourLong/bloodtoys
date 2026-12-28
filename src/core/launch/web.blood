@@ -1,0 +1,124 @@
+namespace bloodtoys
+
+// Web search provider (`??`): turns the trimmed query into one default-browser
+// search row with a percent-encoded URL. Pure: no network, no clock, no IO. The
+// URL is only opened by the UI/platform layer after an explicit Enter on the row.
+
+priv const WEB_WEIGHT: i64 = 300
+priv const DEFAULT_WEB_SEARCH_TEMPLATE: str = "https://www.google.com/search?q={query}"
+priv const WEB_SEARCH_PLACEHOLDER: str = "{query}"
+
+@derive(Copy)
+priv struct WebProvider {}
+
+impl Provider for WebProvider {
+    fn id(p: WebProvider) -> ProviderId {
+        .Web
+    }
+    fn prefix(p: WebProvider) -> Option<str> {
+        .Some("??")
+    }
+    fn is_global(p: WebProvider) -> bool {
+        false
+    }
+    fn weight(p: WebProvider) -> i64 {
+        WEB_WEIGHT
+    }
+    fn defaults(p: WebProvider, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        none
+    }
+    fn search(p: WebProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        web_search(text, direct)
+    }
+}
+
+priv fn web_provider() -> WebProvider {
+    WebProvider {}
+}
+
+priv fn url_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 46u8
+        || b == 95u8
+        || b == 126u8
+}
+
+/// RFC 3986 percent-encoding over UTF-8 bytes: unreserved bytes pass through,
+/// every other byte becomes uppercase `%XX` (space is `%20`, never `+`).
+priv fn url_percent_encode(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.text.with_capacity(text.len() * 3)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 128u8 && url_unreserved(b) {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("%")
+            let hi = ((b >> 4) & 15u8).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+/// Fills a search URL template (`...{query}...`) with the percent-encoded query.
+/// Returns None for an empty query or a template without the `{query}` placeholder.
+priv fn web_search_url_with(template: str, query: str) -> Option<str> {
+    if query.len() == 0 || !template.contains(WEB_SEARCH_PLACEHOLDER) {
+        return .None
+    }
+    let encoded = url_percent_encode(query)
+    .Some(std.text.replace(template, WEB_SEARCH_PLACEHOLDER, encoded))
+}
+
+priv fn web_search_url(query: str) -> Option<str> {
+    web_search_url_with(DEFAULT_WEB_SEARCH_TEMPLATE, query)
+}
+
+priv fn web_search(text: str, direct: bool) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if !direct {
+        return out
+    }
+    let q = text.trim_view()
+    if q.len() == 0 {
+        return out
+    }
+    let .Some(url) = web_search_url(q) else { return out }
+    let title = std.text.with_capacity(32 + q.len())
+    title.push("Search the web for “")
+    title.push(q)
+    title.push("”")
+    let id = std.text.with_capacity(7 + q.len())
+    id.push("search:")
+    id.push(q)
+    let aliases: Vec<str> = [q.to_owned()]
+    let actions: Vec<CandidateAction> = [
+        CandidateAction {
+            id: "search",
+            label: "Search",
+            shortcut: "Enter",
+            target: .Url { url: url.clone() },
+        },
+    ]
+    out.push(Candidate {
+        provider: .Web,
+        id,
+        title,
+        subtitle: "Default browser · Web search",
+        aliases,
+        icon: .Symbol { name: "globe" },
+        category: "Web",
+        actions,
+        default_action: 0,
+    })
+    out
+}

@@ -1,0 +1,233 @@
+namespace bloodtoys
+
+@derive(Copy)
+struct QuickApps {}
+
+impl Provider for QuickApps {
+    fn id(p: QuickApps) -> ProviderId {
+        .Apps
+    }
+    fn prefix(p: QuickApps) -> Option<str> {
+        .None
+    }
+    fn is_global(p: QuickApps) -> bool {
+        true
+    }
+    fn weight(p: QuickApps) -> i64 {
+        100
+    }
+    fn defaults(p: QuickApps, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        none
+    }
+    fn search(p: QuickApps, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        let out: Vec<Candidate> = []
+        if text == "weather" || text == "fire" || text == "settings" || text == "lock" || text == "example" {
+            let id = std.text.with_capacity(8 + text.len())
+            id.push("app:")
+            id.push(text)
+            let title = if text == "fire" {
+                "Firefox"
+            } else if text == "lock" {
+                "Lockdown"
+            } else if text == "example" {
+                "Example"
+            } else if text == "weather" {
+                "Weather"
+            } else {
+                "Settings"
+            }
+            let alias = std.text.with_capacity(text.len() + 4)
+            alias.push(text)
+            alias.push(".exe")
+            out.push(Candidate {
+                provider: .Apps,
+                id,
+                title: title.clone(),
+                subtitle: "Application",
+                aliases: [alias],
+                category: "Apps",
+            })
+        }
+        out
+    }
+}
+
+@derive(Copy)
+enum QuickMixed {
+    Apps(QuickApps)
+    Calc(CalculatorProvider)
+    Web(WebProvider)
+    Uri(UriProvider)
+    Shell(ShellProvider)
+    Commands(CommandsProvider)
+}
+
+impl Provider for QuickMixed {
+    fn id(p: QuickMixed) -> ProviderId {
+        match p {
+            .Apps(a) => a.id(),
+            .Calc(c) => c.id(),
+            .Web(w) => w.id(),
+            .Uri(u) => u.id(),
+            .Shell(s) => s.id(),
+            .Commands(c) => c.id(),
+        }
+    }
+    fn prefix(p: QuickMixed) -> Option<str> {
+        match p {
+            .Apps(a) => a.prefix(),
+            .Calc(c) => c.prefix(),
+            .Web(w) => w.prefix(),
+            .Uri(u) => u.prefix(),
+            .Shell(s) => s.prefix(),
+            .Commands(c) => c.prefix(),
+        }
+    }
+    fn is_global(p: QuickMixed) -> bool {
+        match p {
+            .Apps(a) => a.is_global(),
+            .Calc(c) => c.is_global(),
+            .Web(w) => w.is_global(),
+            .Uri(u) => u.is_global(),
+            .Shell(s) => s.is_global(),
+            .Commands(c) => c.is_global(),
+        }
+    }
+    fn weight(p: QuickMixed) -> i64 {
+        match p {
+            .Apps(a) => a.weight(),
+            .Calc(c) => c.weight(),
+            .Web(w) => w.weight(),
+            .Uri(u) => u.weight(),
+            .Shell(s) => s.weight(),
+            .Commands(c) => c.weight(),
+        }
+    }
+    fn defaults(p: QuickMixed, ctx: Context) -> Vec<Candidate> {
+        match p {
+            .Apps(a) => a.defaults(ctx),
+            .Calc(c) => c.defaults(ctx),
+            .Web(w) => w.defaults(ctx),
+            .Uri(u) => u.defaults(ctx),
+            .Shell(s) => s.defaults(ctx),
+            .Commands(c) => c.defaults(ctx),
+        }
+    }
+    fn search(p: QuickMixed, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        match p {
+            .Apps(a) => a.search(text, direct, ctx),
+            .Calc(c) => c.search(text, direct, ctx),
+            .Web(w) => w.search(text, direct, ctx),
+            .Uri(u) => u.search(text, direct, ctx),
+            .Shell(s) => s.search(text, direct, ctx),
+            .Commands(c) => c.search(text, direct, ctx),
+        }
+    }
+}
+
+fn quick_registry() -> Registry<QuickMixed> {
+    let ps: Vec<QuickMixed> = [
+        QuickMixed.Apps(QuickApps {}),
+        QuickMixed.Calc(calculator_provider()),
+        QuickMixed.Web(web_provider()),
+        QuickMixed.Uri(uri_provider()),
+        QuickMixed.Shell(shell_provider()),
+        QuickMixed.Commands(commands_provider()),
+    ]
+    registry_new(move ps)
+}
+
+fn quick_ctx() -> Context {
+    let ctx = context_new(0)
+    ctx.max_results = 100
+    ctx
+}
+
+test "all quick routes coexist with apps and calculator in one registry" {
+    let reg = quick_registry()
+    let ctx = quick_ctx()
+
+    let web = query(reg, "?? weather", ctx)
+    assert web.len() == 1
+    assert web[0].provider is .Web
+    assert web[0].title == "Search the web for “weather”"
+
+    let app = query(reg, "weather", ctx)
+    assert app.len() == 1
+    assert app[0].provider is .Apps
+    assert app[0].title == "Weather"
+
+    let uri = query(reg, "//example.com", ctx)
+    assert uri.len() == 1
+    assert uri[0].provider is .Uri
+    assert uri[0].title == "https://example.com"
+
+    let example = query(reg, "example", ctx)
+    assert example.len() == 1
+    assert example[0].provider is .Apps
+
+    let sh = query(reg, "> ipconfig", ctx)
+    assert sh.len() == 1
+    assert sh[0].provider is .Shell
+    assert sh[0].title == "ipconfig"
+    assert sh[0].actions[0].target is .Shell { command: "ipconfig" }
+    assert query(reg, "ipconfig", ctx).len() == 0
+
+    let lock_direct = query(reg, "$$ lock", ctx)
+    assert lock_direct.len() == 1
+    assert lock_direct[0].provider is .Commands
+    assert lock_direct[0].title == "Lock computer"
+
+    let calc = query(reg, "2+2", ctx)
+    assert calc.len() == 1
+    assert calc[0].provider is .Calculator
+    assert calc[0].title == "4"
+}
+
+test "global ranking puts exact apps before keyword commands and orders named matches" {
+    let reg = quick_registry()
+    let ctx = quick_ctx()
+
+    let fire = query(reg, "fire", ctx)
+    assert fire.len() == 2
+    assert fire[0].provider is .Apps
+    assert fire[0].title == "Firefox"
+    assert fire[1].provider is .Commands
+    assert fire[1].title == "Firewall & network protection"
+
+    let lock = query(reg, "lock", ctx)
+    assert lock.len() == 2
+    assert lock[0].provider is .Commands
+    assert lock[0].title == "Lock computer"
+    assert lock[1].provider is .Apps
+    assert lock[1].title == "Lockdown"
+
+    let settings = query(reg, "settings", ctx)
+    assert settings.len() == 16
+    assert settings[0].provider is .Apps
+    assert settings[0].title == "Settings"
+    assert settings[1].title == "Accounts"
+    // Equal exact-alias matches apply the title-length penalty; 14-char titles
+    // (Mouse settings, Sound settings, Windows Update) tie and sort by title.
+    assert settings[2].title == "Mouse settings"
+    assert settings[3].title == "Sound settings"
+    assert settings[4].title == "Windows Update"
+}
+
+test "disabling a quick provider affects only its own routes" {
+    let reg = quick_registry()
+    let ctx = quick_ctx()
+    registry_disable(mut reg, .Web)
+    registry_disable(mut reg, .Commands)
+    assert query(reg, "?? weather", ctx).len() == 0
+    assert query(reg, "weather", ctx).len() == 1
+    assert query(reg, "$$ lock", ctx).len() == 0
+    let lock = query(reg, "lock", ctx)
+    assert lock.len() == 1
+    assert lock[0].provider is .Apps
+    assert query(reg, "> ipconfig", ctx).len() == 1
+    assert query(reg, "//example.com", ctx).len() == 1
+}
+
+

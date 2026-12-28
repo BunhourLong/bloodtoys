@@ -33,6 +33,13 @@ test "parse_query routes each direct prefix to its provider" {
     let hist = parse_query("!!git")
     assert hist.route is .Direct(.History)
     assert hist.text == "git"
+
+    let cmd = parse_query("$$lock")
+    assert cmd.route is .Direct(.Commands)
+    assert cmd.text == "lock"
+    let cmd_spaced = parse_query("$$  lock")
+    assert cmd_spaced.route is .Direct(.Commands)
+    assert cmd_spaced.text == "lock"
 }
 
 test "parse_query trims leading spaces only after a direct prefix" {
@@ -63,6 +70,11 @@ test "prefix-only query is still a direct query with empty text" {
     assert hist.route is .Direct(.History)
     assert hist.text == ""
     assert parsed_is_empty(hist)
+
+    let cmd = parse_query("$$")
+    assert cmd.route is .Direct(.Commands)
+    assert cmd.text == ""
+    assert parsed_is_empty(cmd)
 }
 
 test "unknown leading symbols stay plain global text" {
@@ -113,10 +125,14 @@ test "longest prefix first and provider prefixes agree with the parser" {
     assert has_prefix(.Uri, "//")
     assert has_prefix(.Windows, "<")
     assert has_prefix(.History, "!!")
+    assert has_prefix(.Commands, "$$")
     assert !has_prefix(.Apps, "=")
     assert provider_prefix(.Apps) is .None
     assert provider_prefix(.Files) is .None
-    assert provider_prefix(.Commands) is .None
+
+    let cmd = parse_query("$$x")
+    assert cmd.route is .Direct(.Commands)
+    assert cmd.text == "x"
 
     // "??" is the web prefix as a whole; "//" is the URI prefix as a whole.
     let web = parse_query("??x")

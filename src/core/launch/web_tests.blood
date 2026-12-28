@@ -1,0 +1,89 @@
+namespace bloodtoys
+
+test "web percent encoding covers unreserved, reserved, space and UTF-8 bytes" {
+    assert url_percent_encode("hello world") == "hello%20world"
+    assert url_percent_encode("AZaz09-._~") == "AZaz09-._~"
+    assert url_percent_encode("a/b?c=d&e#f") == "a%2Fb%3Fc%3Dd%26e%23f"
+    assert url_percent_encode("100% + 50") == "100%25%20%2B%2050"
+    assert url_percent_encode("café") == "caf%C3%A9"
+    assert url_percent_encode("猫") == "%E7%8C%AB"
+    assert url_percent_encode("") == ""
+}
+
+test "web search URL uses the template placeholder and rejects empty or placeholder-free input" {
+    match web_search_url("weather in Da Nang") {
+        .Some(u) => assert u == "https://www.google.com/search?q=weather%20in%20Da%20Nang",
+        .None => assert false,
+    }
+    match web_search_url_with("https://duckduckgo.com/?q={query}&ia=web", "a b") {
+        .Some(u) => assert u == "https://duckduckgo.com/?q=a%20b&ia=web",
+        .None => assert false,
+    }
+    assert web_search_url("").is_none()
+    assert web_search_url_with("https://example.com/", "cats").is_none()
+    assert web_search_url_with("", "cats").is_none()
+}
+
+test "web provider metadata and defaults" {
+    let p = web_provider()
+    assert p.id() is .Web
+    assert !p.is_global()
+    assert p.weight() == 300
+    match p.prefix() {
+        .Some(v) => assert v == "??",
+        .None => assert false,
+    }
+    assert p.defaults(context_new(0)).len() == 0
+}
+
+test "web provider builds the prototype search row for direct queries" {
+    let p = web_provider()
+    let ctx = context_new(0)
+    let rows = p.search("  weather in Da Nang ", true, ctx)
+    assert rows.len() == 1
+    let r = rows[0]
+    assert r.provider is .Web
+    assert r.id == "search:weather in Da Nang"
+    assert r.title == "Search the web for “weather in Da Nang”"
+    assert r.subtitle == "Default browser · Web search"
+    assert r.aliases.len() == 1
+    assert r.aliases[0] == "weather in Da Nang"
+    assert r.category == "Web"
+    assert r.default_action == 0
+    match r.icon {
+        .Symbol { name } => assert name == "globe",
+        _ => assert false,
+    }
+    assert r.actions.len() == 1
+    assert r.actions[0].id == "search"
+    assert r.actions[0].label == "Search"
+    assert r.actions[0].shortcut == "Enter"
+    assert r.actions[0].target is .Url { url: "https://www.google.com/search?q=weather%20in%20Da%20Nang" }
+}
+
+test "web provider ignores empty text and never answers global queries" {
+    let p = web_provider()
+    let ctx = context_new(0)
+    assert p.search("", true, ctx).len() == 0
+    assert p.search("   ", true, ctx).len() == 0
+    assert p.search("cats", false, ctx).len() == 0
+    assert p.search("", false, ctx).len() == 0
+}
+
+test "web provider answers only the ?? route through query" {
+    let ps: Vec<WebProvider> = [web_provider()]
+    let reg = registry_new(move ps)
+    let ctx = context_new(0)
+    let res = query(reg, "?? cats", ctx)
+    assert res.len() == 1
+    assert res[0].provider is .Web
+    assert res[0].title == "Search the web for “cats”"
+    assert res[0].actions[0].target is .Url { url: "https://www.google.com/search?q=cats" }
+
+    assert query(reg, "cats", ctx).len() == 0
+    assert query(reg, "??", ctx).len() == 0
+    assert query(reg, "??   ", ctx).len() == 0
+
+    registry_disable(mut reg, .Web)
+    assert query(reg, "?? cats", ctx).len() == 0
+}

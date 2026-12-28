@@ -42,6 +42,9 @@ priv fn parse_query(input: str) -> ParsedQuery {
     if input.starts_with("<") {
         return direct_query(.Windows, input[1..input.len()])
     }
+    if input.starts_with("$$") {
+        return direct_query(.Commands, input[1..input.len()])
+    }
     ParsedQuery { route: .Global, text: input.clone() }
 }
 
@@ -73,6 +76,7 @@ priv fn provider_prefix(provider: ProviderId) -> Option<str> {
         .Uri => .Some("//"),
         .Windows => .Some("<"),
         .History => .Some("!!"),
-        .Apps | .Files | .Commands => .None,
+        .Commands => .Some("$$"),
+        .Apps | .Files => .None,
     }
 }

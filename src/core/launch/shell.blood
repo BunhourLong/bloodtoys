@@ -1,0 +1,71 @@
+namespace bloodtoys
+
+// Shell provider (`>`): builds exactly one row showing the trimmed command and
+// carries that exact string in `.Shell { command }`. The provider never executes
+// anything; only a direct `>` query produces a row, and the UI/platform layer
+// runs it only after an explicit Enter on that row (spec §5).
+
+priv const SHELL_WEIGHT: i64 = 300
+
+@derive(Copy)
+priv struct ShellProvider {}
+
+impl Provider for ShellProvider {
+    fn id(p: ShellProvider) -> ProviderId {
+        .Shell
+    }
+    fn prefix(p: ShellProvider) -> Option<str> {
+        .Some(">")
+    }
+    fn is_global(p: ShellProvider) -> bool {
+        false
+    }
+    fn weight(p: ShellProvider) -> i64 {
+        SHELL_WEIGHT
+    }
+    fn defaults(p: ShellProvider, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        none
+    }
+    fn search(p: ShellProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        shell_search(text, direct)
+    }
+}
+
+priv fn shell_provider() -> ShellProvider {
+    ShellProvider {}
+}
+
+priv fn shell_search(text: str, direct: bool) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if !direct {
+        return out
+    }
+    let cmd = text.trim_view()
+    if cmd.len() == 0 {
+        return out
+    }
+    let command = cmd.to_owned()
+    let id = std.text.with_capacity(4 + command.len())
+    id.push("run:")
+    id.push(command)
+    let actions: Vec<CandidateAction> = [
+        CandidateAction {
+            id: "run",
+            label: "Run",
+            shortcut: "Enter",
+            target: .Shell { command: command.clone() },
+        },
+    ]
+    out.push(Candidate {
+        provider: .Shell,
+        id,
+        title: command,
+        subtitle: "PowerShell · Shell command",
+        icon: .Symbol { name: "square-terminal" },
+        category: "Command",
+        actions,
+        default_action: 0,
+    })
+    out
+}

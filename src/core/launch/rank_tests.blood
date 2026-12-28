@@ -330,3 +330,101 @@ test "candidate model keeps actions and a default action" {
     assert c.category == "Calculator"
     assert c.subtitle == "2 + 2"
 }
+
+test "action targets compare equal, differ by payload and clone" {
+    let none: ActionTarget = .None
+    let url_a: ActionTarget = .Url { url: "https://example.com" }
+    let url_b: ActionTarget = .Url { url: "https://example.com" }
+    let url_c: ActionTarget = .Url { url: "https://other.example" }
+    assert none != url_a
+    assert url_a == url_b
+    assert url_a != url_c
+    let cloned = url_a.clone()
+    assert cloned == url_a
+
+    let cmd_a: ActionTarget = .System { command: .Lock }
+    let cmd_b: ActionTarget = .System { command: .Lock }
+    let cmd_c: ActionTarget = .System { command: .Sleep }
+    let page_a: ActionTarget = .System { command: .SettingsPage { uri: "ms-settings:display" } }
+    let page_b: ActionTarget = .System { command: .SettingsPage { uri: "ms-settings:sound" } }
+    assert cmd_a == cmd_b
+    assert cmd_a != cmd_c
+    assert page_a != page_b
+    let shell_a: ActionTarget = .Shell { command: "dir" }
+    let shell_b: ActionTarget = .Shell { command: "dir" }
+    assert shell_a == shell_b
+    assert shell_a != url_a
+}
+
+fn rank_target_candidate(move target: ActionTarget) -> Candidate {
+    Candidate {
+        provider: .Commands,
+        id: "same",
+        title: "Code",
+        actions: [CandidateAction { id: "run", label: "Run", shortcut: "Enter", target }],
+        default_action: 0,
+    }
+}
+
+fn rank_targets_in_order(first: ActionTarget, last: ActionTarget) -> Vec<Candidate> {
+    let ctx = context_new(0)
+    let a: Vec<Candidate> = [rank_target_candidate(move first.clone()), rank_target_candidate(move last.clone())]
+    let b: Vec<Candidate> = [rank_target_candidate(move last.clone()), rank_target_candidate(move first.clone())]
+    let ra = prepared_batch_query(prepared_batch_new(.Commands, true, 0, 0, move a), "code", ctx)
+    let rb = prepared_batch_query(prepared_batch_new(.Commands, true, 0, 0, move b), "code", ctx)
+    assert ra.len() == 2
+    assert rb.len() == 2
+    assert ra[0].actions[0].target == rb[0].actions[0].target
+    assert ra[1].actions[0].target == rb[1].actions[0].target
+    ra
+}
+
+test "rank tie-break is deterministic when only action target variants differ" {
+    let url: ActionTarget = .Url { url: "https://example.com" }
+    let lock: ActionTarget = .System { command: .Lock }
+    let sleep: ActionTarget = .System { command: .Sleep }
+    let shell: ActionTarget = .Shell { command: "dir" }
+    let ctx = context_new(0)
+    let cs1: Vec<Candidate> = [
+        rank_target_candidate(move url.clone()),
+        rank_target_candidate(move lock.clone()),
+        rank_target_candidate(move sleep.clone()),
+        rank_target_candidate(move shell.clone()),
+    ]
+    let cs2: Vec<Candidate> = [
+        rank_target_candidate(move shell.clone()),
+        rank_target_candidate(move sleep.clone()),
+        rank_target_candidate(move lock.clone()),
+        rank_target_candidate(move url.clone()),
+    ]
+    let a = prepared_batch_query(prepared_batch_new(.Commands, true, 0, 0, move cs1), "code", ctx)
+    let b = prepared_batch_query(prepared_batch_new(.Commands, true, 0, 0, move cs2), "code", ctx)
+    assert a.len() == 4
+    assert b.len() == 4
+    assert a[0].actions[0].target == b[0].actions[0].target
+    assert a[1].actions[0].target == b[1].actions[0].target
+    assert a[2].actions[0].target == b[2].actions[0].target
+    assert a[3].actions[0].target == b[3].actions[0].target
+    // Variant rank: None, Url, Shell, System (Lock before Sleep).
+    assert a[0].actions[0].target is .Url { .. }
+    assert a[1].actions[0].target is .Shell { .. }
+    assert a[2].actions[0].target is .System { command: .Lock }
+    assert a[3].actions[0].target is .System { command: .Sleep }
+}
+
+test "rank tie-break orders same-variant target payloads deterministically" {
+    let urls = rank_targets_in_order(.Url { url: "https://a.example" }, .Url { url: "https://b.example" })
+    assert urls[0].actions[0].target is .Url { url: "https://a.example" }
+    assert urls[1].actions[0].target is .Url { url: "https://b.example" }
+
+    let shells = rank_targets_in_order(.Shell { command: "alpha" }, .Shell { command: "beta" })
+    assert shells[0].actions[0].target is .Shell { command: "alpha" }
+    assert shells[1].actions[0].target is .Shell { command: "beta" }
+
+    let pages = rank_targets_in_order(
+        .System { command: .SettingsPage { uri: "ms-settings:display" } },
+        .System { command: .SettingsPage { uri: "ms-settings:sound" } },
+    )
+    assert pages[0].actions[0].target is .System { command: .SettingsPage { uri: "ms-settings:display" } }
+    assert pages[1].actions[0].target is .System { command: .SettingsPage { uri: "ms-settings:sound" } }
+}

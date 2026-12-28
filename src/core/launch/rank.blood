@@ -197,6 +197,51 @@ priv fn compare_icon(a: IconRef, b: IconRef) -> Ordering {
     }
 }
 
+priv fn system_command_rank(c: SystemCommand) -> u64 {
+    match c {
+        .Lock => 0,
+        .Sleep => 1,
+        .Restart => 2,
+        .Shutdown => 3,
+        .SignOut => 4,
+        .RecycleBin => 5,
+        .SettingsPage { .. } => 6,
+    }
+}
+
+priv fn compare_system_command(a: SystemCommand, b: SystemCommand) -> Ordering {
+    let r = cmp_u64_asc(system_command_rank(a), system_command_rank(b))
+    if r != .Equal {
+        return r
+    }
+    match (a, b) {
+        (.SettingsPage { uri: ua }, .SettingsPage { uri: ub }) => std.text.cmp(ua, ub),
+        _ => .Equal,
+    }
+}
+
+priv fn action_target_rank(t: ActionTarget) -> u64 {
+    match t {
+        .None => 0,
+        .Url { .. } => 1,
+        .Shell { .. } => 2,
+        .System { .. } => 3,
+    }
+}
+
+priv fn compare_action_target(a: ActionTarget, b: ActionTarget) -> Ordering {
+    let r = cmp_u64_asc(action_target_rank(a), action_target_rank(b))
+    if r != .Equal {
+        return r
+    }
+    match (a, b) {
+        (.Url { url: ua }, .Url { url: ub }) => std.text.cmp(ua, ub),
+        (.Shell { command: ca }, .Shell { command: cb }) => std.text.cmp(ca, cb),
+        (.System { command: ca }, .System { command: cb }) => compare_system_command(ca, cb),
+        _ => .Equal,
+    }
+}
+
 priv fn compare_actions(a: [CandidateAction], b: [CandidateAction]) -> Ordering {
     let n = std.num.min(a.len(), b.len())
     let i: u64 = 0
@@ -212,6 +257,10 @@ priv fn compare_actions(a: [CandidateAction], b: [CandidateAction]) -> Ordering 
         let shortcut = std.text.cmp(a[i].shortcut, b[i].shortcut)
         if shortcut != .Equal {
             return shortcut
+        }
+        let target = compare_action_target(a[i].target, b[i].target)
+        if target != .Equal {
+            return target
         }
         i += 1
     }

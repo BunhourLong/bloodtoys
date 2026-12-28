@@ -1,0 +1,352 @@
+namespace bloodtoys
+
+fn cmd_seed() -> Candidate {
+    Candidate {
+        provider: .Commands,
+        id: "cmd:missing",
+        title: "missing",
+    }
+}
+
+fn cmd_find(rows: [Candidate], id: str) -> Option<Candidate> {
+    for r in rows {
+        if r.id == id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+fn cmd_get(rows: [Candidate], id: str) -> Candidate {
+    cmd_find(rows, id) ?? cmd_seed()
+}
+
+fn cmd_uri(rows: [Candidate], id: str) -> str {
+    let c = cmd_get(rows, id)
+    match c.actions[0].target {
+        .System { command } => match command {
+            .SettingsPage { uri } => uri.clone(),
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+fn commands_registry() -> Registry<CommandsProvider> {
+    let ps: Vec<CommandsProvider> = [commands_provider()]
+    registry_new(move ps)
+}
+
+fn commands_all_ctx() -> Context {
+    let ctx = context_new(0)
+    ctx.max_results = 100
+    ctx
+}
+
+struct CmdExpect {
+    id: str
+    title: str
+    subtitle: str
+    icon: str
+    label: str
+    aliases: [str]
+}
+
+fn cmd_icon_name(c: Candidate) -> str {
+    match c.icon {
+        .Symbol { name } => name.clone(),
+        _ => "",
+    }
+}
+
+test "commands provider metadata and defaults" {
+    let p = commands_provider()
+    assert p.id() is .Commands
+    assert p.is_global()
+    assert p.weight() == 50
+    match p.prefix() {
+        .Some(v) => assert v == "$$",
+        .None => assert false,
+    }
+    assert p.defaults(context_new(0)).len() == 0
+}
+
+test "commands catalog contains all required rows with exact fields and targets" {
+    let p = commands_provider()
+    let ctx = commands_all_ctx()
+    let rows = p.search("", true, ctx)
+    assert rows.len() == 21
+    assert cmd_find(rows, "cmd:lock").is_some()
+    assert cmd_find(rows, "cmd:sleep").is_some()
+    assert cmd_find(rows, "cmd:restart").is_some()
+    assert cmd_find(rows, "cmd:shutdown").is_some()
+    assert cmd_find(rows, "cmd:signout").is_some()
+    assert cmd_find(rows, "cmd:recycle-bin").is_some()
+
+    for r in rows {
+        assert r.provider is .Commands
+        assert r.category == "System"
+        assert r.default_action == 0
+        assert r.actions.len() == 1
+        assert r.actions[0].id == "run"
+        assert r.actions[0].shortcut == "Enter"
+        assert r.actions[0].target is .System { .. }
+    }
+
+    let lock = cmd_get(rows, "cmd:lock")
+    assert lock.title == "Lock computer"
+    assert lock.subtitle == "Windows · System command"
+    assert lock.aliases.len() == 3
+    assert lock.aliases[0] == "lock"
+    assert lock.actions[0].label == "Run"
+    assert lock.actions[0].target is .System { command: .Lock }
+    match lock.icon {
+        .Symbol { name } => assert name == "lock",
+        _ => assert false,
+    }
+
+    assert cmd_get(rows, "cmd:sleep").actions[0].target is .System { command: .Sleep }
+    assert cmd_get(rows, "cmd:sleep").icon is .Symbol { name: "moon" }
+    assert cmd_get(rows, "cmd:restart").actions[0].target is .System { command: .Restart }
+    assert cmd_get(rows, "cmd:restart").icon is .Symbol { name: "rotate-cw" }
+    assert cmd_get(rows, "cmd:shutdown").title == "Shut down"
+    assert cmd_get(rows, "cmd:shutdown").actions[0].target is .System { command: .Shutdown }
+    assert cmd_get(rows, "cmd:shutdown").icon is .Symbol { name: "power" }
+    assert cmd_get(rows, "cmd:signout").title == "Sign out"
+    assert cmd_get(rows, "cmd:signout").actions[0].target is .System { command: .SignOut }
+    assert cmd_get(rows, "cmd:signout").icon is .Symbol { name: "log-out" }
+    assert cmd_get(rows, "cmd:recycle-bin").title == "Recycle bin"
+    assert cmd_get(rows, "cmd:recycle-bin").actions[0].target is .System { command: .RecycleBin }
+    assert cmd_get(rows, "cmd:recycle-bin").icon is .Symbol { name: "trash-2" }
+    assert cmd_get(rows, "cmd:sleep").actions[0].label == "Run"
+    assert cmd_get(rows, "cmd:shutdown").actions[0].label == "Run"
+
+    let display = cmd_get(rows, "cmd:settings-display")
+    assert display.title == "Display settings"
+    assert display.subtitle == "Settings · System command"
+    assert display.actions[0].label == "Open"
+    assert display.actions[0].target is .System { command: .SettingsPage { uri: "ms-settings:display" } }
+    match display.icon {
+        .Symbol { name } => assert name == "monitor",
+        _ => assert false,
+    }
+
+    let firewall = cmd_get(rows, "cmd:settings-firewall")
+    assert firewall.title == "Firewall & network protection"
+    assert firewall.subtitle == "Windows Security · System command"
+    assert firewall.actions[0].label == "Open"
+    assert firewall.actions[0].target is .System { command: .SettingsPage { uri: "windowsdefender://network" } }
+    match firewall.icon {
+        .Symbol { name } => assert name == "shield-check",
+        _ => assert false,
+    }
+}
+
+test "commands catalog pins every row's title, subtitle, icon, label and aliases" {
+    let p = commands_provider()
+    let rows = p.search("", true, commands_all_ctx())
+    let expects: Vec<CmdExpect> = [
+        CmdExpect { id: "cmd:lock", title: "Lock computer", subtitle: "Windows · System command", icon: "lock", label: "Run", aliases: ["lock", "lock computer", "workstation"] },
+        CmdExpect { id: "cmd:sleep", title: "Sleep", subtitle: "Windows · System command", icon: "moon", label: "Run", aliases: ["sleep", "suspend", "standby"] },
+        CmdExpect { id: "cmd:restart", title: "Restart", subtitle: "Windows · System command", icon: "rotate-cw", label: "Run", aliases: ["restart", "restart computer", "reboot"] },
+        CmdExpect { id: "cmd:shutdown", title: "Shut down", subtitle: "Windows · System command", icon: "power", label: "Run", aliases: ["shut down", "shutdown", "power off"] },
+        CmdExpect { id: "cmd:signout", title: "Sign out", subtitle: "Windows · System command", icon: "log-out", label: "Run", aliases: ["sign out", "signout", "log off", "logout"] },
+        CmdExpect { id: "cmd:recycle-bin", title: "Recycle bin", subtitle: "Windows · System command", icon: "trash-2", label: "Run", aliases: ["recycle bin", "recycle", "recyclebin", "trash"] },
+        CmdExpect { id: "cmd:settings-display", title: "Display settings", subtitle: "Settings · System command", icon: "monitor", label: "Open", aliases: ["settings", "display", "screen", "resolution"] },
+        CmdExpect { id: "cmd:settings-sound", title: "Sound settings", subtitle: "Settings · System command", icon: "volume-2", label: "Open", aliases: ["settings", "sound", "audio", "volume"] },
+        CmdExpect { id: "cmd:settings-notifications", title: "Notifications settings", subtitle: "Settings · System command", icon: "bell", label: "Open", aliases: ["settings", "notifications", "notification"] },
+        CmdExpect { id: "cmd:settings-power", title: "Power & sleep settings", subtitle: "Settings · System command", icon: "battery-charging", label: "Open", aliases: ["settings", "power", "battery", "sleep settings"] },
+        CmdExpect { id: "cmd:settings-network", title: "Network & internet settings", subtitle: "Settings · System command", icon: "wifi", label: "Open", aliases: ["settings", "network", "internet", "wifi", "wi-fi"] },
+        CmdExpect { id: "cmd:settings-bluetooth", title: "Bluetooth & devices settings", subtitle: "Settings · System command", icon: "bluetooth", label: "Open", aliases: ["settings", "bluetooth", "devices", "mouse"] },
+        CmdExpect { id: "cmd:settings-apps", title: "Apps & features", subtitle: "Settings · System command", icon: "app-window", label: "Open", aliases: ["settings", "apps", "installed apps", "uninstall"] },
+        CmdExpect { id: "cmd:settings-update", title: "Windows Update", subtitle: "Settings · System command", icon: "refresh-cw", label: "Open", aliases: ["settings", "windows update", "update", "updates"] },
+        CmdExpect { id: "cmd:settings-personalization", title: "Personalization", subtitle: "Settings · System command", icon: "palette", label: "Open", aliases: ["settings", "personalization", "background", "theme", "wallpaper"] },
+        CmdExpect { id: "cmd:settings-privacy", title: "Privacy & security", subtitle: "Settings · System command", icon: "shield", label: "Open", aliases: ["settings", "privacy", "security settings"] },
+        CmdExpect { id: "cmd:settings-time", title: "Time & language", subtitle: "Settings · System command", icon: "clock", label: "Open", aliases: ["settings", "time", "language", "date", "region"] },
+        CmdExpect { id: "cmd:settings-accounts", title: "Accounts", subtitle: "Settings · System command", icon: "user", label: "Open", aliases: ["settings", "accounts", "account", "your info"] },
+        CmdExpect { id: "cmd:settings-mouse", title: "Mouse settings", subtitle: "Settings · System command", icon: "mouse-pointer", label: "Open", aliases: ["settings", "mouse", "pointer", "touchpad"] },
+        CmdExpect { id: "cmd:settings-security", title: "Windows Security", subtitle: "Settings · System command", icon: "shield-check", label: "Open", aliases: ["settings", "windows security", "security", "defender", "antivirus"] },
+        CmdExpect { id: "cmd:settings-firewall", title: "Firewall & network protection", subtitle: "Windows Security · System command", icon: "shield-check", label: "Open", aliases: ["settings", "firewall", "network protection", "defender"] },
+    ]
+    assert expects.len() == 21
+    for e in expects {
+        let c = cmd_get(rows, e.id)
+        assert c.id == e.id
+        assert c.title == e.title
+        assert c.subtitle == e.subtitle
+        assert cmd_icon_name(c) == e.icon
+        assert c.actions[0].label == e.label
+        assert c.aliases.len() == e.aliases.len()
+        let k: u64 = 0
+        while k < e.aliases.len() {
+            assert c.aliases[k] == e.aliases[k]
+            k += 1
+        }
+    }
+}
+
+test "commands catalog pins every settings page URI" {
+    let p = commands_provider()
+    let rows = p.search("", true, commands_all_ctx())
+    assert cmd_uri(rows, "cmd:settings-display") == "ms-settings:display"
+    assert cmd_uri(rows, "cmd:settings-sound") == "ms-settings:sound"
+    assert cmd_uri(rows, "cmd:settings-notifications") == "ms-settings:notifications"
+    assert cmd_uri(rows, "cmd:settings-power") == "ms-settings:powersleep"
+    assert cmd_uri(rows, "cmd:settings-network") == "ms-settings:network"
+    assert cmd_uri(rows, "cmd:settings-bluetooth") == "ms-settings:bluetooth"
+    assert cmd_uri(rows, "cmd:settings-apps") == "ms-settings:appsfeatures"
+    assert cmd_uri(rows, "cmd:settings-update") == "ms-settings:windowsupdate"
+    assert cmd_uri(rows, "cmd:settings-personalization") == "ms-settings:personalization"
+    assert cmd_uri(rows, "cmd:settings-privacy") == "ms-settings:privacy"
+    assert cmd_uri(rows, "cmd:settings-time") == "ms-settings:dateandtime"
+    assert cmd_uri(rows, "cmd:settings-accounts") == "ms-settings:yourinfo"
+    assert cmd_uri(rows, "cmd:settings-mouse") == "ms-settings:mousetouchpad"
+    assert cmd_uri(rows, "cmd:settings-security") == "ms-settings:windowsdefender"
+    assert cmd_uri(rows, "cmd:settings-firewall") == "windowsdefender://network"
+}
+
+test "commands direct $ queries match title, alias and word prefixes" {
+    let reg = commands_registry()
+    let ctx = commands_all_ctx()
+
+    let all = query(reg, "$$", ctx)
+    assert all.len() == 21
+    assert all[0].title == "Accounts"
+    assert all[1].title == "Apps & features"
+    assert all[2].title == "Bluetooth & devices settings"
+
+    assert query(reg, "$$ lock", ctx).len() == 1
+    assert query(reg, "$$ lock", ctx)[0].title == "Lock computer"
+    assert query(reg, "$$ loc", ctx).len() == 1
+    assert query(reg, "$$ loc", ctx)[0].title == "Lock computer"
+    assert query(reg, "$$ sleep", ctx).len() == 2
+    assert query(reg, "$$ restart", ctx).len() == 1
+    assert query(reg, "$$ restart", ctx)[0].title == "Restart"
+    assert query(reg, "$$ shut", ctx).len() == 1
+    assert query(reg, "$$ shut", ctx)[0].title == "Shut down"
+    assert query(reg, "$$ shut down", ctx).len() == 1
+    assert query(reg, "$$ shut down", ctx)[0].title == "Shut down"
+    assert query(reg, "$$ shutdown", ctx).len() == 1
+    assert query(reg, "$$ shutdown", ctx)[0].title == "Shut down"
+    assert query(reg, "$$ sign out", ctx).len() == 1
+    assert query(reg, "$$ sign out", ctx)[0].title == "Sign out"
+    assert query(reg, "$$ signout", ctx).len() == 1
+    assert query(reg, "$$ signout", ctx)[0].title == "Sign out"
+    assert query(reg, "$$ recycle", ctx).len() == 1
+    assert query(reg, "$$ recycle", ctx)[0].title == "Recycle bin"
+    assert query(reg, "$$ display", ctx).len() == 1
+    assert query(reg, "$$ display", ctx)[0].title == "Display settings"
+    assert query(reg, "$$ wifi", ctx).len() == 1
+    assert query(reg, "$$ wifi", ctx)[0].title == "Network & internet settings"
+    assert query(reg, "$$ firewall", ctx).len() == 1
+    assert query(reg, "$$ firewall", ctx)[0].title == "Firewall & network protection"
+
+    let settings = query(reg, "$$ settings", ctx)
+    assert settings.len() == 15
+
+    let single = query(reg, "$$ s", ctx)
+    assert single.len() >= 4
+
+    assert query(reg, "$$ devices settings", ctx).len() == 0
+    assert query(reg, "$$ zzzz", ctx).len() == 0
+    assert query(reg, "$$ café", ctx).len() == 0
+    assert query(reg, "$$ 猫", ctx).len() == 0
+
+    let limited = query(reg, "$$", context_new(0))
+    assert limited.len() == 8
+    assert limited[0].title == "Accounts"
+    assert limited[7].title == "Network & internet settings"
+}
+
+test "commands global keyword queries require three characters and match token prefixes" {
+    let reg = commands_registry()
+    let ctx = commands_all_ctx()
+
+    let lock = query(reg, "lock", ctx)
+    assert lock.len() == 1
+    assert lock[0].title == "Lock computer"
+    assert lock[0].provider is .Commands
+
+    let sle = query(reg, "sle", ctx)
+    assert sle.len() == 2
+    assert sle[0].title == "Sleep"
+    assert sle[1].title == "Power & sleep settings"
+    let sleep = query(reg, "sleep", ctx)
+    assert sleep.len() == 2
+    assert sleep[0].title == "Sleep"
+    let restart = query(reg, "restart", ctx)
+    assert restart.len() == 1
+    assert restart[0].title == "Restart"
+    assert query(reg, "shut", ctx).len() == 1
+    assert query(reg, "shut down", ctx).len() == 1
+    assert query(reg, "shut down", ctx)[0].title == "Shut down"
+    assert query(reg, "shutdown", ctx).len() == 1
+    assert query(reg, "sign out", ctx).len() == 1
+    assert query(reg, "signout", ctx).len() == 1
+    assert query(reg, "recy", ctx).len() == 1
+    assert query(reg, "recy", ctx)[0].title == "Recycle bin"
+    assert query(reg, "recycle", ctx).len() == 1
+    assert query(reg, "recycle bin", ctx).len() == 1
+    assert query(reg, "recycle bin", ctx)[0].title == "Recycle bin"
+    assert query(reg, "fire", ctx).len() == 1
+    assert query(reg, "fire", ctx)[0].title == "Firewall & network protection"
+    assert query(reg, "firewall", ctx).len() == 1
+    assert query(reg, "firewall", ctx)[0].title == "Firewall & network protection"
+    assert query(reg, "display", ctx).len() == 1
+    assert query(reg, "wifi", ctx).len() == 1
+    assert query(reg, "set", ctx).len() == 15
+    assert query(reg, "settings", ctx).len() == 15
+
+    assert query(reg, "e", ctx).len() == 0
+    assert query(reg, "lo", ctx).len() == 0
+    assert query(reg, "se", ctx).len() == 0
+    assert query(reg, "devices settings", ctx).len() == 0
+    assert query(reg, "firefox", ctx).len() == 0
+    assert query(reg, "zzzz", ctx).len() == 0
+    assert query(reg, "猫", ctx).len() == 0
+    assert query(reg, "", ctx).len() == 0
+    assert query(reg, "   ", ctx).len() == 0
+}
+
+test "disabled commands provider is skipped for direct and global queries" {
+    let reg = commands_registry()
+    let ctx = context_new(0)
+    assert query(reg, "$$ lock", ctx).len() == 1
+    assert query(reg, "lock", ctx).len() == 1
+    registry_disable(mut reg, .Commands)
+    assert query(reg, "$$ lock", ctx).len() == 0
+    assert query(reg, "lock", ctx).len() == 0
+    assert query(reg, "$$", ctx).len() == 0
+    registry_enable(mut reg, .Commands)
+    assert query(reg, "$$ lock", ctx).len() == 1
+    assert query(reg, "lock", ctx).len() == 1
+}
+
+test "quick providers reject non-matching input without allocation" {
+    quick_budget_probe()
+}
+
+@budget(max_heap_allocs: 0)
+fn quick_budget_probe() {
+    let ctx = context_new(0)
+    let commands = commands_provider()
+    assert commands.search("firefox", false, ctx).len() == 0
+    assert commands.search("lo", false, ctx).len() == 0
+    assert commands.search("zzzz", true, ctx).len() == 0
+    assert commands.search("猫", false, ctx).len() == 0
+    assert commands.search("zzzz", false, ctx).len() == 0
+
+    let web = web_provider()
+    assert web.search("cats", false, ctx).len() == 0
+    assert web.search("   ", true, ctx).len() == 0
+
+    let uri = uri_provider()
+    assert uri.search("javascript:alert(1)", true, ctx).len() == 0
+    assert uri.search("a b", true, ctx).len() == 0
+    assert uri.search("example.com", false, ctx).len() == 0
+    assert uri.search("", true, ctx).len() == 0
+
+    let shell = shell_provider()
+    assert shell.search("   ", true, ctx).len() == 0
+    assert shell.search("ipconfig", false, ctx).len() == 0
+}

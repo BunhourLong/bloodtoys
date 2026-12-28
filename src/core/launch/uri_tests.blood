@@ -1,0 +1,147 @@
+namespace bloodtoys
+
+fn uri_ok(text: str, want: str) -> bool {
+    match uri_normalize(text) {
+        .Some(u) => u == want,
+        .None => false,
+    }
+}
+
+fn uri_bad(text: str) -> bool {
+    match uri_normalize(text) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+test "uri normalization accepts bare addresses and allowed schemes" {
+    assert uri_ok("example.com", "https://example.com")
+    assert uri_ok("  example.com  ", "https://example.com")
+    assert uri_ok("example.com/path?q=1#top", "https://example.com/path?q=1#top")
+    assert uri_ok("localhost:8080/x", "https://localhost:8080/x")
+    assert uri_ok("example.com:8080", "https://example.com:8080")
+    assert uri_ok("https://example.com", "https://example.com")
+    assert uri_ok("HTTPS://Example.com/A", "https://Example.com/A")
+    assert uri_ok("http://example.com", "http://example.com")
+    assert uri_ok("ftp://ftp.example.com/file", "ftp://ftp.example.com/file")
+    assert uri_ok("mailto:a@b.com", "mailto:a@b.com")
+    assert uri_ok("MAILTO:a@b.com", "mailto:a@b.com")
+    assert uri_ok("file:///C:/Users/x.txt", "file:///C:/Users/x.txt")
+    assert uri_ok("file:C:/x", "file:C:/x")
+    assert uri_ok("ms-settings:display", "ms-settings:display")
+    assert uri_ok("MS-SETTINGS:bluetooth", "ms-settings:bluetooth")
+    assert uri_ok("https://example.com/café", "https://example.com/café")
+}
+
+test "uri normalization rejects empty, unsafe and malformed input" {
+    assert uri_bad("")
+    assert uri_bad("   ")
+    assert uri_bad("example .com")
+    assert uri_bad("exa\tmple.com")
+    assert uri_bad("example\n.com")
+    assert uri_bad("exa\"mple.com")
+    assert uri_bad("example.com\\x")
+    let ctrl = std.text.with_capacity(3)
+    ctrl.push("a")
+    std.text.push_byte(mut ctrl, 1u8)
+    ctrl.push("b")
+    assert uri_bad(ctrl)
+
+    assert uri_bad("javascript:alert(1)")
+    assert uri_bad("JavaScript:alert(1)")
+    assert uri_bad("data:text/html,x")
+    assert uri_bad("vbscript:msgbox")
+    assert uri_bad("cmd:calc")
+    assert uri_bad("powershell:calc")
+    assert uri_bad("steam://run/123")
+    assert uri_bad("magnet:?xt=abc")
+    assert uri_bad("foo:bar")
+    assert uri_bad(":")
+    assert uri_bad(":foo")
+    assert uri_bad(":123")
+    assert uri_bad(":80/x")
+
+    assert uri_bad("http://")
+    assert uri_bad("https:///path")
+    assert uri_bad("https:example.com")
+    assert uri_bad("ftp://")
+    assert uri_bad("http://?x")
+    assert uri_bad("http://#frag")
+    assert uri_bad("mailto:")
+    assert uri_bad("file:")
+    assert uri_bad("ms-settings:")
+    assert uri_bad("MS-SETTINGS:")
+
+    assert uri_bad("/path")
+    assert uri_bad("?q=1")
+    assert uri_bad("#frag")
+}
+
+test "uri provider metadata and defaults" {
+    let p = uri_provider()
+    assert p.id() is .Uri
+    assert !p.is_global()
+    assert p.weight() == 300
+    match p.prefix() {
+        .Some(v) => assert v == "//",
+        .None => assert false,
+    }
+    assert p.defaults(context_new(0)).len() == 0
+}
+
+test "uri provider builds the open-URL row" {
+    let p = uri_provider()
+    let ctx = context_new(0)
+    let rows = p.search("  example.com/path  ", true, ctx)
+    assert rows.len() == 1
+    let r = rows[0]
+    assert r.provider is .Uri
+    assert r.id == "url:https://example.com/path"
+    assert r.title == "https://example.com/path"
+    assert r.subtitle == "Default browser · URI"
+    assert r.aliases.len() == 1
+    assert r.aliases[0] == "example.com/path"
+    assert r.category == "URI"
+    assert r.default_action == 0
+    match r.icon {
+        .Symbol { name } => assert name == "link",
+        _ => assert false,
+    }
+    assert r.actions.len() == 1
+    assert r.actions[0].id == "open"
+    assert r.actions[0].label == "Open"
+    assert r.actions[0].shortcut == "Enter"
+    assert r.actions[0].target is .Url { url: "https://example.com/path" }
+}
+
+test "uri provider rejects invalid input and never answers global queries" {
+    let p = uri_provider()
+    let ctx = context_new(0)
+    assert p.search("", true, ctx).len() == 0
+    assert p.search("   ", true, ctx).len() == 0
+    assert p.search("javascript:alert(1)", true, ctx).len() == 0
+    assert p.search("https://", true, ctx).len() == 0
+    assert p.search("example.com", false, ctx).len() == 0
+}
+
+test "uri provider answers only the // route through query" {
+    let ps: Vec<UriProvider> = [uri_provider()]
+    let reg = registry_new(move ps)
+    let ctx = context_new(0)
+    let res = query(reg, "//example.com", ctx)
+    assert res.len() == 1
+    assert res[0].provider is .Uri
+    assert res[0].title == "https://example.com"
+    assert res[0].actions[0].target is .Url { url: "https://example.com" }
+
+    let up = query(reg, "//HTTPS://Example.com/A", ctx)
+    assert up.len() == 1
+    assert up[0].title == "https://Example.com/A"
+
+    assert query(reg, "example.com", ctx).len() == 0
+    assert query(reg, "//", ctx).len() == 0
+    assert query(reg, "//javascript:alert(1)", ctx).len() == 0
+
+    registry_disable(mut reg, .Uri)
+    assert query(reg, "//example.com", ctx).len() == 0
+}
