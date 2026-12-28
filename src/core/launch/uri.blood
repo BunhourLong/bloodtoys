@@ -36,43 +36,17 @@ priv fn uri_provider() -> UriProvider {
     UriProvider {}
 }
 
-priv fn uri_scheme_byte(b: u8, first: bool) -> bool {
-    let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-    if first {
-        return alpha
-    }
-    alpha || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
-}
-
 priv fn uri_scheme_valid(scheme: str) -> bool {
     if scheme.len() == 0 {
         return false
     }
-    let i: u64 = 0
-    while i < scheme.len() {
-        if !uri_scheme_byte(scheme.byte(i), i == 0) {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
-priv fn uri_ascii_lower(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 {
-        b + 32u8
-    } else {
-        b
-    }
-}
-
-priv fn uri_scheme_is(scheme: str, want: str) -> bool {
-    if scheme.len() != want.len() {
+    if !std.text.is_ascii_alpha(scheme.byte(0)) {
         return false
     }
-    let i: u64 = 0
+    let i: u64 = 1
     while i < scheme.len() {
-        if uri_ascii_lower(scheme.byte(i)) != want.byte(i) {
+        let b = scheme.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 43u8 && b != 45u8 && b != 46u8 {
             return false
         }
         i += 1
@@ -81,20 +55,18 @@ priv fn uri_scheme_is(scheme: str, want: str) -> bool {
 }
 
 priv fn uri_scheme_allowed(scheme: str) -> bool {
-    uri_scheme_is(scheme, "http")
-        || uri_scheme_is(scheme, "https")
-        || uri_scheme_is(scheme, "mailto")
-        || uri_scheme_is(scheme, "ftp")
-        || uri_scheme_is(scheme, "file")
-        || uri_scheme_is(scheme, "ms-settings")
+    std.text.eq_ignore_ascii_case(scheme, "http")
+        || std.text.eq_ignore_ascii_case(scheme, "https")
+        || std.text.eq_ignore_ascii_case(scheme, "mailto")
+        || std.text.eq_ignore_ascii_case(scheme, "ftp")
+        || std.text.eq_ignore_ascii_case(scheme, "file")
+        || std.text.eq_ignore_ascii_case(scheme, "ms-settings")
 }
 
 priv fn uri_scheme_requires_authority(scheme: str) -> bool {
-    uri_scheme_is(scheme, "http") || uri_scheme_is(scheme, "https") || uri_scheme_is(scheme, "ftp")
-}
-
-priv fn uri_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
+    std.text.eq_ignore_ascii_case(scheme, "http")
+        || std.text.eq_ignore_ascii_case(scheme, "https")
+        || std.text.eq_ignore_ascii_case(scheme, "ftp")
 }
 
 /// Normalizes `text` into a URL that the default browser/handler can open, or
@@ -153,7 +125,7 @@ priv fn uri_normalize(text: str) -> Option<str> {
                 let out = std.text.with_capacity(scheme.len() + 1 + after.len())
                 let k: u64 = 0
                 while k < scheme.len() {
-                    let lb = uri_ascii_lower(scheme.byte(k))
+                    let lb = std.text.ascii_lower(scheme.byte(k))
                     if lb >= 128u8 {
                         return .None
                     }
@@ -164,10 +136,10 @@ priv fn uri_normalize(text: str) -> Option<str> {
                 out.push(after)
                 return .Some(out)
             }
-            if after.len() == 0 || !uri_ascii_digit(after.byte(0)) {
+            if after.len() == 0 || !std.text.is_ascii_digit(after.byte(0)) {
                 return .None
             }
-        } else if after.len() == 0 || !uri_ascii_digit(after.byte(0)) {
+        } else if after.len() == 0 || !std.text.is_ascii_digit(after.byte(0)) {
             return .None
         }
     }

@@ -82,38 +82,11 @@ priv fn calc_finite(v: f64) -> Option<f64> {
     }
 }
 
-priv fn calc_is_ascii_digit(c: u32) -> bool {
-    c >= 48u32 && c <= 57u32
-}
-
-priv fn calc_is_ascii_letter(c: u32) -> bool {
-    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
-}
-
-priv fn calc_is_letter_byte(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-}
-
-priv fn calc_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 {
-        b + 32u8
-    } else {
-        b
-    }
-}
-
 priv fn calc_ident_equals(s: str, start: u64, end: u64, lit: str) -> bool {
     if end <= start || end - start != lit.len() {
         return false
     }
-    let k: u64 = 0
-    while k < lit.len() {
-        if calc_lower_byte(s.byte(start + k)) != lit.byte(k) {
-            return false
-        }
-        k += 1
-    }
-    true
+    std.text.eq_ignore_ascii_case(s[start..end], lit)
 }
 
 priv fn calc_parse_number(mut p: CalcParser) -> Option<f64> {
@@ -126,7 +99,7 @@ priv fn calc_parse_number(mut p: CalcParser) -> Option<f64> {
     let keep = true
     while keep && p.i < n {
         let b = p.s.byte(p.i)
-        if b >= 48u8 && b <= 57u8 {
+        if std.text.is_ascii_digit(b) {
             if saw_comma && group_len >= 3 {
                 return .None
             }
@@ -147,7 +120,7 @@ priv fn calc_parse_number(mut p: CalcParser) -> Option<f64> {
             let b1 = p.s.byte(p.i + 1)
             let b2 = p.s.byte(p.i + 2)
             let b3 = p.s.byte(p.i + 3)
-            if b1 < 48u8 || b1 > 57u8 || b2 < 48u8 || b2 > 57u8 || b3 < 48u8 || b3 > 57u8 {
+            if !std.text.is_ascii_digit(b1) || !std.text.is_ascii_digit(b2) || !std.text.is_ascii_digit(b3) {
                 return .None
             }
             saw_comma = true
@@ -165,7 +138,7 @@ priv fn calc_parse_number(mut p: CalcParser) -> Option<f64> {
         let scale: f64 = 1.0
         while p.i < n {
             let b = p.s.byte(p.i)
-            if b < 48u8 || b > 57u8 {
+            if !std.text.is_ascii_digit(b) {
                 break
             }
             value = value * 10.0 + (b - 48u8).to_f64()
@@ -200,12 +173,12 @@ priv fn calc_parse_number(mut p: CalcParser) -> Option<f64> {
                     }
                 }
             }
-            if j < n && p.s.byte(j) >= 48u8 && p.s.byte(j) <= 57u8 {
+            if j < n && std.text.is_ascii_digit(p.s.byte(j)) {
                 p.i = j
                 let exp_val: u64 = 0
                 while p.i < n {
                     let b = p.s.byte(p.i)
-                    if b < 48u8 || b > 57u8 {
+                    if !std.text.is_ascii_digit(b) {
                         break
                     }
                     if exp_val <= CALC_MAX_EXPONENT {
@@ -278,7 +251,7 @@ priv fn calc_parse_term(mut p: CalcParser) -> Option<f64> {
                 .Some(x) => v = x,
                 .None => return .None,
             }
-        } else if c == 40u32 || calc_is_ascii_letter(c) || c == 960u32 {
+        } else if c == 40u32 || (c < 128u32 && std.text.is_ascii_alpha(c.to_u8())) || c == 960u32 {
             p.has_op = true
             let .Some(r) = calc_parse_unary(mut p) else { return .None }
             match calc_finite(v * r) {
@@ -422,7 +395,7 @@ priv fn calc_parse_ident_primary(mut p: CalcParser) -> Option<f64> {
     let start = p.i
     while p.i < p.s.len() {
         let b = p.s.byte(p.i)
-        if calc_is_letter_byte(b) || (b >= 48u8 && b <= 57u8) {
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) {
             p.i += 1
         } else {
             break
@@ -463,7 +436,7 @@ priv fn calc_parse_primary(mut p: CalcParser) -> Option<f64> {
         return .None
     }
     let c = calc_peek(p)
-    if calc_is_ascii_digit(c) || c == 46u32 {
+    if (c < 128u32 && std.text.is_ascii_digit(c.to_u8())) || c == 46u32 {
         return calc_parse_number(mut p)
     }
     if c == 40u32 {
@@ -481,7 +454,7 @@ priv fn calc_parse_primary(mut p: CalcParser) -> Option<f64> {
         p.depth -= 1
         return .Some(v)
     }
-    if calc_is_ascii_letter(c) {
+    if c < 128u32 && std.text.is_ascii_alpha(c.to_u8()) {
         return calc_parse_ident_primary(mut p)
     }
     if c == 960u32 {

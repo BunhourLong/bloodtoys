@@ -131,7 +131,7 @@ priv fn cmp_u64_asc(a: u64, b: u64) -> Ordering {
 
 /// Tie-break chain shared by both ranking modes after final score/frecency:
 /// title case-insensitive ascending, provider order, item id ascending, then
-/// deterministic fallbacks for malformed duplicate ids.
+/// input index so equal rows keep their input order.
 priv fn compare_prepared_rest(a: ScoredEntry, b: ScoredEntry, entries: [PreparedCandidate]) -> Ordering {
     let ea = entries[a.index]
     let eb = entries[b.index]
@@ -147,136 +147,7 @@ priv fn compare_prepared_rest(a: ScoredEntry, b: ScoredEntry, entries: [Prepared
     if id != .Equal {
         return id
     }
-    let rt = std.text.cmp(ea.candidate.title, eb.candidate.title)
-    if rt != .Equal {
-        return rt
-    }
-    let st = std.text.cmp(ea.candidate.subtitle, eb.candidate.subtitle)
-    if st != .Equal {
-        return st
-    }
-    let ca = std.text.cmp(ea.candidate.category, eb.candidate.category)
-    if ca != .Equal {
-        return ca
-    }
-    let da = cmp_u64_asc(ea.candidate.default_action, eb.candidate.default_action)
-    if da != .Equal {
-        return da
-    }
-    let ic = compare_icon(ea.candidate.icon, eb.candidate.icon)
-    if ic != .Equal {
-        return ic
-    }
-    let al = compare_str_lists(ea.candidate.aliases, eb.candidate.aliases)
-    if al != .Equal {
-        return al
-    }
-    compare_actions(ea.candidate.actions, eb.candidate.actions)
-}
-
-priv fn compare_str_lists(a: [str], b: [str]) -> Ordering {
-    let n = std.num.min(a.len(), b.len())
-    let i: u64 = 0
-    while i < n {
-        let c = std.text.cmp(a[i], b[i])
-        if c != .Equal {
-            return c
-        }
-        i += 1
-    }
-    cmp_u64_asc(a.len(), b.len())
-}
-
-priv fn icon_rank(icon: IconRef) -> u64 {
-    match icon {
-        .App { .. } => 0,
-        .File { .. } => 1,
-        .Symbol { .. } => 2,
-        .None => 3,
-    }
-}
-
-priv fn compare_icon(a: IconRef, b: IconRef) -> Ordering {
-    let r = cmp_u64_asc(icon_rank(a), icon_rank(b))
-    if r != .Equal {
-        return r
-    }
-    match (a, b) {
-        (.App { path: pa }, .App { path: pb }) => std.text.cmp(pa, pb),
-        (.File { path: pa }, .File { path: pb }) => std.text.cmp(pa, pb),
-        (.Symbol { name: na }, .Symbol { name: nb }) => std.text.cmp(na, nb),
-        _ => .Equal,
-    }
-}
-
-priv fn system_command_rank(c: SystemCommand) -> u64 {
-    match c {
-        .Lock => 0,
-        .Sleep => 1,
-        .Restart => 2,
-        .Shutdown => 3,
-        .SignOut => 4,
-        .RecycleBin => 5,
-        .SettingsPage { .. } => 6,
-    }
-}
-
-priv fn compare_system_command(a: SystemCommand, b: SystemCommand) -> Ordering {
-    let r = cmp_u64_asc(system_command_rank(a), system_command_rank(b))
-    if r != .Equal {
-        return r
-    }
-    match (a, b) {
-        (.SettingsPage { uri: ua }, .SettingsPage { uri: ub }) => std.text.cmp(ua, ub),
-        _ => .Equal,
-    }
-}
-
-priv fn action_target_rank(t: ActionTarget) -> u64 {
-    match t {
-        .None => 0,
-        .Url { .. } => 1,
-        .Shell { .. } => 2,
-        .System { .. } => 3,
-    }
-}
-
-priv fn compare_action_target(a: ActionTarget, b: ActionTarget) -> Ordering {
-    let r = cmp_u64_asc(action_target_rank(a), action_target_rank(b))
-    if r != .Equal {
-        return r
-    }
-    match (a, b) {
-        (.Url { url: ua }, .Url { url: ub }) => std.text.cmp(ua, ub),
-        (.Shell { command: ca }, .Shell { command: cb }) => std.text.cmp(ca, cb),
-        (.System { command: ca }, .System { command: cb }) => compare_system_command(ca, cb),
-        _ => .Equal,
-    }
-}
-
-priv fn compare_actions(a: [CandidateAction], b: [CandidateAction]) -> Ordering {
-    let n = std.num.min(a.len(), b.len())
-    let i: u64 = 0
-    while i < n {
-        let id = std.text.cmp(a[i].id, b[i].id)
-        if id != .Equal {
-            return id
-        }
-        let label = std.text.cmp(a[i].label, b[i].label)
-        if label != .Equal {
-            return label
-        }
-        let shortcut = std.text.cmp(a[i].shortcut, b[i].shortcut)
-        if shortcut != .Equal {
-            return shortcut
-        }
-        let target = compare_action_target(a[i].target, b[i].target)
-        if target != .Equal {
-            return target
-        }
-        i += 1
-    }
-    cmp_u64_asc(a.len(), b.len())
+    cmp_u64_asc(a.index, b.index)
 }
 
 /// Non-empty query order: final score desc, frecency desc, title asc, provider order, id.

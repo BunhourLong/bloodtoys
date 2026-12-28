@@ -9,64 +9,34 @@ namespace bloodtoys
 // Malformed lines are skipped individually; a corrupt file never traps or
 // bricks the app. Shell targets have no encoding at all (spec §5).
 
-priv fn history_hex_val(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 {
-        .Some(b - 48u8)
-    } else if b >= 65u8 && b <= 70u8 {
-        .Some(b - 55u8)
-    } else if b >= 97u8 && b <= 102u8 {
-        .Some(b - 87u8)
-    } else {
-        .None
-    }
-}
-
-/// Decodes a percent-encoded history token. Accepts `%XX` (either hex case) and
-/// literal ASCII bytes; rejects malformed escapes, NUL bytes and invalid UTF-8.
+/// Decodes a percent-encoded history token through `std.url.decode_component`,
+/// keeping its bad-escape rejection and additionally rejecting NUL bytes.
 priv fn history_percent_decode(token: str) -> Option<str> {
-    let buf = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < token.len() {
-        let b = token.byte(i)
-        if b == 37u8 {
-            if i + 2u64 >= token.len() {
-                return .None
-            }
-            let hi = match history_hex_val(token.byte(i + 1u64)) {
-                .Some(v) => v,
-                .None => return .None,
-            }
-            let lo = match history_hex_val(token.byte(i + 2u64)) {
-                .Some(v) => v,
-                .None => return .None,
-            }
-            let decoded_byte = (hi << 4u8) | lo
-            if decoded_byte == 0u8 {
-                return .None
-            }
-            buf.push_byte(decoded_byte)
-            i += 3u64
-        } else {
-            if b == 0u8 {
-                return .None
-            }
-            buf.push_byte(b)
-            i += 1u64
-        }
-    }
-    let text: Option<str> = try {
-        .Some(std.text.from_utf8_slice(buf.view_of())?)
+    let out = std.text.with_capacity(token.len())
+    let ok = try {
+        std.url.decode_component(token, mut out)?
+        true
     } catch {
-        std.Malformed { .. } => .None,
+        std.Malformed { .. } => false,
     }
-    text
+    if !ok {
+        return .None
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out.byte(i) == 0u8 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(out)
 }
 
 priv fn history_encode_tagged(tag: str, payload: str) -> str {
     let out = std.text.with_capacity(tag.len() + 1u64 + payload.len() * 3u64)
     out.push(tag)
     out.push(":")
-    out.push(url_percent_encode(payload))
+    std.url.encode_component(mut out, payload)
     out
 }
 
@@ -223,7 +193,7 @@ priv fn history_entry_line(e: HistoryEntry) -> Option<str> {
         if !first {
             aliases_tok.push(",")
         }
-        aliases_tok.push(url_percent_encode(a))
+        std.url.encode_component(mut aliases_tok, a)
         first = false
     }
 
@@ -232,23 +202,23 @@ priv fn history_entry_line(e: HistoryEntry) -> Option<str> {
     out.push("\t")
     out.push(provider_id_str(e.provider))
     out.push("\t")
-    out.push(url_percent_encode(e.id))
+    std.url.encode_component(mut out, e.id)
     out.push("\t")
-    out.push(url_percent_encode(e.title))
+    std.url.encode_component(mut out, e.title)
     out.push("\t")
-    out.push(url_percent_encode(e.subtitle))
+    std.url.encode_component(mut out, e.subtitle)
     out.push("\t")
-    out.push(url_percent_encode(e.category))
+    std.url.encode_component(mut out, e.category)
     out.push("\t")
     out.push(icon_tok)
     out.push("\t")
     out.push(aliases_tok)
     out.push("\t")
-    out.push(url_percent_encode(e.action.id))
+    std.url.encode_component(mut out, e.action.id)
     out.push("\t")
-    out.push(url_percent_encode(e.action.label))
+    std.url.encode_component(mut out, e.action.label)
     out.push("\t")
-    out.push(url_percent_encode(e.action.shortcut))
+    std.url.encode_component(mut out, e.action.shortcut)
     out.push("\t")
     out.push(target_tok)
     out.push("\t")
@@ -268,35 +238,11 @@ priv fn history_serialize(state: HistoryState) -> str {
             chosen.push(e.clone())
         }
     }
-    let idxs: Vec<u64> = Vec.with_capacity<u64>(chosen.len())
-    let i: u64 = 0
-    while i < chosen.len() {
-        idxs.push(i)
-        i += 1
-    }
-    let a: u64 = 1
-    while a < idxs.len() {
-        let cur = idxs[a]
-        let key_cur = history_entry_key(chosen[cur])
-        let j = a
-        while j > 0 {
-            let prev = idxs[j - 1u64]
-            let key_prev = history_entry_key(chosen[prev])
-            match std.text.cmp(key_cur, key_prev) {
-                .Less => {
-                    idxs[j] = prev
-                    j -= 1u64
-                }
-                _ => break,
-            }
-        }
-        idxs[j] = cur
-        a += 1u64
-    }
+    chosen.sort_by { a, b => std.text.cmp(history_entry_key(a), history_entry_key(b)) }
     let out = std.text.with_capacity(256)
     let k: u64 = 0
-    while k < idxs.len() {
-        match history_entry_line(chosen[idxs[k]]) {
+    while k < chosen.len() {
+        match history_entry_line(chosen[k]) {
             .Some(line) => {
                 if out.len() + line.len() + 1u64 > HISTORY_MAX_FILE_BYTES {
                     break
@@ -412,36 +358,7 @@ priv fn history_parse_line(line: str) -> Option<HistoryEntry> {
 }
 
 priv fn history_parse_sort(mut state: HistoryState) {
-    let idxs: Vec<u64> = Vec.with_capacity<u64>(state.entries.len())
-    let i: u64 = 0
-    while i < state.entries.len() {
-        idxs.push(i)
-        i += 1
-    }
-    let a: u64 = 1
-    while a < idxs.len() {
-        let cur = idxs[a]
-        let key_cur = history_entry_key(state.entries[cur])
-        let j = a
-        while j > 0 {
-            let prev = idxs[j - 1u64]
-            let key_prev = history_entry_key(state.entries[prev])
-            match std.text.cmp(key_cur, key_prev) {
-                .Less => {
-                    idxs[j] = prev
-                    j -= 1u64
-                }
-                _ => break,
-            }
-        }
-        idxs[j] = cur
-        a += 1u64
-    }
-    let sorted: Vec<HistoryEntry> = Vec.with_capacity<HistoryEntry>(state.entries.len())
-    for idx in idxs {
-        sorted.push(state.entries[idx].clone())
-    }
-    state.entries = sorted
+    state.entries.sort_by { a, b => std.text.cmp(history_entry_key(a), history_entry_key(b)) }
 }
 
 priv fn history_parse_add(mut state: HistoryState, move entry: HistoryEntry) {

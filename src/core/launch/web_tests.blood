@@ -1,13 +1,19 @@
 namespace bloodtoys
 
+fn web_encoded(text: str) -> str {
+    let out = std.text.with_capacity(text.len() * 3)
+    std.url.encode_component(mut out, text)
+    out
+}
+
 test "web percent encoding covers unreserved, reserved, space and UTF-8 bytes" {
-    assert url_percent_encode("hello world") == "hello%20world"
-    assert url_percent_encode("AZaz09-._~") == "AZaz09-._~"
-    assert url_percent_encode("a/b?c=d&e#f") == "a%2Fb%3Fc%3Dd%26e%23f"
-    assert url_percent_encode("100% + 50") == "100%25%20%2B%2050"
-    assert url_percent_encode("café") == "caf%C3%A9"
-    assert url_percent_encode("猫") == "%E7%8C%AB"
-    assert url_percent_encode("") == ""
+    assert web_encoded("hello world") == "hello%20world"
+    assert web_encoded("AZaz09-._~") == "AZaz09-._~"
+    assert web_encoded("a/b?c=d&e#f") == "a%2Fb%3Fc%3Dd%26e%23f"
+    assert web_encoded("100% + 50") == "100%25%20%2B%2050"
+    assert web_encoded("café") == "caf%C3%A9"
+    assert web_encoded("猫") == "%E7%8C%AB"
+    assert web_encoded("") == ""
 }
 
 test "web search URL uses the template placeholder and rejects empty or placeholder-free input" {

@@ -37,30 +37,8 @@ priv fn commands_provider() -> CommandsProvider {
     CommandsProvider {}
 }
 
-priv fn commands_ascii_lower(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 {
-        b + 32u8
-    } else {
-        b
-    }
-}
-
-priv fn commands_ascii_ci_starts_with(text: str, prefix: str) -> bool {
-    if prefix.len() > text.len() {
-        return false
-    }
-    let i: u64 = 0
-    while i < prefix.len() {
-        if commands_ascii_lower(text.byte(i)) != commands_ascii_lower(prefix.byte(i)) {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
-priv fn commands_ascii_alnum(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+priv fn commands_ci_starts_with(text: str, prefix: str) -> bool {
+    prefix.len() <= text.len() && std.text.eq_ignore_ascii_case(text[0..prefix.len()], prefix)
 }
 
 /// True when any maximal ASCII alphanumeric token in `text` starts with `q`
@@ -72,12 +50,12 @@ priv fn commands_token_prefix(text: str, q: str) -> bool {
     let ql = q.len()
     let i: u64 = 0
     while i < n {
-        if commands_ascii_alnum(text.byte(i)) {
+        if std.text.is_ascii_alnum(text.byte(i)) {
             let end: u64 = i
-            while end < n && commands_ascii_alnum(text.byte(end)) {
+            while end < n && std.text.is_ascii_alnum(text.byte(end)) {
                 end += 1
             }
-            if i + ql <= end && commands_ascii_ci_starts_with(text[i..i + ql], q) {
+            if i + ql <= end && std.text.eq_ignore_ascii_case(text[i..i + ql], q) {
                 return true
             }
             i = end
@@ -89,29 +67,15 @@ priv fn commands_token_prefix(text: str, q: str) -> bool {
 }
 
 priv fn command_matches(title: str, aliases: [str], q: str) -> bool {
-    if commands_ascii_ci_starts_with(title, q) || commands_token_prefix(title, q) {
+    if commands_ci_starts_with(title, q) || commands_token_prefix(title, q) {
         return true
     }
     for a in aliases {
-        if commands_ascii_ci_starts_with(a, q) || commands_token_prefix(a, q) {
+        if commands_ci_starts_with(a, q) || commands_token_prefix(a, q) {
             return true
         }
     }
     false
-}
-
-priv fn commands_ascii_ci_eq(text: str, want: str) -> bool {
-    if text.len() != want.len() {
-        return false
-    }
-    let i: u64 = 0
-    while i < text.len() {
-        if commands_ascii_lower(text.byte(i)) != commands_ascii_lower(want.byte(i)) {
-            return false
-        }
-        i += 1
-    }
-    true
 }
 
 /// Sleep, Restart, Shut down and Sign out are destructive: a global search
@@ -127,11 +91,11 @@ priv fn commands_dangerous(command: SystemCommand) -> bool {
 }
 
 priv fn commands_exact_match(title: str, aliases: [str], q: str) -> bool {
-    if commands_ascii_ci_eq(title, q) {
+    if std.text.eq_ignore_ascii_case(title, q) {
         return true
     }
     for a in aliases {
-        if commands_ascii_ci_eq(a, q) {
+        if std.text.eq_ignore_ascii_case(a, q) {
             return true
         }
     }

@@ -309,47 +309,37 @@ test "non-global prepared batch answers empty global queries with its entries" {
     assert prepared_batch_query(batch, "2+2", context_new(0)).len() == 0
 }
 
-test "duplicate provider ids fall through a full deterministic fallback order" {
-    let ctx = context_new(0)
-    ctx.max_results = 1
-    let cs1: Vec<Candidate> = [
-        dup_candidate("beta", "b", "Beta"),
-        dup_candidate("alpha", "a", "Alpha"),
-    ]
-    let one = prepared_batch_query(prepared_batch_new(.Apps, true, 0, 0, move cs1), "code", ctx)
-    let cs2: Vec<Candidate> = [
-        dup_candidate("alpha", "a", "Alpha"),
-        dup_candidate("beta", "b", "Beta"),
-    ]
-    let two = prepared_batch_query(prepared_batch_new(.Apps, true, 0, 0, move cs2), "code", ctx)
-    assert one.len() == 1
-    assert two.len() == 1
-    assert one[0].aliases[0] == "alpha"
-    assert two[0].aliases[0] == "alpha"
-
-    let full_ctx = context_new(0)
-    let cs3: Vec<Candidate> = [
-        dup_candidate("beta", "b", "Beta"),
-        dup_candidate("alpha", "a", "Alpha"),
-    ]
-    let full = prepared_batch_query(prepared_batch_new(.Apps, true, 0, 0, move cs3), "code", full_ctx)
-    assert full.len() == 2
-    assert full[0].aliases[0] == "alpha"
-    assert full[1].aliases[0] == "beta"
-}
-
-fn dup_candidate(alias: str, icon_name: str, action_label: str) -> Candidate {
+fn equal_row_candidate(subtitle: str) -> Candidate {
     Candidate {
         provider: .Apps,
-        id: "dup",
+        id: "same",
         title: "Code",
-        subtitle: "Same",
-        aliases: [alias.clone()],
-        icon: .Symbol { name: icon_name.clone() },
+        subtitle: subtitle.clone(),
         category: "Apps",
-        actions: [CandidateAction { id: "open", label: action_label.clone(), shortcut: "Enter" }],
+        actions: [CandidateAction { id: "open", label: "Open", shortcut: "Enter" }],
         default_action: 0,
     }
+}
+
+test "equal rows keep input order" {
+    let ctx = context_new(0)
+    let cs1: Vec<Candidate> = [
+        equal_row_candidate("Zulu"),
+        equal_row_candidate("Alpha"),
+    ]
+    let one = prepared_batch_query(prepared_batch_new(.Apps, true, 0, 0, move cs1), "code", ctx)
+    assert one.len() == 2
+    assert one[0].subtitle == "Zulu"
+    assert one[1].subtitle == "Alpha"
+
+    let cs2: Vec<Candidate> = [
+        equal_row_candidate("Alpha"),
+        equal_row_candidate("Zulu"),
+    ]
+    let two = prepared_batch_query(prepared_batch_new(.Apps, true, 0, 0, move cs2), "code", ctx)
+    assert two.len() == 2
+    assert two[0].subtitle == "Alpha"
+    assert two[1].subtitle == "Zulu"
 }
 
 test "candidate model keeps actions and a default action" {
@@ -401,75 +391,4 @@ test "action targets compare equal, differ by payload and clone" {
     assert shell_a != url_a
 }
 
-fn rank_target_candidate(move target: ActionTarget) -> Candidate {
-    Candidate {
-        provider: .Commands,
-        id: "same",
-        title: "Code",
-        actions: [CandidateAction { id: "run", label: "Run", shortcut: "Enter", target }],
-        default_action: 0,
-    }
-}
 
-fn rank_targets_in_order(first: ActionTarget, last: ActionTarget) -> Vec<Candidate> {
-    let ctx = context_new(0)
-    let a: Vec<Candidate> = [rank_target_candidate(move first.clone()), rank_target_candidate(move last.clone())]
-    let b: Vec<Candidate> = [rank_target_candidate(move last.clone()), rank_target_candidate(move first.clone())]
-    let ra = prepared_batch_query(prepared_batch_new(.Commands, true, 0, 0, move a), "code", ctx)
-    let rb = prepared_batch_query(prepared_batch_new(.Commands, true, 0, 0, move b), "code", ctx)
-    assert ra.len() == 2
-    assert rb.len() == 2
-    assert ra[0].actions[0].target == rb[0].actions[0].target
-    assert ra[1].actions[0].target == rb[1].actions[0].target
-    ra
-}
-
-test "rank tie-break is deterministic when only action target variants differ" {
-    let url: ActionTarget = .Url { url: "https://example.com" }
-    let lock: ActionTarget = .System { command: .Lock }
-    let sleep: ActionTarget = .System { command: .Sleep }
-    let shell: ActionTarget = .Shell { command: "dir" }
-    let ctx = context_new(0)
-    let cs1: Vec<Candidate> = [
-        rank_target_candidate(move url.clone()),
-        rank_target_candidate(move lock.clone()),
-        rank_target_candidate(move sleep.clone()),
-        rank_target_candidate(move shell.clone()),
-    ]
-    let cs2: Vec<Candidate> = [
-        rank_target_candidate(move shell.clone()),
-        rank_target_candidate(move sleep.clone()),
-        rank_target_candidate(move lock.clone()),
-        rank_target_candidate(move url.clone()),
-    ]
-    let a = prepared_batch_query(prepared_batch_new(.Commands, true, 0, 0, move cs1), "code", ctx)
-    let b = prepared_batch_query(prepared_batch_new(.Commands, true, 0, 0, move cs2), "code", ctx)
-    assert a.len() == 4
-    assert b.len() == 4
-    assert a[0].actions[0].target == b[0].actions[0].target
-    assert a[1].actions[0].target == b[1].actions[0].target
-    assert a[2].actions[0].target == b[2].actions[0].target
-    assert a[3].actions[0].target == b[3].actions[0].target
-    // Variant rank: None, Url, Shell, System (Lock before Sleep).
-    assert a[0].actions[0].target is .Url { .. }
-    assert a[1].actions[0].target is .Shell { .. }
-    assert a[2].actions[0].target is .System { command: .Lock }
-    assert a[3].actions[0].target is .System { command: .Sleep }
-}
-
-test "rank tie-break orders same-variant target payloads deterministically" {
-    let urls = rank_targets_in_order(.Url { url: "https://a.example" }, .Url { url: "https://b.example" })
-    assert urls[0].actions[0].target is .Url { url: "https://a.example" }
-    assert urls[1].actions[0].target is .Url { url: "https://b.example" }
-
-    let shells = rank_targets_in_order(.Shell { command: "alpha" }, .Shell { command: "beta" })
-    assert shells[0].actions[0].target is .Shell { command: "alpha" }
-    assert shells[1].actions[0].target is .Shell { command: "beta" }
-
-    let pages = rank_targets_in_order(
-        .System { command: .SettingsPage { uri: "ms-settings:display" } },
-        .System { command: .SettingsPage { uri: "ms-settings:sound" } },
-    )
-    assert pages[0].actions[0].target is .System { command: .SettingsPage { uri: "ms-settings:display" } }
-    assert pages[1].actions[0].target is .System { command: .SettingsPage { uri: "ms-settings:sound" } }
-}

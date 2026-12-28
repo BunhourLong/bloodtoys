@@ -279,3 +279,49 @@ each `!!` search/defaults call (33 allocs / 15.5 KB per search miss, 161 allocs 
   machine noise). `blood run --release bloodtoys.launchbench.main -- --iterations 2000`: p99
   0.266–0.278 ms across `f`, `fi`, `fire`, `firef`, `zzzz`, all PASS against P4's 33 ms p99 gate.
   No rank/score/provider hot-path code changed in this task.
+
+## Audit fixes (task 21, 2026-12-29)
+
+Baseline recorded on HEAD `be4c99d` before editing; after numbers are from the final Part A + Part B
+tree. Machine: Apple M5, 16 GB RAM, macOS 26.6.2 (arm64), Blood 0.0.25; `blood bench` builds `-O3`.
+Run-to-run noise on this shared machine is ~10–20%, so the launch medians/p95 below are flat
+within noise; the new provider benchmark covers the item 11 `PreparedBatch` speed-rule path (a
+5,000-app provider returning its own ranked top `ctx.max_results` through `query`).
+
+### `blood bench -k launch` (median / p95 ns)
+
+| Benchmark | Baseline | After |
+|---|---|---|
+| `bench_launch_query_f` | 182,451 / 206,305 | 201,523 / 204,359 |
+| `bench_launch_query_fi` | 221,104 / 230,609 | 227,749 / 229,763 |
+| `bench_launch_query_fire` | 239,682 / 418,538 | 228,703 / 231,971 |
+| `bench_launch_query_firef` | 235,115 / 300,625 | 226,721 / 229,625 |
+| `bench_launch_query_zzzz` | 213,928 / 229,592 | 212,150 / 232,214 |
+| `bench_launch_provider_query_fire` (new) | — | 263,930 / 353,742 |
+
+### `blood bench -k history` (median / p95 ns)
+
+| Benchmark | Baseline | After |
+|---|---|---|
+| `bench_history_defaults` | 1,227.3 / 1,251.7 | 1,428.8 / 1,602.6 |
+| `bench_history_parse` | 25,798 / 26,992 | 26,141 / 26,734 |
+| `bench_history_record_use` | 49.70 / 54.88 | 45.84 / 48.18 |
+| `bench_history_search_hit` | 6,882.2 / 7,141.0 | 6,631.3 / 6,943.1 |
+| `bench_history_search_miss` | 5,535.7 / 5,843.9 | 5,549.7 / 5,827.8 |
+| `bench_history_serialize` | 31,615 / 32,705 | 24,980 / 25,642 |
+
+### `blood run --release bloodtoys.launchbench.main -- --iterations 2000` (ms per query)
+
+| Query | Baseline p50 / p95 / p99 | After p50 / p95 / p99 | P4 (p99 ≤ 33 ms) |
+|---|---|---|---|
+| `f` | 0.175 / 0.216 / 0.247 | 0.194 / 0.235 / 0.283 | PASS |
+| `fi` | 0.220 / 0.230 / 0.243 | 0.220 / 0.236 / 0.250 | PASS |
+| `fire` | 0.228 / 0.239 / 0.249 | 0.230 / 0.243 / 0.256 | PASS |
+| `firef` | 0.227 / 0.243 / 0.259 | 0.227 / 0.241 / 0.251 | PASS |
+| `zzzz` | 0.218 / 0.229 / 0.242 | 0.215 / 0.228 / 0.238 | PASS |
+
+Budget check: P4 passes with worst p99 0.283 ms against the 33 ms gate; no launch or history
+measurement regresses its budget (history serialize is ~21% faster after replacing the hand-written
+insertion sort with `Vec.sort_by`; defaults is +16%, within the shared-machine noise band). R5: the
+history `!!` hot path and score kernel are unchanged, and the new item 11 path allocates only the
+provider's top-N rows per query. R8: numbers recorded here and in the task 21 `## Notes`.
