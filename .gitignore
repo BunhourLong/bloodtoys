@@ -1,0 +1,28 @@
+# Local-only plan (spec, task queue, task files): never committed or pushed
+plan/
+
+# Secrets and local environment
+.env
+.env.*
+*.local.toml
+
+# Blood build output and local stores
+target/
+dist/
+out/
+*.exe
+*.pdb
+*.dll
+*.dylib
+*.so
+*.wasm
+*.o
+*.ll
+.blood/
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
