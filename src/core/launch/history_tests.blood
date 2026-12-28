@@ -36,6 +36,26 @@ fn hist_app_candidate(id: str, title: str) -> Candidate {
     }
 }
 
+fn hist_target_candidate(provider: ProviderId, id: str, move target: ActionTarget) -> Candidate {
+    Candidate {
+        provider,
+        id: id.clone(),
+        title: "Target",
+        subtitle: "Check",
+        icon: .Symbol { name: "link" },
+        category: "Web",
+        actions: [
+            CandidateAction {
+                id: "open",
+                label: "Open",
+                shortcut: "Enter",
+                target,
+            },
+        ],
+        default_action: 0,
+    }
+}
+
 fn hist_cmd_candidate() -> Candidate {
     Candidate {
         provider: .Commands,
@@ -340,6 +360,35 @@ test "history record accepts launchable candidates and rejects unsafe or ephemer
     assert !hist_has(state, .History, "x")
 }
 
+test "history rejects unsafe or non-canonical URL and settings targets on record" {
+    let state = history_state_new()
+    let ok_web = hist_target_candidate(.Web, "ok-web", .Url { url: "https://www.google.com/search?q=cats" })
+    assert history_state_record_use(mut state, ok_web, 100)
+    let ok_https = hist_target_candidate(.Uri, "ok-url", .Url { url: "https://example.com/a?b=1#c" })
+    assert history_state_record_use(mut state, ok_https, 101)
+    let ok_settings = hist_target_candidate(.Commands, "ok-settings", .System { command: .SettingsPage { uri: "ms-settings:display" } })
+    assert history_state_record_use(mut state, ok_settings, 102)
+    let ok_defender = hist_target_candidate(.Commands, "ok-defender", .System { command: .SettingsPage { uri: "windowsdefender://network" } })
+    assert history_state_record_use(mut state, ok_defender, 103)
+    assert history_state_len(state) == 4
+
+    let bad_space = hist_target_candidate(.Web, "bad-space", .Url { url: "https://example.com/a b" })
+    assert !history_state_record_use(mut state, bad_space, 200)
+    let bad_file = hist_target_candidate(.Uri, "bad-file", .Url { url: "file:///C:/Users/x.txt" })
+    assert !history_state_record_use(mut state, bad_file, 201)
+    let bad_upper = hist_target_candidate(.Uri, "bad-upper", .Url { url: "HTTPS://example.com/x" })
+    assert !history_state_record_use(mut state, bad_upper, 202)
+    let bad_bare = hist_target_candidate(.Web, "bad-bare", .Url { url: "example.com" })
+    assert !history_state_record_use(mut state, bad_bare, 203)
+    let bad_scheme = hist_target_candidate(.Uri, "bad-scheme", .Url { url: "javascript:alert(1)" })
+    assert !history_state_record_use(mut state, bad_scheme, 204)
+    let bad_settings = hist_target_candidate(.Commands, "bad-settings", .System { command: .SettingsPage { uri: "https://example.com" } })
+    assert !history_state_record_use(mut state, bad_settings, 205)
+    let bad_settings2 = hist_target_candidate(.Commands, "bad-settings2", .System { command: .SettingsPage { uri: "settings:display" } })
+    assert !history_state_record_use(mut state, bad_settings2, 206)
+    assert history_state_len(state) == 4
+}
+
 test "history record increments uses, updates timestamp and refreshes the snapshot" {
     let state = history_state_new()
     let first = hist_app_candidate("firefox", "Firefox")
@@ -499,6 +548,9 @@ test "history record filters aliases and enforces field bounds" {
     assert history_state_len(state) == 2
 
     // Exact bounds are accepted.
+    let exact_url = std.text.with_capacity(2048)
+    exact_url.push("https://example.com/")
+    exact_url.push(std.text.repeat("u", 2028))
     let exact = Candidate {
         provider: .Web,
         id: std.text.repeat("i", 256),
@@ -512,7 +564,7 @@ test "history record filters aliases and enforces field bounds" {
                 id: std.text.repeat("d", 64),
                 label: std.text.repeat("l", 64),
                 shortcut: std.text.repeat("k", 64),
-                target: .Url { url: std.text.repeat("u", 2048) },
+                target: .Url { url: exact_url },
             },
         ],
         default_action: 0,

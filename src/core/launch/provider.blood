@@ -5,6 +5,11 @@ namespace bloodtoys
 /// and `direct`, which is true only when a prefix routed the query to this provider
 /// (`= 42`) and false for a global query (`42`). `prefix`, `is_global` and `weight`
 /// describe how the registry routes and ranks it.
+///
+/// Performance rule: a large provider (such as the apps index) must prepare its
+/// candidates once into a `PreparedBatch` and return its own ranked top
+/// `ctx.max_results` rows from it, as `HistoryProvider` does, instead of handing
+/// every candidate back to the registry on each keystroke.
 priv trait Provider {
     fn id(p: Self) -> ProviderId
     fn prefix(p: Self) -> Option<str>
@@ -97,18 +102,33 @@ priv fn query<P: Provider>(registry: Registry<P>, input: str, ctx: Context) -> V
         .Global => {
             let empty = qnorm.len() == 0
             let order: u64 = 0
-            for p in registry.providers {
-                let pid = p.id()
-                if registry_is_enabled(registry, pid) {
-                    if empty {
+            if empty {
+                // Two providers can surface the same frecency key (the Apps row
+                // and its history snapshot); keep the earlier provider's row and
+                // drop the duplicate before ranking cuts to max_results.
+                let seen: Set<str> = Set.new<str>()
+                for p in registry.providers {
+                    let pid = p.id()
+                    if registry_is_enabled(registry, pid) {
                         let got = p.defaults(ctx)
-                        append_prepared(mut entries, move got, p.weight(), order)
-                    } else if p.is_global() {
+                        for c in move got {
+                            let prepared = prepare_candidate(move c, p.weight(), order)
+                            if seen.insert(prepared.frecency_key.clone()) {
+                                entries.push(move prepared)
+                            }
+                        }
+                    }
+                    order += 1
+                }
+            } else {
+                for p in registry.providers {
+                    let pid = p.id()
+                    if registry_is_enabled(registry, pid) && p.is_global() {
                         let got = p.search(parsed.text, false, ctx)
                         append_prepared(mut entries, move got, p.weight(), order)
                     }
+                    order += 1
                 }
-                order += 1
             }
         }
     }

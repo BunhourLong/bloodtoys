@@ -304,17 +304,17 @@ test "calc_format_result matches prototype grouping, rounding and scientific rul
     assert calc_format_result(1.0 / 3.0) == "0.3333333333"
     assert calc_format_result(2.0 / 3.0) == "0.6666666667"
     assert calc_format_result(0.0000000001) == "0.0000000001"
-    assert calc_format_result(1e-12) == "0"
-    assert calc_format_result(-1e-12) == "0"
+    assert calc_format_result(1e-12) == "1e-12"
+    assert calc_format_result(-1e-12) == "-1e-12"
     assert calc_format_result(-0.0) == "0"
     assert calc_format_result(0.0) == "0"
     assert calc_format_result(-0.4) == "-0.4"
-    assert calc_format_result(-0.00000000004) == "0"
+    assert calc_format_result(-0.00000000004) == "-4e-11"
 
     assert calc_format_result(0.99999999996) == "1"
     assert calc_format_result(9.99999999996) == "10"
     assert calc_format_result(1.99999999996) == "2"
-    assert calc_format_result(0.00000000005) == "0.0000000001"
+    assert calc_format_result(0.00000000005) == "5e-11"
 
     assert calc_format_result(999999999999999.0) == "999,999,999,999,999"
     assert calc_format_result(999999999999999.9) == "1e+15"
@@ -330,6 +330,36 @@ test "calc_format_result matches prototype grouping, rounding and scientific rul
     assert calc_format_result(1.23456789012345e18) == "1.2345678901e+18"
     assert calc_format_result(1.0e15 + 2.5e14) == "1.25e+15"
     assert calc_format_result(1.05e15) == "1.05e+15"
+}
+
+test "tiny non-zero results show scientific form down to 1e-13" {
+    assert calc_format_result(1e-11) == "1e-11"
+    assert calc_format_result(-1e-11) == "-1e-11"
+    assert calc_format_result(1e-12) == "1e-12"
+    assert calc_format_result(-1e-12) == "-1e-12"
+    assert calc_format_result(1e-13) == "1e-13"
+    assert calc_format_result(-1e-13) == "-1e-13"
+    assert calc_format_result(1.5e-11) == "1.5e-11"
+    assert calc_format_result(9.99e-13) == "9.99e-13"
+    assert calc_format_result(9e-14) == "0"
+    assert calc_format_result(-9e-14) == "0"
+
+    match calc_eval("1e-11") {
+        .Some(r) => assert calc_format_result(r.value) == "1e-11",
+        .None => assert false,
+    }
+    match calc_eval("0.1+0.2-0.3") {
+        .Some(r) => assert calc_format_result(r.value) == "0",
+        .None => assert false,
+    }
+    match calc_eval("sin(pi)") {
+        .Some(r) => assert calc_format_result(r.value) == "0",
+        .None => assert false,
+    }
+    match calc_eval("4.35*100-435") {
+        .Some(r) => assert calc_format_result(r.value) == "0",
+        .None => assert false,
+    }
 }
 
 test "calc_display_expr replaces multiply and divide and trims" {

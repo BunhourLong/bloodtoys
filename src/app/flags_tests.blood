@@ -45,6 +45,33 @@ test "panel demo and show flags map to the right run configuration" {
     assert !run.exit_on_hide
 }
 
+test "only a normal hidden start chooses a hotkey failure notice" {
+    let .Ok(.Run(run)) = parse_app_args([], true) else {
+        assert false
+        return
+    }
+    let hidden_start = run.use_hotkey && !run.start_visible
+    assert hotkey_failure_notice(.Taken, hidden_start) is .Some(.HotkeyTaken)
+    assert hotkey_failure_notice(.Unsupported, hidden_start) is .Some(.HotkeyUnavailable)
+
+    let .Ok(.Run(show)) = parse_app_args(["--show"], true) else {
+        assert false
+        return
+    }
+    assert hotkey_failure_notice(.Taken, show.use_hotkey && !show.start_visible) is .None
+    let .Ok(.Run(demo)) = parse_app_args(["--panel-demo"], true) else {
+        assert false
+        return
+    }
+    assert hotkey_failure_notice(.Taken, demo.use_hotkey && !demo.start_visible) is .None
+    let .Ok(.Run(check)) = parse_app_args(["--hotkey-check"], true) else {
+        assert false
+        return
+    }
+    assert hotkey_failure_notice(.Taken, check.use_hotkey && !check.start_visible) is .None
+    assert parse_app_args(["--selftest"], true) is .Ok(.Legacy)
+}
+
 test "new flags accept --report, report errors like the legacy parser, and stay legacy for old flags" {
     let .Ok(.Run(parsed)) = parse_app_args(["--panel-demo", "--report", "panel.txt"], true) else {
         assert false

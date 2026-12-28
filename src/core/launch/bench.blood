@@ -16,6 +16,42 @@ priv fn launch_bench_batch() -> PreparedBatch {
     prepared_batch_new(.Apps, true, 100, 0, move candidates)
 }
 
+/// A large provider that follows the speed rule: candidates are prepared once
+/// into a `PreparedBatch`, and `defaults`/`search` return their own ranked top
+/// `ctx.max_results` rows through the shared query kernel.
+priv struct PreparedAppsProvider {
+    batch: PreparedBatch
+}
+
+impl Provider for PreparedAppsProvider {
+    fn id(p: PreparedAppsProvider) -> ProviderId {
+        .Apps
+    }
+    fn prefix(p: PreparedAppsProvider) -> Option<str> {
+        .None
+    }
+    fn is_global(p: PreparedAppsProvider) -> bool {
+        true
+    }
+    fn weight(p: PreparedAppsProvider) -> i64 {
+        100
+    }
+    fn defaults(p: PreparedAppsProvider, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        if ctx.max_results == 0 {
+            return none
+        }
+        prepared_batch_query(p.batch, "", ctx)
+    }
+    fn search(p: PreparedAppsProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        if direct || ctx.max_results == 0 {
+            return none
+        }
+        prepared_batch_query(p.batch, text, ctx)
+    }
+}
+
 priv fn launch_bench_context(now_unix: u64) -> Context {
     let ctx = context_new(now_unix)
     let i: u64 = 0
@@ -93,6 +129,21 @@ pub fn bench_launch_query_zzzz(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0
     while b.step() {
         let results = prepared_batch_query(batch, "zzzz", ctx)
+        acc = acc.wrapping_add(launch_results_checksum(results))
+    }
+    acc
+}
+
+/// The provider speed-rule path: a 5,000-app provider holding a `PreparedBatch`
+/// returns its own ranked top `ctx.max_results`, routed through `query`.
+pub fn bench_launch_provider_query_fire(mut b: std.perf.Bencher) -> u64 {
+    let provider = PreparedAppsProvider { batch: launch_bench_batch() }
+    let ps: Vec<PreparedAppsProvider> = [provider]
+    let reg = registry_new(move ps)
+    let ctx = launch_bench_context(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let results = query(reg, "fire", ctx)
         acc = acc.wrapping_add(launch_results_checksum(results))
     }
     acc

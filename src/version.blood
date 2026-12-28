@@ -23,7 +23,7 @@ pub fn is_semver_core(s: str) -> bool {
 }
 
 /// Whether manifest text declares `version: "<version>"`.
-pub fn version_matches_manifest(version: str, manifest: str) -> bool {
+priv fn version_matches_manifest(version: str, manifest: str) -> bool {
     for line in manifest.lines() {
         let trimmed = line.trim()
         if trimmed.starts_with("version:") {

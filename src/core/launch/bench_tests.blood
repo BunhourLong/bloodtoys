@@ -43,6 +43,54 @@ test "fixture ranking exercises every query shape" {
     assert prepared_batch_query(batch, "fi", ctx).len() == 8
 }
 
+priv struct AllAppsFixtureProvider {
+    all: Vec<Candidate>
+}
+
+impl Provider for AllAppsFixtureProvider {
+    fn id(p: AllAppsFixtureProvider) -> ProviderId {
+        .Apps
+    }
+    fn prefix(p: AllAppsFixtureProvider) -> Option<str> {
+        .None
+    }
+    fn is_global(p: AllAppsFixtureProvider) -> bool {
+        true
+    }
+    fn weight(p: AllAppsFixtureProvider) -> i64 {
+        100
+    }
+    fn defaults(p: AllAppsFixtureProvider, ctx: Context) -> Vec<Candidate> {
+        p.all.clone()
+    }
+    fn search(p: AllAppsFixtureProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        p.all.clone()
+    }
+}
+
+test "prepared batch top-N provider matches returning every candidate through query" {
+    let prepared = PreparedAppsProvider { batch: prepared_batch_new(.Apps, true, 100, 0, launch_fixture_candidates(5_000)) }
+    let all = AllAppsFixtureProvider { all: launch_fixture_candidates(5_000) }
+    let ps_prepared: Vec<PreparedAppsProvider> = [prepared]
+    let reg_prepared = registry_new(move ps_prepared)
+    let ps_all: Vec<AllAppsFixtureProvider> = [all]
+    let reg_all = registry_new(move ps_all)
+    let queries: Vec<str> = ["f", "fi", "fire", "firef", "zzzz", ""]
+    let ctx = context_new(1_700_000_000)
+    frecency_index_set_item(mut ctx.frecency, .Apps, "app:1", FrecencyEntry { uses: 4, last_used_unix: 1_700_000_000 })
+    frecency_index_set_item(mut ctx.frecency, .Apps, "app:16", FrecencyEntry { uses: 2, last_used_unix: 1_699_900_000 })
+    for q in queries {
+        let fast = query(reg_prepared, q, ctx)
+        let slow = query(reg_all, q, ctx)
+        assert fast.len() == slow.len()
+        let i: u64 = 0
+        while i < fast.len() {
+            assert fast[i] == slow[i]
+            i += 1
+        }
+    }
+}
+
 test "nearest-rank quantile index handles boundaries" {
     assert quantile_index(0, 500) == 0
     assert quantile_index(1, 500) == 0

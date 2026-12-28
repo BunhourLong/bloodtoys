@@ -206,6 +206,45 @@ test "empty query uses every enabled provider's defaults in frecency then tie-br
     assert got[2] == "a"
 }
 
+test "empty view deduplicates equal frecency keys before the top-N cut" {
+    let earlier = fake(.Apps, true, 100)
+    earlier.defaults_list = [
+        pc(.Apps, "dup", "Dup"),
+    ]
+    let later = fake(.History, false, 90)
+    later.defaults_list = [
+        pc(.Apps, "dup", "Dup copy"),
+        pc(.Apps, "third", "Third"),
+    ]
+    let ps: Vec<FakeProvider> = [earlier, later]
+    let reg = registry_new(move ps)
+    let ctx = context_new(1_000)
+    ctx.max_results = 2
+    let res = query(reg, "", ctx)
+    assert res.len() == 2
+    assert res[0].id == "dup"
+    assert res[0].title == "Dup"
+    assert res[1].id == "third"
+    assert res[1].title == "Third"
+
+    // Without the duplicate occupying a top-N slot the list still fills up.
+    let p1 = fake(.Apps, true, 10)
+    p1.defaults_list = [pc(.Apps, "only", "Only")]
+    let p2 = fake(.History, false, 9)
+    p2.defaults_list = [
+        pc(.Apps, "only", "Only copy"),
+        pc(.Apps, "extra", "Extra"),
+    ]
+    let ps2: Vec<FakeProvider> = [p1, p2]
+    let reg2 = registry_new(move ps2)
+    let ctx2 = context_new(1_000)
+    ctx2.max_results = 2
+    let two = query(reg2, "", ctx2)
+    assert two.len() == 2
+    assert two[0].title == "Only"
+    assert two[1].title == "Extra"
+}
+
 test "disabled providers are skipped for search, defaults, and direct queries" {
     let apps = fake_echo(.Apps, true)
     let calc = fake_echo(.Calculator, false)

@@ -75,16 +75,39 @@ test "panel origin uses the logical work area of a DPI-scaled monitor" {
     assert off.w == 960.0
 }
 
+test "panel origin keeps the panel bottom inside a 480pt work area" {
+    let o = panel_origin(WorkArea { x: 0.0, y: 0.0, w: 910.0, h: 480.0 })
+    assert o.y == 60.0
+    assert o.y + PANEL_HEIGHT <= 480.0
+    let short = panel_origin(WorkArea { x: 10.0, y: 20.0, w: 600.0, h: 300.0 })
+    assert short.y == 20.0
+    let offset = panel_origin(WorkArea { x: 0.0, y: 40.0, w: 1920.0, h: 480.0 })
+    assert offset.y == 100.0
+    assert offset.y + PANEL_HEIGHT <= 40.0 + 480.0
+}
+
 test "panel origin handles negative-origin monitors, narrow work areas, and bad scale" {
     let o = panel_origin(WorkArea { x: -1920.0, y: 0.0, w: 1920.0, h: 1040.0 })
     assert o.x == -1300.0
     assert o.y == 208.0
     let narrow = panel_origin(WorkArea { x: 40.0, y: 10.0, w: 600.0, h: 500.0 })
     assert narrow.x == 40.0
-    assert narrow.y == 110.0
+    assert narrow.y == 90.0
     let w = logical_work_area(100i32, 20i32, 100i32, 20i32, 1380i32, 820i32, 0.0)
     assert w.w == 1280.0
     assert w.h == 800.0
+}
+
+fn panel_node_style(w: ui.Scene<PanelMsg>, id: ui.Id) -> ui.Style {
+    let d = w.slab.v.decl
+    let i: u64 = 0
+    while i < d.id.len() {
+        if d.id[i] == id {
+            return ui.engine.Decl.style_of(d, i)
+        }
+        i += 1
+    }
+    ui.Style {}
 }
 
 test "headless panel exposes the title, query field, and three static rows" {
@@ -98,4 +121,49 @@ test "headless panel exposes the title, query field, and three static rows" {
     assert w.a11y.speak(rows.child("row-firefox").child("text").child("title")) == "Firefox, text"
     assert w.a11y.speak(rows.child("row-explorer").child("text").child("title")) == "File Explorer, text"
     assert w.a11y.speak(rows.child("row-calculator").child("text").child("title")) == "Calculator, text"
+}
+
+test "search field is transparent with placeholder gray and white typed text" {
+    let empty_state = PanelState { visibility: .Shown }
+    let w = ui.Scene.open<PanelMsg>(128, PANEL_WIDTH, PANEL_HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(empty_state, mut sh, ui.OutlineText {}, draw_panel)
+    let empty_style = panel_node_style(w, query_id())
+    match empty_style.bg {
+        .Some(c) => assert c == ui.Color.srgb(0, 0, 0, 0.0),
+        .None => assert false,
+    }
+    match empty_style.color {
+        .Some(c) => assert c == ui.Color.srgb(141, 141, 141, 1.0),
+        .None => assert false,
+    }
+
+    let typed_state = PanelState { visibility: .Shown, query: "fire" }
+    let w2 = ui.Scene.open<PanelMsg>(128, PANEL_WIDTH, PANEL_HEIGHT)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(typed_state, mut sh2, ui.OutlineText {}, draw_panel)
+    let typed_style = panel_node_style(w2, query_id())
+    match typed_style.bg {
+        .Some(c) => assert c == ui.Color.srgb(0, 0, 0, 0.0),
+        .None => assert false,
+    }
+    match typed_style.color {
+        .Some(c) => assert c == ui.Color.srgb(255, 255, 255, 1.0),
+        .None => assert false,
+    }
+}
+
+test "footer shows only the Esc Close hint" {
+    let state = PanelState { visibility: .Shown }
+    let w = ui.Scene.open<PanelMsg>(128, PANEL_WIDTH, PANEL_HEIGHT)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw_panel)
+    let foot = ui.key("panel").child("footer")
+    let hints = w.a11y.speak(foot.child("hints"))
+    assert hints.contains("Esc Close")
+    assert !hints.contains("Navigate")
+    assert !hints.contains("Open")
+    assert !hints.contains("Admin")
+    assert !w.a11y.speak(foot).contains("results")
+    assert !w.a11y.speak(foot.child("count")).contains("results")
 }

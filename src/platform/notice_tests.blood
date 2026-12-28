@@ -1,0 +1,24 @@
+namespace bloodtoys
+
+test "hotkey failure chooses the exact message for a normal hidden start" {
+    assert hotkey_failure_notice(.Taken, true) is .Some(.HotkeyTaken)
+    assert notice_message(.HotkeyTaken) == "Alt+Space is already in use, often by PowerToys Run. Close that app or change its shortcut, then start BloodToys again."
+    assert hotkey_failure_notice(.Unsupported, true) is .Some(.HotkeyUnavailable)
+    assert notice_message(.HotkeyUnavailable) == "BloodToys could not set up Alt+Space. Start BloodToys again."
+    assert notice_caption() == "BloodToys"
+    assert hotkey_failure_notice(.Ok, true) is .None
+}
+
+test "visible starts and successful starts never show a notice" {
+    assert hotkey_failure_notice(.Taken, false) is .None
+    assert hotkey_failure_notice(.Unsupported, false) is .None
+    assert hotkey_failure_notice(.Ok, false) is .None
+}
+
+test "fake notice service accepts each warning kind" {
+    provide { FakeNotice } {
+        Notice.warning(.HotkeyTaken)
+        Notice.warning(.HotkeyUnavailable)
+        assert notice_caption() == "BloodToys"
+    }
+}

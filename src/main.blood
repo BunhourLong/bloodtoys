@@ -2,7 +2,7 @@ namespace bloodtoys
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let args = std.os.args()
-    provide { ui.WindowHost, std.tasks.PoolTasks, LiveHotkeys, WinHotkey, WinMonitors, UiInbox } {
+    provide { ui.WindowHost, std.tasks.PoolTasks, LiveHotkeys, WinHotkey, WinMonitors, UiInbox, LiveNotice, WinNotice } {
         run_app(args)
     }
 }

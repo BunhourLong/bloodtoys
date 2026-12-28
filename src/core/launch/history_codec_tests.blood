@@ -84,7 +84,7 @@ test "history codec round-trips all icon and target variants with unicode and se
                 id: "open",
                 label: "Open",
                 shortcut: "Enter",
-                target: .Url { url: "https://example.com/a b?c=1&d=2#e" },
+                target: .Url { url: "https://example.com/a%20b?c=1&d=2#e" },
             },
         ],
         default_action: 0,
@@ -129,17 +129,17 @@ test "history codec round-trips all icon and target variants with unicode and se
     assert history_state_record_use(mut state, none_icon, 2_002)
 
     assert history_state_record_use(mut state, hcodec_cmd_candidate("lock", "Lock computer", .Lock), 3_001)
-    assert history_state_record_use(mut state, hcodec_cmd_candidate("sleep", "Sleep", .Sleep), 3_002)
-    assert history_state_record_use(mut state, hcodec_cmd_candidate("restart", "Restart", .Restart), 3_003)
-    assert history_state_record_use(mut state, hcodec_cmd_candidate("shutdown", "Shut down", .Shutdown), 3_004)
-    assert history_state_record_use(mut state, hcodec_cmd_candidate("signout", "Sign out", .SignOut), 3_005)
+    assert !history_state_record_use(mut state, hcodec_cmd_candidate("sleep", "Sleep", .Sleep), 3_002)
+    assert !history_state_record_use(mut state, hcodec_cmd_candidate("restart", "Restart", .Restart), 3_003)
+    assert !history_state_record_use(mut state, hcodec_cmd_candidate("shutdown", "Shut down", .Shutdown), 3_004)
+    assert !history_state_record_use(mut state, hcodec_cmd_candidate("signout", "Sign out", .SignOut), 3_005)
     assert history_state_record_use(mut state, hcodec_cmd_candidate("recycle", "Recycle bin", .RecycleBin), 3_006)
     assert history_state_record_use(mut state, hcodec_cmd_candidate("display", "Display settings", .SettingsPage { uri: "ms-settings:display" }), 3_007)
 
     let text = history_serialize(state)
     assert !text.is_empty()
     let parsed = history_parse(text)
-    assert history_state_len(parsed) == 11
+    assert history_state_len(parsed) == 7
     assert history_serialize(parsed) == text
 
     let e = match history_state_lookup(parsed, .Web, "search:special") {
@@ -169,7 +169,7 @@ test "history codec round-trips all icon and target variants with unicode and se
     assert e.aliases[3] == "100%"
     assert e.uses == 1
     assert e.last_used_unix == 1_234_567
-    assert e.action.target is .Url { url: "https://example.com/a b?c=1&d=2#e" }
+    assert e.action.target is .Url { url: "https://example.com/a%20b?c=1&d=2#e" }
 
     let app = history_state_lookup(parsed, .Files, "file:1")
     match app {
@@ -197,26 +197,10 @@ test "history codec round-trips all icon and target variants with unicode and se
         .Some(v) => assert v.action.target is .System { command: .Lock },
         .None => assert false,
     }
-    let sleep = history_state_lookup(parsed, .Commands, "cmd:sleep")
-    match sleep {
-        .Some(v) => assert v.action.target is .System { command: .Sleep },
-        .None => assert false,
-    }
-    let restart = history_state_lookup(parsed, .Commands, "cmd:restart")
-    match restart {
-        .Some(v) => assert v.action.target is .System { command: .Restart },
-        .None => assert false,
-    }
-    let shutdown = history_state_lookup(parsed, .Commands, "cmd:shutdown")
-    match shutdown {
-        .Some(v) => assert v.action.target is .System { command: .Shutdown },
-        .None => assert false,
-    }
-    let signout = history_state_lookup(parsed, .Commands, "cmd:signout")
-    match signout {
-        .Some(v) => assert v.action.target is .System { command: .SignOut },
-        .None => assert false,
-    }
+    assert history_state_lookup(parsed, .Commands, "cmd:sleep").is_none()
+    assert history_state_lookup(parsed, .Commands, "cmd:restart").is_none()
+    assert history_state_lookup(parsed, .Commands, "cmd:shutdown").is_none()
+    assert history_state_lookup(parsed, .Commands, "cmd:signout").is_none()
     let recycle = history_state_lookup(parsed, .Commands, "cmd:recycle")
     match recycle {
         .Some(v) => assert v.action.target is .System { command: .RecycleBin },
@@ -230,6 +214,33 @@ test "history codec round-trips all icon and target variants with unicode and se
         },
         .None => assert false,
     }
+}
+
+test "history codec rejects unsafe URL and settings targets on load" {
+    let base = hcodec_base_line()
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "url:https%3A%2F%2Fexample.com%2Fa"))) == 1
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "url:file%3A%2F%2F%2FC%3A%2Fx"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "url:https%3A%2F%2Fexample.com%2Fa%20b"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "url:HTTPS%3A%2F%2Fexample.com"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:settings:ms-settings%3Adisplay"))) == 1
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:settings:windowsdefender%3A%2F%2Fnetwork"))) == 1
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:settings:https%3A%2F%2Fexample.com"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:settings:settings%3Adisplay"))) == 0
+}
+
+test "history codec rejects dangerous system commands on record and load" {
+    let state = history_state_new()
+    assert !history_state_record_use(mut state, hcodec_cmd_candidate("sleep", "Sleep", .Sleep), 100)
+    assert !history_state_record_use(mut state, hcodec_cmd_candidate("restart", "Restart", .Restart), 101)
+    assert !history_state_record_use(mut state, hcodec_cmd_candidate("shutdown", "Shut down", .Shutdown), 102)
+    assert !history_state_record_use(mut state, hcodec_cmd_candidate("signout", "Sign out", .SignOut), 103)
+    assert history_state_len(state) == 0
+
+    let base = hcodec_base_line()
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:sleep"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:restart"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:shutdown"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:signout"))) == 0
 }
 
 test "history codec serializes deterministically sorted by frecency key" {
@@ -515,7 +526,9 @@ test "history codec worst-case bounded entries stay under line and file caps" {
     let state = history_state_new()
     let spaces512 = std.text.repeat(" ", 512)
     let spaces256 = std.text.repeat(" ", 250)
-    let spaces2048 = std.text.repeat(" ", 2048)
+    let path2048 = std.text.with_capacity(2048)
+    path2048.push("https://example.com/")
+    path2048.push(std.text.repeat("?", 2028))
     let i: u64 = 0
     while i < 256 {
         let id = std.text.with_capacity(256)
@@ -535,7 +548,7 @@ test "history codec worst-case bounded entries stay under line and file caps" {
                     id: std.text.repeat(" ", 64),
                     label: std.text.repeat(" ", 64),
                     shortcut: std.text.repeat(" ", 64),
-                    target: .Url { url: spaces2048.clone() },
+                    target: .Url { url: path2048.clone() },
                 },
             ],
             default_action: 0,

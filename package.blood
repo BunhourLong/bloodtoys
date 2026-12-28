@@ -22,6 +22,7 @@ Package {
             "MonitorFromPoint",
             "GetMonitorInfoW",
             "GetDpiForMonitor",
+            "MessageBoxA",
         ]
         windows: Link {
             libs: ["user32", "shcore"]

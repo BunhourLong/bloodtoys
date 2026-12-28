@@ -268,16 +268,15 @@ test "commands global keyword queries require three characters and match token p
     assert lock[0].provider is .Commands
 
     let sle = query(reg, "sle", ctx)
-    assert sle.len() == 2
-    assert sle[0].title == "Sleep"
-    assert sle[1].title == "Power & sleep settings"
+    assert sle.len() == 1
+    assert sle[0].title == "Power & sleep settings"
     let sleep = query(reg, "sleep", ctx)
     assert sleep.len() == 2
     assert sleep[0].title == "Sleep"
     let restart = query(reg, "restart", ctx)
     assert restart.len() == 1
     assert restart[0].title == "Restart"
-    assert query(reg, "shut", ctx).len() == 1
+    assert query(reg, "shut", ctx).len() == 0
     assert query(reg, "shut down", ctx).len() == 1
     assert query(reg, "shut down", ctx)[0].title == "Shut down"
     assert query(reg, "shutdown", ctx).len() == 1
@@ -306,6 +305,54 @@ test "commands global keyword queries require three characters and match token p
     assert query(reg, "猫", ctx).len() == 0
     assert query(reg, "", ctx).len() == 0
     assert query(reg, "   ", ctx).len() == 0
+}
+
+fn commands_has_dangerous(rows: [Candidate]) -> bool {
+    for r in rows {
+        if r.id == "cmd:sleep" || r.id == "cmd:restart" || r.id == "cmd:shutdown" || r.id == "cmd:signout" {
+            return true
+        }
+    }
+    false
+}
+
+test "dangerous commands in global search require an exact title or alias" {
+    let reg = commands_registry()
+    let ctx = commands_all_ctx()
+
+    assert !commands_has_dangerous(query(reg, "pow", ctx))
+    assert !commands_has_dangerous(query(reg, "res", ctx))
+    assert !commands_has_dangerous(query(reg, "rest", ctx))
+    assert !commands_has_dangerous(query(reg, "reb", ctx))
+    assert !commands_has_dangerous(query(reg, "sle", ctx))
+    assert !commands_has_dangerous(query(reg, "log", ctx))
+
+    let restart = query(reg, "restart", ctx)
+    assert restart.len() == 1
+    assert restart[0].id == "cmd:restart"
+    let shut = query(reg, "Shut Down", ctx)
+    assert shut.len() == 1
+    assert shut[0].id == "cmd:shutdown"
+    let reboot = query(reg, "reboot", ctx)
+    assert reboot.len() == 1
+    assert reboot[0].id == "cmd:restart"
+    let logoff = query(reg, "log off", ctx)
+    assert logoff.len() == 1
+    assert logoff[0].id == "cmd:signout"
+    let sleep_upper = query(reg, "SLEEP", ctx)
+    assert sleep_upper.len() == 2
+    assert sleep_upper[0].id == "cmd:sleep"
+    assert cmd_find(sleep_upper, "cmd:sleep").is_some()
+    let shutdown_alias = query(reg, "power off", ctx)
+    assert shutdown_alias.len() == 1
+    assert shutdown_alias[0].id == "cmd:shutdown"
+
+    // Direct $ queries keep the prefix/token-prefix matching.
+    let direct_sle = query(reg, "$$ sle", ctx)
+    assert direct_sle.len() == 2
+    assert cmd_find(direct_sle, "cmd:sleep").is_some()
+    assert query(reg, "$$ shut", ctx).len() == 1
+    assert query(reg, "$$ shut", ctx)[0].id == "cmd:shutdown"
 }
 
 test "disabled commands provider is skipped for direct and global queries" {

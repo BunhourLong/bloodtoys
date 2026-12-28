@@ -135,7 +135,7 @@ pub fn run_hotkey_check(report: Option<str>) -> u8 needs { Hotkeys, std.sys.Stdi
 
 /// Entry point for all CLI invocations (called by `main`).
 pub fn run_app(args: [str]) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Hotkeys
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Hotkeys, Notice
 } {
     let windows = std.os.target() is .Windows
     let selection = match parse_app_args(args, windows) {

@@ -19,7 +19,7 @@ PowerToys is 30+ tools. BloodToys v1 replaces the two everyday ones and the shel
 
 | Pillar | Replaces | What it covers |
 | --- | --- | --- |
-| **Launch** | PowerToys Run / Command Palette | Alt+Space panel; apps, files and open windows; `=` calculator; `??` web, `//` URI, `>` shell, `$$` system commands; `!!` history; fuzzy + frecency ranking; `<` window switcher |
+| **Launch** | PowerToys Run / Command Palette | Alt+Space panel; apps, files and open windows; `=` calculator; `??` web, `//` URI, `>` shell, `$` system commands; `!!` history; fuzzy + frecency ranking; `<` window switcher |
 | **Keys** | Keyboard Manager | Remap key → key, shortcut, text, app or URL; disable a key; per-app rules; pause and health; a low-level hook with an injection guard |
 | **Shell** | PowerToys tray / Settings shell | Tray menu, Settings window, start with Windows, single instance, one TOML config with atomic save and last-good backup |
 
@@ -42,7 +42,7 @@ Everything else in the PowerToys catalog is tracked as a later row, not in v1 un
 - Instant, borderless, topmost panel on the active monitor; press Alt+Space again, `Esc` or click away to hide. *(panel spike in place)*
 - Fuzzy search over apps, files and open windows with frecency ranking. *(launcher core built; providers in progress)*
 - `=` calculator with a safe expression evaluator and readable formatting. *(core built)*
-- Quick commands: `??` web search, `//` open a URI or path, `>` shell, `$$` system commands. *(core built)*
+- Quick commands: `??` web search, `//` open a URI or path, `>` shell, `$` system commands. *(core built)*
 - `!!` recent and frequently used items, persisted atomically. *(core built)*
 - `<` window switcher: enumerate, switch and close windows. *(planned)*
 
@@ -68,7 +68,7 @@ The rest of the PowerToys catalog is recorded as later rows — not in v1 unless
 | CLI, selftest, CI, Windows build | working |
 | Alt+Space panel spike | implemented on Windows; pending real-desktop verification |
 | Launcher core (parse, fuzzy rank, frecency, 5k-app benchmark) | implemented, pure Blood, tested |
-| Calculator (`=`), quick commands (`??` `//` `>` `$$`), history (`!!`) | implemented as pure modules, not yet wired to the panel |
+| Calculator (`=`), quick commands (`??` `//` `>` `$`), history (`!!`) | implemented as pure modules, not yet wired to the panel |
 | System providers (apps, files, windows) | planned |
 | Production launcher UI (Fluent direction) | planned |
 | Keyboard remap engine, hook and Keys UI | planned |

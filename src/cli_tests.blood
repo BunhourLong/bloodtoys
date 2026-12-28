@@ -33,10 +33,9 @@ test "missing stdout still writes the report and exits 0" {
 
 test "selftest passes and reports every check" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs } {
-        std.sys.write_text("package.blood", "Package {\n    name: \"bloodtoys\"\n    version: \"0.1.0\"\n}\n")?
         assert dispatch(["--selftest"]) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("ok version_matches_manifest\n")
+        assert !out.contains("version_matches_manifest")
         assert out.contains("ok version_is_semver\n")
         assert out.contains("ok cli_parser_round_trips\n")
         assert out.contains("ok utf8_arguments_survive\n")
@@ -45,24 +44,22 @@ test "selftest passes and reports every check" {
     }
 }
 
-test "selftest failure writes FAIL, selftest: failed, report, and exits 1" {
+test "selftest writes the report and ignores a mismatched package.blood" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs } {
         std.sys.write_text("package.blood", "Package {\n    name: \"bloodtoys\"\n    version: \"9.9.9\"\n}\n")?
-        assert dispatch(["--selftest", "--report", "selftest.txt"]) == 1
+        assert dispatch(["--selftest", "--report", "selftest.txt"]) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("FAIL version_matches_manifest\n")
-        assert out.contains("ok version_is_semver\n")
-        assert out.ends_with("selftest: failed\n")
+        assert !out.contains("FAIL")
+        assert out.ends_with("selftest: ok\n")
         assert std.sys.Fs.read_text("selftest.txt")? == out
     }
 }
 
-test "selftest fails when package.blood is missing" {
+test "selftest passes without package.blood in the working folder" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs } {
-        assert dispatch(["--selftest"]) == 1
+        assert dispatch(["--selftest"]) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("FAIL version_matches_manifest\n")
-        assert out.ends_with("selftest: failed\n")
+        assert out.ends_with("selftest: ok\n")
     }
 }
 

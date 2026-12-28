@@ -76,6 +76,22 @@ fn hfile_make_dir(path: str) -> bool needs { std.sys.Fs } {
     ok
 }
 
+fn hfile_push_str(mut out: Vec<u8>, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(text.byte(i))
+        i += 1
+    }
+}
+
+fn hfile_push_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i += 1
+    }
+}
+
 fn hfile_env_one(k: str, v: str) -> std.sys.EnvMap {
     let m = std.sys.EnvMap.empty()
     let out: std.sys.EnvMap = try {
@@ -115,8 +131,9 @@ test "history file MemFs save and load round-trip creates parents and overwrites
         assert history_save_file(path, state)
         assert history_read_text(path).starts_with("v1\t")
         let loaded = history_load_file(path)
-        assert history_state_len(loaded) == 1
-        match history_state_lookup(loaded, .Web, "search:cats") {
+        assert loaded.can_save
+        assert history_state_len(loaded.state) == 1
+        match history_state_lookup(loaded.state, .Web, "search:cats") {
             .Some(e) => {
                 assert e.title == "Search the web for “cats”"
                 assert e.uses == 1
@@ -129,15 +146,18 @@ test "history file MemFs save and load round-trip creates parents and overwrites
         let state2 = hfile_web_state("dogs", 2_000)
         assert history_save_file(path, state2)
         let loaded2 = history_load_file(path)
-        assert history_state_len(loaded2) == 1
-        assert history_state_lookup(loaded2, .Web, "search:dogs").is_some()
-        assert history_state_lookup(loaded2, .Web, "search:cats").is_none()
+        assert loaded2.can_save
+        assert history_state_len(loaded2.state) == 1
+        assert history_state_lookup(loaded2.state, .Web, "search:dogs").is_some()
+        assert history_state_lookup(loaded2.state, .Web, "search:cats").is_none()
     }
 }
 
 test "history file MemFs missing, corrupt, non-UTF-8 and oversized inputs are handled" {
     provide { std.sys.MemFs } {
-        assert history_state_is_empty(history_load_file("missing/history"))
+        let missing = history_load_file("missing/history")
+        assert history_state_is_empty(missing.state)
+        assert missing.can_save
         assert history_read_text("missing/history") == ""
 
         let path = "state/history"
@@ -146,18 +166,84 @@ test "history file MemFs missing, corrupt, non-UTF-8 and oversized inputs are ha
         let valid_line = history_serialize(state)
         assert hfile_write_text(path, "${valid_line}garbage line\n")
         let partial = history_load_file(path)
-        assert history_state_len(partial) == 1
-        assert history_state_lookup(partial, .Web, "search:cats").is_some()
+        assert partial.can_save
+        assert history_state_len(partial.state) == 1
+        assert history_state_lookup(partial.state, .Web, "search:cats").is_some()
 
         let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8, 0x41u8]
         assert hfile_write_bytes("bad/history", bad_bytes)
         assert history_read_text("bad/history") == ""
-        assert history_state_is_empty(history_load_file("bad/history"))
+        let bad = history_load_file("bad/history")
+        assert history_state_is_empty(bad.state)
+        assert bad.can_save
 
         let huge = std.text.repeat("a", HISTORY_MAX_FILE_BYTES + 1)
         assert hfile_write_text("huge/history", huge)
         assert history_read_text("huge/history") == ""
-        assert history_state_is_empty(history_load_file("huge/history"))
+        let oversized = history_load_file("huge/history")
+        assert history_state_is_empty(oversized.state)
+        assert !oversized.can_save
+        assert std.sys.Fs.stat("huge/history")?.len == HISTORY_MAX_FILE_BYTES + 1
+
+        assert hfile_make_dir("as-dir/history")
+        let dir = history_load_file("as-dir/history")
+        assert history_state_is_empty(dir.state)
+        assert !dir.can_save
+    }
+}
+
+test "history file invalid UTF-8 skips only the lines that contain it" {
+    provide { std.sys.MemFs } {
+        let first = history_serialize(hfile_web_state("cats", 1_000))
+        let second = history_serialize(hfile_web_state("dogs", 2_000))
+        let mixed: Vec<u8> = []
+        hfile_push_str(mut mixed, first)
+        hfile_push_bytes(mut mixed, [0x76u8, 0x31u8, 0x09u8, 0xFFu8, 0xFEu8, 0x0Au8])
+        hfile_push_str(mut mixed, second)
+        assert hfile_write_bytes("mixed/history", mixed)
+        let loaded = history_load_file("mixed/history")
+        assert loaded.can_save
+        assert history_state_len(loaded.state) == 2
+        assert history_state_lookup(loaded.state, .Web, "search:cats").is_some()
+        assert history_state_lookup(loaded.state, .Web, "search:dogs").is_some()
+    }
+}
+
+test "history file keeps ordinary web searches and https links through save and load" {
+    provide { std.sys.MemFs } {
+        let state = hfile_web_state("cats", 1_000)
+        let link = Candidate {
+            provider: .Uri,
+            id: "url:https://example.com/path?q=1",
+            title: "https://example.com/path?q=1",
+            subtitle: "Default browser · URI",
+            aliases: ["example.com/path?q=1"],
+            icon: .Symbol { name: "link" },
+            category: "URI",
+            actions: [
+                CandidateAction {
+                    id: "open",
+                    label: "Open",
+                    shortcut: "Enter",
+                    target: .Url { url: "https://example.com/path?q=1" },
+                },
+            ],
+            default_action: 0,
+        }
+        assert history_state_record_use(mut state, link, 2_000)
+        assert history_state_len(state) == 2
+        assert history_save_file("links/history", state)
+        let loaded = history_load_file("links/history")
+        assert loaded.can_save
+        assert history_state_len(loaded.state) == 2
+        match history_state_lookup(loaded.state, .Web, "search:cats") {
+            .Some(e) => assert e.action.target is .Url { url: "https://www.google.com/search?q=cats" },
+            .None => assert false,
+        }
+        match history_state_lookup(loaded.state, .Uri, "url:https://example.com/path?q=1") {
+            .Some(e) => assert e.action.target is .Url { url: "https://example.com/path?q=1" },
+            .None => assert false,
+        }
     }
 }
 
@@ -186,8 +272,9 @@ test "history file real TempDir end-to-end save, reload and corrupt recovery" {
 
         // Reloading through a fresh state behaves like a process restart.
         let loaded = history_load_file(path)
-        assert history_state_len(loaded) == 1
-        match history_state_lookup(loaded, .Web, "search:weather") {
+        assert loaded.can_save
+        assert history_state_len(loaded.state) == 1
+        match history_state_lookup(loaded.state, .Web, "search:weather") {
             .Some(e) => {
                 assert e.title == "Search the web for “weather”"
                 assert e.uses == 1
@@ -199,20 +286,24 @@ test "history file real TempDir end-to-end save, reload and corrupt recovery" {
         let state2 = hfile_web_state("cats", 1_700_000_100)
         assert history_save_file(path, state2)
         let loaded2 = history_load_file(path)
-        assert history_state_len(loaded2) == 1
-        assert history_state_lookup(loaded2, .Web, "search:cats").is_some()
+        assert loaded2.can_save
+        assert history_state_len(loaded2.state) == 1
+        assert history_state_lookup(loaded2.state, .Web, "search:cats").is_some()
 
         let valid_line = history_serialize(state2)
         assert hfile_write_text(path, "${valid_line}not a history line\n")
         let recovered = history_load_file(path)
-        assert history_state_len(recovered) == 1
-        assert history_state_lookup(recovered, .Web, "search:cats").is_some()
+        assert recovered.can_save
+        assert history_state_len(recovered.state) == 1
+        assert history_state_lookup(recovered.state, .Web, "search:cats").is_some()
 
         // Saving onto an existing directory fails cleanly.
         let dir_path = "${t.path()}/state/BloodToys/as-dir"
         assert hfile_make_dir(dir_path)
         assert !history_save_file(dir_path, state2)
-        assert history_state_is_empty(history_load_file(dir_path))
+        let dir_loaded = history_load_file(dir_path)
+        assert !dir_loaded.can_save
+        assert history_state_is_empty(dir_loaded.state)
 
         t.close_quiet()
     }

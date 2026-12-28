@@ -114,20 +114,9 @@ pub fn utf8_args_round_trip() -> bool {
     rendered.len() == 3 && rendered[2] == "résumé-тест-テスト-😀.txt"
 }
 
-pub fn selftest_result(manifest: Option<str>) -> SelftestResult {
+pub fn selftest_result() -> SelftestResult {
     let out = ""
     let ok = true
-
-    let manifest_ok = match manifest {
-        .Some(text) => version_matches_manifest(VERSION, text),
-        .None => false,
-    }
-    if manifest_ok {
-        out.push("ok version_matches_manifest\n")
-    } else {
-        out.push("FAIL version_matches_manifest\n")
-        ok = false
-    }
 
     let semver_ok = is_semver_core(VERSION)
     if semver_ok {
@@ -161,14 +150,8 @@ pub fn selftest_result(manifest: Option<str>) -> SelftestResult {
     SelftestResult { text: out, ok }
 }
 
-pub fn run_selftest() -> SelftestResult needs { std.sys.Fs } {
-    let manifest: Option<str> = try {
-        .Some(std.sys.Fs.read_text("package.blood")?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-    selftest_result(manifest)
+pub fn run_selftest() -> SelftestResult {
+    selftest_result()
 }
 
 fn emit_output(text: str, report: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {

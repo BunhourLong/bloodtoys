@@ -100,6 +100,44 @@ priv fn command_matches(title: str, aliases: [str], q: str) -> bool {
     false
 }
 
+priv fn commands_ascii_ci_eq(text: str, want: str) -> bool {
+    if text.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if commands_ascii_lower(text.byte(i)) != commands_ascii_lower(want.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Sleep, Restart, Shut down and Sign out are destructive: a global search
+/// surfaces them only when the whole query equals their title or an alias.
+priv fn commands_dangerous(command: SystemCommand) -> bool {
+    match command {
+        .Sleep => true,
+        .Restart => true,
+        .Shutdown => true,
+        .SignOut => true,
+        _ => false,
+    }
+}
+
+priv fn commands_exact_match(title: str, aliases: [str], q: str) -> bool {
+    if commands_ascii_ci_eq(title, q) {
+        return true
+    }
+    for a in aliases {
+        if commands_ascii_ci_eq(a, q) {
+            return true
+        }
+    }
+    false
+}
+
 priv struct CommandRow {
     id: str
     title: str
@@ -111,11 +149,19 @@ priv struct CommandRow {
 priv fn commands_try_add(
     mut out: Vec<Candidate>,
     q: str,
+    direct: bool,
     row: CommandRow,
     move command: SystemCommand,
 ) {
-    if q.len() > 0 && !command_matches(row.title, row.aliases, q) {
-        return
+    if q.len() > 0 {
+        let matched = if !direct && commands_dangerous(command) {
+            commands_exact_match(row.title, row.aliases, q)
+        } else {
+            command_matches(row.title, row.aliases, q)
+        }
+        if !matched {
+            return
+        }
     }
     let cid = std.text.with_capacity(4 + row.id.len())
     cid.push("cmd:")
@@ -161,28 +207,28 @@ priv fn commands_search(text: str, direct: bool) -> Vec<Candidate> {
         return out
     }
 
-    commands_try_add(mut out, q, CommandRow { id: "lock", title: "Lock computer", subtitle: "Windows · System command", icon: "lock", aliases: ["lock", "lock computer", "workstation"] }, .Lock)
-    commands_try_add(mut out, q, CommandRow { id: "sleep", title: "Sleep", subtitle: "Windows · System command", icon: "moon", aliases: ["sleep", "suspend", "standby"] }, .Sleep)
-    commands_try_add(mut out, q, CommandRow { id: "restart", title: "Restart", subtitle: "Windows · System command", icon: "rotate-cw", aliases: ["restart", "restart computer", "reboot"] }, .Restart)
-    commands_try_add(mut out, q, CommandRow { id: "shutdown", title: "Shut down", subtitle: "Windows · System command", icon: "power", aliases: ["shut down", "shutdown", "power off"] }, .Shutdown)
-    commands_try_add(mut out, q, CommandRow { id: "signout", title: "Sign out", subtitle: "Windows · System command", icon: "log-out", aliases: ["sign out", "signout", "log off", "logout"] }, .SignOut)
-    commands_try_add(mut out, q, CommandRow { id: "recycle-bin", title: "Recycle bin", subtitle: "Windows · System command", icon: "trash-2", aliases: ["recycle bin", "recycle", "recyclebin", "trash"] }, .RecycleBin)
+    commands_try_add(mut out, q, direct, CommandRow { id: "lock", title: "Lock computer", subtitle: "Windows · System command", icon: "lock", aliases: ["lock", "lock computer", "workstation"] }, .Lock)
+    commands_try_add(mut out, q, direct, CommandRow { id: "sleep", title: "Sleep", subtitle: "Windows · System command", icon: "moon", aliases: ["sleep", "suspend", "standby"] }, .Sleep)
+    commands_try_add(mut out, q, direct, CommandRow { id: "restart", title: "Restart", subtitle: "Windows · System command", icon: "rotate-cw", aliases: ["restart", "restart computer", "reboot"] }, .Restart)
+    commands_try_add(mut out, q, direct, CommandRow { id: "shutdown", title: "Shut down", subtitle: "Windows · System command", icon: "power", aliases: ["shut down", "shutdown", "power off"] }, .Shutdown)
+    commands_try_add(mut out, q, direct, CommandRow { id: "signout", title: "Sign out", subtitle: "Windows · System command", icon: "log-out", aliases: ["sign out", "signout", "log off", "logout"] }, .SignOut)
+    commands_try_add(mut out, q, direct, CommandRow { id: "recycle-bin", title: "Recycle bin", subtitle: "Windows · System command", icon: "trash-2", aliases: ["recycle bin", "recycle", "recyclebin", "trash"] }, .RecycleBin)
 
-    commands_try_add(mut out, q, CommandRow { id: "settings-display", title: "Display settings", subtitle: "Settings · System command", icon: "monitor", aliases: ["settings", "display", "screen", "resolution"] }, .SettingsPage { uri: "ms-settings:display" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-sound", title: "Sound settings", subtitle: "Settings · System command", icon: "volume-2", aliases: ["settings", "sound", "audio", "volume"] }, .SettingsPage { uri: "ms-settings:sound" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-notifications", title: "Notifications settings", subtitle: "Settings · System command", icon: "bell", aliases: ["settings", "notifications", "notification"] }, .SettingsPage { uri: "ms-settings:notifications" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-power", title: "Power & sleep settings", subtitle: "Settings · System command", icon: "battery-charging", aliases: ["settings", "power", "battery", "sleep settings"] }, .SettingsPage { uri: "ms-settings:powersleep" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-network", title: "Network & internet settings", subtitle: "Settings · System command", icon: "wifi", aliases: ["settings", "network", "internet", "wifi", "wi-fi"] }, .SettingsPage { uri: "ms-settings:network" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-bluetooth", title: "Bluetooth & devices settings", subtitle: "Settings · System command", icon: "bluetooth", aliases: ["settings", "bluetooth", "devices", "mouse"] }, .SettingsPage { uri: "ms-settings:bluetooth" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-apps", title: "Apps & features", subtitle: "Settings · System command", icon: "app-window", aliases: ["settings", "apps", "installed apps", "uninstall"] }, .SettingsPage { uri: "ms-settings:appsfeatures" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-update", title: "Windows Update", subtitle: "Settings · System command", icon: "refresh-cw", aliases: ["settings", "windows update", "update", "updates"] }, .SettingsPage { uri: "ms-settings:windowsupdate" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-personalization", title: "Personalization", subtitle: "Settings · System command", icon: "palette", aliases: ["settings", "personalization", "background", "theme", "wallpaper"] }, .SettingsPage { uri: "ms-settings:personalization" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-privacy", title: "Privacy & security", subtitle: "Settings · System command", icon: "shield", aliases: ["settings", "privacy", "security settings"] }, .SettingsPage { uri: "ms-settings:privacy" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-time", title: "Time & language", subtitle: "Settings · System command", icon: "clock", aliases: ["settings", "time", "language", "date", "region"] }, .SettingsPage { uri: "ms-settings:dateandtime" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-accounts", title: "Accounts", subtitle: "Settings · System command", icon: "user", aliases: ["settings", "accounts", "account", "your info"] }, .SettingsPage { uri: "ms-settings:yourinfo" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-mouse", title: "Mouse settings", subtitle: "Settings · System command", icon: "mouse-pointer", aliases: ["settings", "mouse", "pointer", "touchpad"] }, .SettingsPage { uri: "ms-settings:mousetouchpad" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-security", title: "Windows Security", subtitle: "Settings · System command", icon: "shield-check", aliases: ["settings", "windows security", "security", "defender", "antivirus"] }, .SettingsPage { uri: "ms-settings:windowsdefender" })
-    commands_try_add(mut out, q, CommandRow { id: "settings-firewall", title: "Firewall & network protection", subtitle: "Windows Security · System command", icon: "shield-check", aliases: ["settings", "firewall", "network protection", "defender"] }, .SettingsPage { uri: "windowsdefender://network" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-display", title: "Display settings", subtitle: "Settings · System command", icon: "monitor", aliases: ["settings", "display", "screen", "resolution"] }, .SettingsPage { uri: "ms-settings:display" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-sound", title: "Sound settings", subtitle: "Settings · System command", icon: "volume-2", aliases: ["settings", "sound", "audio", "volume"] }, .SettingsPage { uri: "ms-settings:sound" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-notifications", title: "Notifications settings", subtitle: "Settings · System command", icon: "bell", aliases: ["settings", "notifications", "notification"] }, .SettingsPage { uri: "ms-settings:notifications" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-power", title: "Power & sleep settings", subtitle: "Settings · System command", icon: "battery-charging", aliases: ["settings", "power", "battery", "sleep settings"] }, .SettingsPage { uri: "ms-settings:powersleep" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-network", title: "Network & internet settings", subtitle: "Settings · System command", icon: "wifi", aliases: ["settings", "network", "internet", "wifi", "wi-fi"] }, .SettingsPage { uri: "ms-settings:network" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-bluetooth", title: "Bluetooth & devices settings", subtitle: "Settings · System command", icon: "bluetooth", aliases: ["settings", "bluetooth", "devices", "mouse"] }, .SettingsPage { uri: "ms-settings:bluetooth" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-apps", title: "Apps & features", subtitle: "Settings · System command", icon: "app-window", aliases: ["settings", "apps", "installed apps", "uninstall"] }, .SettingsPage { uri: "ms-settings:appsfeatures" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-update", title: "Windows Update", subtitle: "Settings · System command", icon: "refresh-cw", aliases: ["settings", "windows update", "update", "updates"] }, .SettingsPage { uri: "ms-settings:windowsupdate" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-personalization", title: "Personalization", subtitle: "Settings · System command", icon: "palette", aliases: ["settings", "personalization", "background", "theme", "wallpaper"] }, .SettingsPage { uri: "ms-settings:personalization" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-privacy", title: "Privacy & security", subtitle: "Settings · System command", icon: "shield", aliases: ["settings", "privacy", "security settings"] }, .SettingsPage { uri: "ms-settings:privacy" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-time", title: "Time & language", subtitle: "Settings · System command", icon: "clock", aliases: ["settings", "time", "language", "date", "region"] }, .SettingsPage { uri: "ms-settings:dateandtime" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-accounts", title: "Accounts", subtitle: "Settings · System command", icon: "user", aliases: ["settings", "accounts", "account", "your info"] }, .SettingsPage { uri: "ms-settings:yourinfo" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-mouse", title: "Mouse settings", subtitle: "Settings · System command", icon: "mouse-pointer", aliases: ["settings", "mouse", "pointer", "touchpad"] }, .SettingsPage { uri: "ms-settings:mousetouchpad" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-security", title: "Windows Security", subtitle: "Settings · System command", icon: "shield-check", aliases: ["settings", "windows security", "security", "defender", "antivirus"] }, .SettingsPage { uri: "ms-settings:windowsdefender" })
+    commands_try_add(mut out, q, direct, CommandRow { id: "settings-firewall", title: "Firewall & network protection", subtitle: "Windows Security · System command", icon: "shield-check", aliases: ["settings", "firewall", "network protection", "defender"] }, .SettingsPage { uri: "windowsdefender://network" })
 
     out
 }

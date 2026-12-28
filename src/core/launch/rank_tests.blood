@@ -140,6 +140,51 @@ test "frecency enters the final score and uses the injected now_unix" {
     assert old[0].id == "fox"
 }
 
+test "capped frecency keeps exact matches above heavily used prefixes without trapping" {
+    let cs: Vec<Candidate> = [rc("exact", "Store"), rc("prefix", "Storefront")]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let ctx = context_new(1_000)
+    frecency_index_set_item(mut ctx.frecency, .Apps, "prefix", FrecencyEntry { uses: 2_000, last_used_unix: 1_000 })
+    let res = prepared_batch_query(batch, "store", ctx)
+    assert res.len() == 2
+    assert res[0].id == "exact"
+    assert res[1].id == "prefix"
+
+    let max_ctx = context_new(1_000)
+    frecency_index_set_item(mut max_ctx.frecency, .Apps, "prefix", FrecencyEntry { uses: 18_446_744_073_709_551_615, last_used_unix: 1_000 })
+    let max_res = prepared_batch_query(batch, "store", max_ctx)
+    assert max_res.len() == 2
+    assert max_res[0].id == "exact"
+
+    let empty_max = prepared_batch_query(batch, "", max_ctx)
+    assert empty_max.len() == 2
+    assert empty_max[0].id == "prefix"
+}
+
+test "raw frecency stays in ScoredEntry for empty view ordering and tie-breaks" {
+    // Both boosts are above the 300,000 final-score cap, so only the raw
+    // frecency field keeps the more-used item first.
+    let cs: Vec<Candidate> = [rc("z", "Zulu"), rc("a", "Alpha")]
+    let batch = prepared_batch_new(.Apps, true, 0, 0, move cs)
+    let ctx = context_new(2_000_000)
+    frecency_index_set_item(mut ctx.frecency, .Apps, "z", FrecencyEntry { uses: 400, last_used_unix: 2_000_000 })
+    frecency_index_set_item(mut ctx.frecency, .Apps, "a", FrecencyEntry { uses: 350, last_used_unix: 2_000_000 })
+    let empty = prepared_batch_query(batch, "", ctx)
+    assert empty.len() == 2
+    assert empty[0].id == "z"
+    assert empty[1].id == "a"
+
+    let cs2: Vec<Candidate> = [rc("a", "Code"), rc("b", "Code")]
+    let batch2 = prepared_batch_new(.Apps, true, 0, 0, move cs2)
+    let ctx2 = context_new(2_000_000)
+    frecency_index_set_item(mut ctx2.frecency, .Apps, "a", FrecencyEntry { uses: 400, last_used_unix: 2_000_000 })
+    frecency_index_set_item(mut ctx2.frecency, .Apps, "b", FrecencyEntry { uses: 350, last_used_unix: 2_000_000 })
+    let tied = prepared_batch_query(batch2, "code", ctx2)
+    assert tied.len() == 2
+    assert tied[0].id == "a"
+    assert tied[1].id == "b"
+}
+
 test "tie-break chain: final score, frecency, title, then item id" {
     // Different match scores compensated by frecency so the final score ties.
     // "Code" (length 4) scores 100 higher than "Codec" (length 5); an old

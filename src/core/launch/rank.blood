@@ -1,6 +1,18 @@
 namespace bloodtoys
 
 priv const DEFAULT_MAX_RESULTS: u64 = 8
+/// Upper bound of the frecency points added to `final_score`. The tier gap is
+/// 1,000,000, so this keeps a heavily used prefix below an exact match while
+/// `ScoredEntry.frecency` keeps the raw value for the empty view and tie-breaks.
+priv const FRECENCY_SCORE_CAP: i64 = 300_000
+
+priv fn frecency_score_part(raw: i64) -> i64 {
+    if raw > FRECENCY_SCORE_CAP {
+        FRECENCY_SCORE_CAP
+    } else {
+        raw
+    }
+}
 
 /// Per-query input: the clock used for frecency decay, the result limit, and the
 /// frecency table. The clock is injected (no hidden wall clock in the pure core).
@@ -354,7 +366,7 @@ priv fn rank_prepared(entries: [PreparedCandidate], query_norm: str, ctx: Contex
         let e = entries[i]
         if empty {
             let frec = frecency_index_boost(ctx.frecency, e.frecency_key, ctx.now_unix)
-            insert_ranked(mut ranked, ScoredEntry { index: i, final_score: e.weight + frec, frecency: frec }, limit, entries, true)
+            insert_ranked(mut ranked, ScoredEntry { index: i, final_score: e.weight + frecency_score_part(frec), frecency: frec }, limit, entries, true)
         } else {
             match e.match_score(query_norm) {
                 .Some(match_score) => {
@@ -363,7 +375,7 @@ priv fn rank_prepared(entries: [PreparedCandidate], query_norm: str, ctx: Contex
                         mut ranked,
                         ScoredEntry {
                             index: i,
-                            final_score: match_score + e.weight + frec,
+                            final_score: match_score + e.weight + frecency_score_part(frec),
                             frecency: frec,
                         },
                         limit,

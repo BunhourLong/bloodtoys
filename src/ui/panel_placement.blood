@@ -37,9 +37,14 @@ pub fn logical_work_area(mon_left: i32, mon_top: i32, left: i32, top: i32, right
     }
 }
 
-/// Horizontally centred on `work`, top edge at 20% of its height, clamped to its left edge.
+/// Horizontally centred on `work`, top edge at 20% of its height but never
+/// letting the panel bottom pass the work-area bottom, and never above it.
 pub fn panel_origin(work: WorkArea) -> PanelOrigin {
     let raw_x = work.x + (work.w - PANEL_WIDTH) * 0.5
     let x = if raw_x < work.x { work.x } else { raw_x }
-    PanelOrigin { x, y: work.y + work.h * PANEL_TOP_FRACTION }
+    let raw_y = work.y + work.h * PANEL_TOP_FRACTION
+    let max_y = work.y + work.h - PANEL_HEIGHT
+    let fitted = if raw_y < max_y { raw_y } else { max_y }
+    let y = if fitted < work.y { work.y } else { fitted }
+    PanelOrigin { x, y }
 }

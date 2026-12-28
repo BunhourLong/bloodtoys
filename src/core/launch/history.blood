@@ -117,14 +117,46 @@ priv fn history_icon_within(icon: IconRef) -> bool {
     }
 }
 
+/// Destructive system commands are never recorded or replayed from history.
+priv fn history_command_forbidden(command: SystemCommand) -> bool {
+    match command {
+        .Sleep => true,
+        .Restart => true,
+        .Shutdown => true,
+        .SignOut => true,
+        _ => false,
+    }
+}
+
+priv fn history_command_id_forbidden(id: str) -> bool {
+    id == "cmd:sleep" || id == "cmd:restart" || id == "cmd:shutdown" || id == "cmd:signout"
+}
+
+/// A persisted URL target must already be the canonical `uri_normalize` form
+/// (no raw spaces, uppercase schemes or bare host names) and must not open a
+/// local `file:` link from history.
+priv fn history_url_target_allowed(url: str) -> bool {
+    if url.starts_with("file:") {
+        return false
+    }
+    match uri_normalize(url) {
+        .Some(normalized) => normalized == url,
+        .None => false,
+    }
+}
+
+priv fn history_settings_uri_allowed(uri: str) -> bool {
+    uri.starts_with("ms-settings:") || uri.starts_with("windowsdefender:")
+}
+
 priv fn history_target_within(target: ActionTarget) -> bool {
     match target {
         .None => true,
-        .Url { url } => url.len() <= HISTORY_MAX_TARGET_BYTES && history_text_clean(url),
+        .Url { url } => url.len() <= HISTORY_MAX_TARGET_BYTES && history_text_clean(url) && history_url_target_allowed(url),
         .Shell { .. } => false,
         .System { command } => match command {
-            .SettingsPage { uri } => uri.len() <= HISTORY_MAX_TARGET_BYTES && history_text_clean(uri),
-            _ => true,
+            .SettingsPage { uri } => uri.len() <= HISTORY_MAX_TARGET_BYTES && history_text_clean(uri) && history_settings_uri_allowed(uri),
+            _ => !history_command_forbidden(command),
         },
     }
 }
@@ -134,6 +166,9 @@ priv fn history_candidate_recordable(c: Candidate) -> bool {
         return false
     }
     if c.id.len() == 0 || c.id.len() > HISTORY_MAX_ID_BYTES || !history_text_clean(c.id) {
+        return false
+    }
+    if c.provider is .Commands && history_command_id_forbidden(c.id) {
         return false
     }
     if c.title.len() == 0 || c.title.len() > HISTORY_MAX_TITLE_BYTES || !history_text_clean(c.title) {

@@ -135,31 +135,22 @@ priv fn history_decode_target(token: str) -> Option<ActionTarget> {
     if token == "sys:lock" {
         return .Some(.System { command: .Lock })
     }
-    if token == "sys:sleep" {
-        return .Some(.System { command: .Sleep })
-    }
-    if token == "sys:restart" {
-        return .Some(.System { command: .Restart })
-    }
-    if token == "sys:shutdown" {
-        return .Some(.System { command: .Shutdown })
-    }
-    if token == "sys:signout" {
-        return .Some(.System { command: .SignOut })
+    if token == "sys:sleep" || token == "sys:restart" || token == "sys:shutdown" || token == "sys:signout" {
+        return .None
     }
     if token == "sys:recycle-bin" {
         return .Some(.System { command: .RecycleBin })
     }
     if token.starts_with("sys:settings:") {
         let uri = history_percent_decode(token[13u64..token.len()])?
-        if uri.len() > HISTORY_MAX_TARGET_BYTES {
+        if uri.len() > HISTORY_MAX_TARGET_BYTES || !history_settings_uri_allowed(uri) {
             return .None
         }
         return .Some(.System { command: .SettingsPage { uri } })
     }
     if token.starts_with("url:") {
         let url = history_percent_decode(token[4u64..token.len()])?
-        if url.len() > HISTORY_MAX_TARGET_BYTES {
+        if url.len() > HISTORY_MAX_TARGET_BYTES || !history_url_target_allowed(url) {
             return .None
         }
         return .Some(.Url { url })
@@ -172,6 +163,9 @@ priv fn history_entry_encodable(e: HistoryEntry) -> bool {
         return false
     }
     if e.id.len() == 0 || e.id.len() > HISTORY_MAX_ID_BYTES || !history_text_clean(e.id) {
+        return false
+    }
+    if e.provider is .Commands && history_command_id_forbidden(e.id) {
         return false
     }
     if e.title.len() == 0 || e.title.len() > HISTORY_MAX_TITLE_BYTES || !history_text_clean(e.title) {
@@ -346,6 +340,9 @@ priv fn history_parse_line(line: str) -> Option<HistoryEntry> {
     if id.len() == 0 || id.len() > HISTORY_MAX_ID_BYTES {
         return .None
     }
+    if provider is .Commands && history_command_id_forbidden(id) {
+        return .None
+    }
     let .Some(title) = history_percent_decode(parts[3]) else { return .None }
     if title.len() == 0 || title.len() > HISTORY_MAX_TITLE_BYTES {
         return .None
@@ -447,6 +444,22 @@ priv fn history_parse_sort(mut state: HistoryState) {
     state.entries = sorted
 }
 
+priv fn history_parse_add(mut state: HistoryState, move entry: HistoryEntry) {
+    let found = false
+    let i: u64 = 0
+    while i < state.entries.len() {
+        if state.entries[i].provider == entry.provider && state.entries[i].id == entry.id {
+            state.entries[i] = entry.clone()
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found && state.entries.len() < HISTORY_MAX_ENTRIES {
+        state.entries.push(entry)
+    }
+}
+
 /// Parses a persisted history file. Oversized input yields empty state; each
 /// malformed line is skipped individually; duplicate keys keep the last valid
 /// line; unique entries are capped at HISTORY_MAX_ENTRIES in file order. Output
@@ -464,24 +477,50 @@ priv fn history_parse(text: str) -> HistoryState {
         }
         if line.len() > 0 && line.len() <= HISTORY_MAX_LINE_BYTES {
             match history_parse_line(line) {
-                .Some(entry) => {
-                    let found = false
-                    let i: u64 = 0
-                    while i < state.entries.len() {
-                        if state.entries[i].provider == entry.provider && state.entries[i].id == entry.id {
-                            state.entries[i] = entry.clone()
-                            found = true
-                            break
-                        }
-                        i += 1
-                    }
-                    if !found && state.entries.len() < HISTORY_MAX_ENTRIES {
-                        state.entries.push(entry)
-                    }
-                }
+                .Some(entry) => history_parse_add(mut state, move entry),
                 .None => (),
             }
         }
+    }
+    history_parse_sort(mut state)
+    state
+}
+
+/// Bytes form used by file loading: a line containing invalid UTF-8 is skipped
+/// on its own and never replaced with a lossy character, so neighbouring valid
+/// lines survive.
+priv fn history_parse_bytes(bytes: [u8]) -> HistoryState {
+    let state = HistoryState { entries: Vec.new<HistoryEntry>() }
+    if bytes.len() > HISTORY_MAX_FILE_BYTES {
+        return state
+    }
+    let n = bytes.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || bytes[i] == 10u8 {
+            let end = i
+            if end > start && bytes[end - 1] == 13u8 {
+                end -= 1
+            }
+            let len = end - start
+            if len > 0 && len <= HISTORY_MAX_LINE_BYTES {
+                let decoded: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(bytes[start..end])?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                match decoded {
+                    .Some(line) => match history_parse_line(line) {
+                        .Some(entry) => history_parse_add(mut state, move entry),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+            start = i + 1
+        }
+        i += 1
     }
     history_parse_sort(mut state)
     state

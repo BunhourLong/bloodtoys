@@ -1,0 +1,61 @@
+namespace bloodtoys
+
+/// Kind of native warning shown for hotkey setup failures.
+@derive(Copy, Eq, Show)
+pub enum NoticeKind {
+    HotkeyTaken
+    HotkeyUnavailable
+}
+
+priv fn notice_message(kind: NoticeKind) -> str {
+    match kind {
+        .HotkeyTaken => "Alt+Space is already in use, often by PowerToys Run. Close that app or change its shortcut, then start BloodToys again.",
+        .HotkeyUnavailable => "BloodToys could not set up Alt+Space. Start BloodToys again.",
+    }
+}
+
+priv fn notice_caption() -> str {
+    "BloodToys"
+}
+
+/// Chooses the warning for a failed Alt+Space registration. Only a normal hidden
+/// start explains the failure; visible starts (`--show`) never show a box.
+pub fn hotkey_failure_notice(status: HotkeyStatus, normal_hidden_start: bool) -> Option<NoticeKind> {
+    if !normal_hidden_start {
+        return .None
+    }
+    match status {
+        .Ok => .None,
+        .Taken => .Some(.HotkeyTaken),
+        .Unsupported => .Some(.HotkeyUnavailable),
+    }
+}
+
+/// Native warning box, abstracted so tests never touch Win32.
+pub service Notice {
+    fn warning(kind: NoticeKind)
+}
+
+pub layer FakeNotice: Notice {
+    fn warning(kind: NoticeKind) {}
+}
+
+pub layer LiveNotice: Notice needs { WinNotice } {
+    fn warning(kind: NoticeKind) {
+        if std.os.target() is .Windows {
+            match kind {
+                .HotkeyTaken => {
+                    let _ = WinNotice.MessageBoxA(0u64, c"Alt+Space is already in use, often by PowerToys Run. Close that app or change its shortcut, then start BloodToys again.", c"BloodToys", 0x30u32)
+                }
+                .HotkeyUnavailable => {
+                    let _ = WinNotice.MessageBoxA(0u64, c"BloodToys could not set up Alt+Space. Start BloodToys again.", c"BloodToys", 0x30u32)
+                }
+            }
+        }
+    }
+}
+
+shareable extern service WinNotice {
+    @target(os = "windows")
+    fn MessageBoxA(hwnd: u64, text: std.ffi.CStr, caption: std.ffi.CStr, kind: u32) -> i32 = "MessageBoxA"
+}
