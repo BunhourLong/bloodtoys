@@ -2,8 +2,8 @@
 
 The full `--bench` suite, the reference-machine record block, the first baseline table and the
 PowerToys Run comparison procedure belong to task 03 (blocked on task 02's Windows checkpoint).
-This file currently carries only the task 06 launcher-core section. Task 03 will add the remaining
-sections and the Windows `BloodToys.exe --bench` numbers.
+This file currently carries the task 06 launcher-core section and the task 07 calculator-provider
+section. Task 03 will add the remaining sections and the Windows `BloodToys.exe --bench` numbers.
 
 ## Launcher core (task 06)
 
@@ -96,3 +96,57 @@ real Windows desktop check). When task 03 lands, its P4 row should call this rea
 per keystroke) instead of the placeholder filter; the fixture and pipeline are package-private in
 `namespace bloodtoys`, like the rest of this pure core. Until then no Windows in-process number is
 claimed here.
+
+## Calculator provider (task 07)
+
+The safe calculator lives in `src/core/launch/calc.blood` (evaluator and result formatter) and
+`src/core/launch/calculator.blood` (`CalculatorProvider` implementing the task 06 `Provider`
+contract). It is pure Blood with no host, UI or clock access, and works both as the `=` direct
+provider and in global queries for natural math input (`2+2`, `sqrt(16)`, `50%`, `2^10`).
+
+- **Evaluation:** one recursive-descent pass over the input bytes. Bounded to 256 bytes of trimmed
+  input and 64 levels of nesting (parentheses, function calls, unary chains, right-associative
+  powers); rejects division by zero, non-finite intermediates/results (overflow, NaN domains,
+  `171!`, exponents beyond ±308) and malformed input. No `eval`, no traps.
+- **Allocation:** `calc_eval` allocates nothing; `@budget(max_heap_allocs: 0)` in
+  `src/core/launch/calc_tests.blood` proves it over valid, invalid, deep, long and Unicode inputs.
+  A global keystroke that is not math (`firefox`) allocates nothing in `CalculatorProvider.search`.
+  Only a valid result builds the one row candidate: 7 allocations, 1,432 bytes.
+- **Formatting:** up to 10 fractional digits within 15 significant digits, comma grouping, trailing
+  zeros stripped, no negative zero; scientific notation (`1.5e+15`) at or above 1e15. Matches the
+  approved prototype row (`42 * 1337` → title `56,154`, subtitle `42 × 1337`, action `Copy`).
+
+### How to run
+
+```sh
+blood bench -k calc
+blood bench -k calc --json
+```
+
+### Measured numbers (2026-12-28)
+
+Machine: Apple M5, 16 GB RAM, macOS 26.6.2 (arm64), Blood 0.0.25. `blood bench` builds `-O3`.
+Allocation counts and heap bytes are from `blood bench -k calc --json`.
+
+| Benchmark | median | p95 | allocs/iter | heap bytes/iter |
+|---|---|---|---|---|
+| `bench_calc_eval_simple` (`42 * 1337`) | 16.7 ns | 17.9 ns | 0 | 0 B |
+| `bench_calc_eval_complex` (`sqrt(16) + 2^10 * (3.5 - 1.25)`) | 92.1 ns | 115.6 ns | 0 | 0 B |
+| `bench_calc_provider_search` (full row build, `42 * 1337`) | 98.6 ns | 102.1 ns | 7 | 1,432 B |
+| `bench_calc_global_miss` (`firefox` in `CalculatorProvider.search`) | 11.4 ns | 12.5 ns | 0 | 0 B |
+| `bench_calc_hostile_nesting` (120 `(` rejected at depth 64) | 970.0 ns | 1,026.1 ns | 0 | 0 B |
+
+Run-to-run noise on the shared machine is ~10–20%.
+
+### Budget check
+
+- **R5** — the evaluator kernel is allocation-free, proven by `@budget(max_heap_allocs: 0)`
+  (`calc_budget_probe`). A calculator miss on an ordinary keystroke allocates nothing; the hit row
+  is 7 allocations / 1,432 B.
+- **R8** — numbers recorded here and in `plan/tasks/07-calculator-provider.md` Notes.
+- **P4 (no regression)** — `blood bench -k launch` after task 07: medians 212.3–240.6 µs, p95
+  218.9–346.5 µs across two runs (task 06: 206.7–225.8 µs median, 221.3–313.4 µs p95 — same code
+  path, shared-machine noise; the `f` p95 spike is the noisy outlier). `blood run --release
+  bloodtoys.launchbench.main -- --iterations 2000`: p99 0.221–0.251 ms across `f`, `fi`, `fire`,
+  `firef`, `zzzz`, all PASS against P4's 33 ms p99 gate. The calculator's ~12 ns miss cost per
+  global keystroke is negligible beside the 0.25 ms app batch.

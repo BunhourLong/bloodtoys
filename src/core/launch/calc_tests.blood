@@ -1,0 +1,381 @@
+namespace bloodtoys
+
+fn calc_ok(text: str, want: f64) -> bool {
+    match calc_eval(text) {
+        .Some(r) => {
+            let d = std.f64.abs(r.value - want)
+            let scale = std.f64.max(1.0, std.f64.abs(want))
+            d <= scale * 1e-12
+        }
+        .None => false,
+    }
+}
+
+fn calc_has_op(text: str) -> bool {
+    match calc_eval(text) {
+        .Some(r) => r.has_operation,
+        .None => false,
+    }
+}
+
+fn calc_none(text: str) -> bool {
+    match calc_eval(text) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+test "calc evaluates arithmetic with precedence, associativity and parentheses" {
+    assert calc_ok("2+2", 4.0)
+    assert calc_ok("2+2*3", 8.0)
+    assert calc_ok("(2+2)*3", 12.0)
+    assert calc_ok("10-3-2", 5.0)
+    assert calc_ok("8/4/2", 1.0)
+    assert calc_ok("2*3+4*5", 26.0)
+    assert calc_ok("1 + 2 * 3 - 4 / 2", 5.0)
+    assert calc_ok("42 * 1337", 56154.0)
+    assert calc_ok("((1+2)*(3+4))", 21.0)
+    assert calc_ok("  7  +  8  ", 15.0)
+
+    assert calc_ok("-5", -5.0)
+    assert calc_ok("+5", 5.0)
+    assert calc_ok("--5", 5.0)
+    assert calc_ok("-(-5)", 5.0)
+    assert calc_ok("2*-3", -6.0)
+    assert calc_ok("-(2+3)", -5.0)
+
+    assert calc_ok("2^3", 8.0)
+    assert calc_ok("2^3^2", 512.0)
+    assert calc_ok("(2^3)^2", 64.0)
+    assert calc_ok("2^-3", 0.125)
+    assert calc_ok("-2^2", -4.0)
+    assert calc_ok("(-2)^2", 4.0)
+    assert calc_ok("2^3*4", 32.0)
+}
+
+test "calc parses decimals, scientific notation and strict comma groups" {
+    assert calc_ok("0", 0.0)
+    assert calc_ok("3.14", 3.14)
+    assert calc_ok(".5", 0.5)
+    assert calc_ok("5.", 5.0)
+    assert calc_ok("1e3", 1000.0)
+    assert calc_ok("2.5E-4", 0.00025)
+    assert calc_ok("1e+2", 100.0)
+    assert calc_ok("1.5e2", 150.0)
+    assert calc_ok("1,000+2", 1002.0)
+    assert calc_ok("12,345 * 2", 24690.0)
+    assert calc_ok("1,234,567", 1234567.0)
+    assert calc_ok("1,000.5", 1000.5)
+    assert calc_ok("1,000e2", 100000.0)
+    assert calc_ok("1e−3", 0.001)
+    assert calc_ok("2.5E−1", 0.25)
+    assert calc_none("1e−")
+
+    assert calc_none("1,00 + 1")
+    assert calc_none("12,34")
+    assert calc_none("1,")
+    assert calc_none(",123")
+    assert calc_none("1.2.3")
+    assert calc_none("1..2")
+    assert calc_none(".")
+    assert calc_none("5 6")
+    assert calc_none("1,2345")
+    assert calc_none("1234,567")
+    assert calc_none("1,,000")
+    assert calc_none("1, 000")
+}
+
+test "calc supports unicode operators and constants" {
+    assert calc_ok("6 × 7", 42.0)
+    assert calc_ok("42 ÷ 6", 7.0)
+    assert calc_ok("5 − 3", 2.0)
+    assert calc_ok("2π", 2.0 * std.f64.PI)
+    assert calc_ok("π", std.f64.PI)
+    assert calc_ok("2×π", std.f64.TAU)
+    assert calc_ok("10 − 4", 6.0)
+}
+
+test "calc evaluates constants and functions case-insensitively" {
+    assert calc_ok("pi", std.f64.PI)
+    assert calc_ok("PI", std.f64.PI)
+    assert calc_ok("e", std.f64.E)
+    assert calc_ok("E", std.f64.E)
+    assert calc_ok("tau", std.f64.TAU)
+
+    assert calc_ok("sqrt(16)", 4.0)
+    assert calc_ok("cbrt(27)", 3.0)
+    assert calc_ok("cbrt(-8)", -2.0)
+    assert calc_ok("abs(-7.5)", 7.5)
+    assert calc_ok("sin(0)", 0.0)
+    assert calc_ok("cos(0)", 1.0)
+    assert calc_ok("tan(0)", 0.0)
+    assert calc_ok("asin(0)", 0.0)
+    assert calc_ok("acos(1)", 0.0)
+    assert calc_ok("atan(0)", 0.0)
+    assert calc_ok("sin(pi/2)", 1.0)
+    assert calc_ok("sinh(0)", 0.0)
+    assert calc_ok("cosh(0)", 1.0)
+    assert calc_ok("tanh(0)", 0.0)
+    assert calc_ok("ln(e)", 1.0)
+    assert calc_ok("log(100)", 2.0)
+    assert calc_ok("log10(1000)", 3.0)
+    assert calc_ok("log2(8)", 3.0)
+    assert calc_ok("exp(0)", 1.0)
+    assert calc_ok("floor(2.9)", 2.0)
+    assert calc_ok("ceil(2.1)", 3.0)
+    assert calc_ok("round(2.6)", 3.0)
+    assert calc_ok("round(-2.6)", -3.0)
+    assert calc_ok("trunc(-2.9)", -2.0)
+    assert calc_ok("SQRT(16)", 4.0)
+    assert calc_ok("Cos(0)", 1.0)
+    assert calc_ok("sqrt ( 16 )", 4.0)
+
+    assert calc_none("sqrt(-1)")
+    assert calc_none("ln(0)")
+    assert calc_none("ln(-2)")
+    assert calc_none("log(0)")
+    assert calc_none("log2(-1)")
+    assert calc_none("asin(2)")
+    assert calc_none("acos(2)")
+    assert calc_none("0^-1")
+    assert calc_none("(-8)^(1/3)")
+    assert calc_none("foo(2)")
+    assert calc_none("sin")
+    assert calc_none("sqrt 25")
+    assert calc_none("sqrt()")
+    assert calc_none("sqrt(1,2)")
+    assert calc_none("sin(1")
+}
+
+test "calc percent and factorial semantics" {
+    assert calc_ok("50%", 0.5)
+    assert calc_ok("200 * 15%", 30.0)
+    assert calc_ok("200 + 10%", 200.1)
+    assert calc_ok("100 - 25%", 99.75)
+    assert calc_ok("50%%", 0.005)
+    assert calc_ok("5!", 120.0)
+    assert calc_ok("0!", 1.0)
+    assert calc_ok("1!", 1.0)
+    assert calc_ok("3!!", 720.0)
+    assert calc_ok("-3!", -6.0)
+    assert calc_ok("3!^2", 36.0)
+    match calc_eval("170!") {
+        .Some(r) => {
+            assert std.f64.is_finite(r.value)
+            assert r.value > 1e306
+        }
+        .None => assert false,
+    }
+    assert calc_none("171!")
+    assert calc_none("(-1)!")
+    assert calc_none("2.5!")
+    assert calc_none("(1/2)!")
+}
+
+test "calc implicit multiplication" {
+    assert calc_ok("2(3+4)", 14.0)
+    assert calc_ok("(1+2)(3+4)", 21.0)
+    assert calc_ok("2pi", 2.0 * std.f64.PI)
+    assert calc_ok("2sqrt(9)", 6.0)
+    assert calc_ok("pi(2)", 2.0 * std.f64.PI)
+    assert calc_ok("2sin(0)", 0.0)
+    assert calc_ok("1/2(3)", 1.5)
+    assert calc_ok("2e", 2.0 * std.f64.E)
+    assert calc_ok("1e", std.f64.E)
+
+    assert calc_none("2 3")
+    assert calc_none("(2)3")
+    assert calc_none("2pi3")
+    assert calc_none("2()")
+    assert calc_none("2(3")
+}
+
+test "calc safety limits and malformed input" {
+    assert calc_none("")
+    assert calc_none("   ")
+    assert calc_none("\t\n")
+    assert calc_none("firefox")
+    assert calc_none("?x")
+    assert calc_none("*2")
+    assert calc_none("1+")
+    assert calc_none("1++")
+    assert calc_none("()")
+    assert calc_none("(1+2")
+    assert calc_none("1+2)")
+    assert calc_none("2+*3")
+    assert calc_none("abc")
+    assert calc_none("1/0")
+    assert calc_none("0/0")
+    assert calc_none("1/(2-2)")
+    assert calc_none("1÷0")
+    assert calc_none("10^1000")
+    assert calc_none("1e309")
+    assert calc_none("1e-309")
+    assert calc_none("1e999999")
+    assert calc_none("1e308*10")
+    assert calc_none("1/(1e308*10)")
+    assert calc_none("2^1024")
+
+    // 64 nested parentheses are accepted; 65 are rejected as too deep.
+    let ok64 = std.text.repeat("(", 64)
+    ok64.push("1")
+    let close64 = std.text.repeat(")", 64)
+    ok64.push(close64)
+    assert ok64.len() == 129
+    assert calc_ok(ok64, 1.0)
+    let bad65 = std.text.repeat("(", 65)
+    bad65.push("1")
+    bad65.push(std.text.repeat(")", 65))
+    assert bad65.len() == 131
+    assert calc_none(bad65)
+
+    // Unary chains share the same depth bound.
+    let neg64 = std.text.repeat("-", 64)
+    neg64.push("1")
+    assert calc_ok(neg64, 1.0)
+    let neg65 = std.text.repeat("-", 65)
+    neg65.push("1")
+    assert calc_none(neg65)
+
+    // Right-associative power chains share the same depth bound.
+    let pow64 = std.text.repeat("1^", 64)
+    pow64.push("1")
+    assert calc_ok(pow64, 1.0)
+    let pow65 = std.text.repeat("1^", 65)
+    pow65.push("1")
+    assert calc_none(pow65)
+
+    // Input length boundary: 256 bytes accepted, 257 rejected.
+    let maxed = std.text.repeat("1+", 127)
+    maxed.push("11")
+    assert maxed.len() == 256
+    assert calc_ok(maxed, 138.0)
+    let over = std.text.repeat("1+", 127)
+    over.push("111")
+    assert over.len() == 257
+    assert calc_none(over)
+
+    // Leading/trailing whitespace does not count against the 256-byte trim limit.
+    let padded = std.text.repeat(" ", 10)
+    padded.push(maxed)
+    padded.push("   ")
+    assert calc_ok(padded, 138.0)
+
+    // Hostile nesting above the limit is rejected quickly.
+    let hostile = std.text.repeat("(", 120)
+    assert calc_none(hostile)
+}
+
+test "calc has_operation is false only for a single bare literal or constant" {
+    assert !calc_has_op("42")
+    assert !calc_has_op("3.5")
+    assert !calc_has_op("1e3")
+    assert !calc_has_op("1,000")
+    assert !calc_has_op("pi")
+    assert !calc_has_op("PI")
+    assert !calc_has_op("e")
+    assert !calc_has_op("tau")
+    assert !calc_has_op("π")
+
+    assert calc_has_op("-2")
+    assert calc_has_op("+2")
+    assert calc_has_op("2+2")
+    assert calc_has_op("(42)")
+    assert calc_has_op("50%")
+    assert calc_has_op("5!")
+    assert calc_has_op("sqrt(4)")
+    assert calc_has_op("2pi")
+    assert calc_has_op("2(3)")
+    assert calc_has_op("2×3")
+}
+
+test "calc_format_result matches prototype grouping, rounding and scientific rules" {
+    assert calc_format_result(4.0) == "4"
+    assert calc_format_result(56154.0) == "56,154"
+    assert calc_format_result(999.0) == "999"
+    assert calc_format_result(1000.0) == "1,000"
+    assert calc_format_result(1000000.0) == "1,000,000"
+    assert calc_format_result(1234567.89) == "1,234,567.89"
+    assert calc_format_result(2.5) == "2.5"
+    assert calc_format_result(-1234.5) == "-1,234.5"
+    assert calc_format_result(0.5) == "0.5"
+
+    assert calc_format_result(0.1 + 0.2) == "0.3"
+    assert calc_format_result(1.0 / 3.0) == "0.3333333333"
+    assert calc_format_result(2.0 / 3.0) == "0.6666666667"
+    assert calc_format_result(0.0000000001) == "0.0000000001"
+    assert calc_format_result(1e-12) == "0"
+    assert calc_format_result(-1e-12) == "0"
+    assert calc_format_result(-0.0) == "0"
+    assert calc_format_result(0.0) == "0"
+    assert calc_format_result(-0.4) == "-0.4"
+    assert calc_format_result(-0.00000000004) == "0"
+
+    assert calc_format_result(0.99999999996) == "1"
+    assert calc_format_result(9.99999999996) == "10"
+    assert calc_format_result(1.99999999996) == "2"
+    assert calc_format_result(0.00000000005) == "0.0000000001"
+
+    assert calc_format_result(999999999999999.0) == "999,999,999,999,999"
+    assert calc_format_result(999999999999999.9) == "1e+15"
+    assert calc_format_result(1e15) == "1e+15"
+    assert calc_format_result(1.5e15) == "1.5e+15"
+    assert calc_format_result(1152921504606846976.0) == "1.1529215046e+18"
+    assert calc_format_result(1e308) == "1e+308"
+    assert calc_format_result(-2.5e15) == "-2.5e+15"
+    assert calc_format_result(9.99999999999e15) == "1e+16"
+    assert calc_format_result(1234567890150000.0) == "1.2345678902e+15"
+    assert calc_format_result(-1234567890150000.0) == "-1.2345678902e+15"
+    assert calc_format_result(9999999999999998.0) == "1e+16"
+    assert calc_format_result(1.23456789012345e18) == "1.2345678901e+18"
+    assert calc_format_result(1.0e15 + 2.5e14) == "1.25e+15"
+    assert calc_format_result(1.05e15) == "1.05e+15"
+}
+
+test "calc_display_expr replaces multiply and divide and trims" {
+    assert calc_display_expr("42 * 1337") == "42 × 1337"
+    assert calc_display_expr(" 8 / 4 ") == "8 ÷ 4"
+    assert calc_display_expr("sqrt(16)") == "sqrt(16)"
+    assert calc_display_expr("2×3") == "2×3"
+    assert calc_display_expr("2 ÷ 4") == "2 ÷ 4"
+    assert calc_display_expr("  1+2  ") == "1+2"
+}
+
+test "calc_eval formats real expressions to result titles" {
+    match calc_eval("42 * 1337") {
+        .Some(r) => assert calc_format_result(r.value) == "56,154",
+        .None => assert false,
+    }
+    match calc_eval("1/3") {
+        .Some(r) => assert calc_format_result(r.value) == "0.3333333333",
+        .None => assert false,
+    }
+    match calc_eval("2^10") {
+        .Some(r) => assert calc_format_result(r.value) == "1,024",
+        .None => assert false,
+    }
+}
+
+test "zero-allocation evaluation" {
+    calc_budget_probe()
+}
+
+@budget(max_heap_allocs: 0)
+fn calc_budget_probe() {
+    assert calc_ok("2+2", 4.0)
+    assert calc_ok("42 * 1337", 56154.0)
+    assert calc_ok("sqrt(16) + 2^10 * (3.5 - 1.25)", 2308.0)
+    assert calc_ok("1,000 + 2", 1002.0)
+    assert calc_ok("2π × 3", 6.0 * std.f64.PI)
+    assert calc_ok("50%", 0.5)
+    assert calc_ok("5!", 120.0)
+    assert calc_ok("((1+2))", 3.0)
+    assert calc_ok("SQRT(16)", 4.0)
+    assert calc_none("1/0")
+    assert calc_none("firefox")
+    assert calc_none("2+*3")
+    assert calc_none("1e999999")
+    assert calc_none("(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1")
+    assert calc_ok("1+ 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1", 128.0)
+    assert calc_none("1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1")
+}

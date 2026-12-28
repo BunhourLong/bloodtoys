@@ -1,0 +1,65 @@
+namespace bloodtoys
+
+// Calculator provider benchmarks: `blood bench -k calc` runs the five
+// `bench_calc_*` functions below. Evaluation is pure f64 over the input bytes
+// (zero allocation); provider search adds the one result candidate on a hit and
+// returns empty with zero allocation on an ordinary keystroke miss.
+
+priv fn calc_bench_eval_bits(text: str) -> u64 {
+    match calc_eval(text) {
+        .Some(r) => std.f64.to_bits(r.value),
+        .None => 0xffff_ffff_ffff_ffffu64,
+    }
+}
+
+pub fn bench_calc_eval_simple(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(calc_bench_eval_bits("42 * 1337"))
+    }
+    acc
+}
+
+pub fn bench_calc_eval_complex(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(calc_bench_eval_bits("sqrt(16) + 2^10 * (3.5 - 1.25)"))
+    }
+    acc
+}
+
+pub fn bench_calc_provider_search(mut b: std.perf.Bencher) -> u64 {
+    let p = calculator_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("42 * 1337", false, ctx)
+        if rows.len() == 1 {
+            acc = acc.wrapping_add(rows[0].title.len()).wrapping_add(rows[0].id.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_calc_global_miss(mut b: std.perf.Bencher) -> u64 {
+    let p = calculator_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("firefox", false, ctx)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
+pub fn bench_calc_hostile_nesting(mut b: std.perf.Bencher) -> u64 {
+    let hostile = std.text.repeat("(", 120)
+    let acc: u64 = 0
+    while b.step() {
+        match calc_eval(hostile) {
+            .Some(_) => acc = acc.wrapping_add(1),
+            .None => acc = acc.wrapping_add(2),
+        }
+    }
+    acc
+}

@@ -8,6 +8,7 @@ struct FakeProvider {
     defaults_list: Vec<Candidate>,
     search_list: Vec<Candidate>,
     echo: bool,
+    report_direct: bool = false,
 }
 
 impl Provider for FakeProvider {
@@ -26,8 +27,23 @@ impl Provider for FakeProvider {
     fn defaults(p: FakeProvider, ctx: Context) -> Vec<Candidate> {
         p.defaults_list.clone()
     }
-    fn search(p: FakeProvider, text: str, ctx: Context) -> Vec<Candidate> {
-        if p.echo {
+    fn search(p: FakeProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        if p.report_direct {
+            let title = std.text.with_capacity(text.len() + provider_id_str(p.tag).len() + 2)
+            title.push(provider_id_str(p.tag))
+            title.push(":")
+            title.push(text)
+            let sub = if direct { "direct" } else { "global" }
+            let out: Vec<Candidate> = []
+            out.push(Candidate {
+                provider: p.tag,
+                id: provider_id_str(p.tag).clone(),
+                title,
+                subtitle: sub.clone(),
+                aliases: [text.clone()],
+            })
+            out
+        } else if p.echo {
             let title = std.text.with_capacity(text.len() + provider_id_str(p.tag).len() + 2)
             title.push(provider_id_str(p.tag))
             title.push(":")
@@ -274,6 +290,27 @@ test "provider result order does not change output" {
     assert got2[0] == "b"
     assert got2[1] == "c"
     assert got2[2] == "a"
+}
+
+test "direct prefix routes pass direct true and global queries pass false" {
+    let calc = fake_echo(.Calculator, false)
+    calc.report_direct = true
+    let apps = fake_echo(.Apps, true)
+    apps.report_direct = true
+    let ps: Vec<FakeProvider> = [apps, calc]
+    let reg = registry_new(move ps)
+
+    let direct = query(reg, "= 2+2", context_new(0))
+    assert direct.len() == 1
+    assert direct[0].subtitle == "direct"
+    let direct_prefix_only = query(reg, "=", context_new(0))
+    assert direct_prefix_only.len() == 1
+    assert direct_prefix_only[0].subtitle == "direct"
+
+    let global = query(reg, "2+2", context_new(0))
+    assert global.len() == 1
+    assert global[0].subtitle == "global"
+    assert global[0].provider is .Apps
 }
 
 test "provider metadata contract is exposed" {

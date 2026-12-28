@@ -1,15 +1,17 @@
 namespace bloodtoys
 
 /// Contract every launcher provider implements. `defaults` supplies the empty-query
-/// view; `search` receives the query text (leading-trimmed after a direct prefix).
-/// `prefix`, `is_global` and `weight` describe how the registry routes and ranks it.
+/// view; `search` receives the query text (leading-trimmed after a direct prefix)
+/// and `direct`, which is true only when a prefix routed the query to this provider
+/// (`= 42`) and false for a global query (`42`). `prefix`, `is_global` and `weight`
+/// describe how the registry routes and ranks it.
 priv trait Provider {
     fn id(p: Self) -> ProviderId
     fn prefix(p: Self) -> Option<str>
     fn is_global(p: Self) -> bool
     fn weight(p: Self) -> i64
     fn defaults(p: Self, ctx: Context) -> Vec<Candidate>
-    fn search(p: Self, text: str, ctx: Context) -> Vec<Candidate>
+    fn search(p: Self, text: str, direct: bool, ctx: Context) -> Vec<Candidate>
 }
 
 /// Ordered provider list plus the disabled set. Unknown prefixes never touch it;
@@ -84,7 +86,7 @@ priv fn query<P: Provider>(registry: Registry<P>, input: str, ctx: Context) -> V
                 let found: bool = false
                 for p in registry.providers {
                     if !found && p.id() == target {
-                        let got = p.search(parsed.text, ctx)
+                        let got = p.search(parsed.text, true, ctx)
                         append_prepared(mut entries, move got, p.weight(), order)
                         found = true
                     }
@@ -102,7 +104,7 @@ priv fn query<P: Provider>(registry: Registry<P>, input: str, ctx: Context) -> V
                         let got = p.defaults(ctx)
                         append_prepared(mut entries, move got, p.weight(), order)
                     } else if p.is_global() {
-                        let got = p.search(parsed.text, ctx)
+                        let got = p.search(parsed.text, false, ctx)
                         append_prepared(mut entries, move got, p.weight(), order)
                     }
                 }
