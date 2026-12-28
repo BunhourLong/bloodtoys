@@ -1,0 +1,94 @@
+namespace bloodtoys
+
+// Platform file persistence for launcher history state. Uses portable
+// std.sys.Fs/std.sys.Env only (no Win32 FFI). Spec A7: state lives at
+// %LOCALAPPDATA%\BloodToys\history; BLOODTOYS_HISTORY_FILE overrides it for
+// dev/tests. Task 13 wires load at startup and saves after a launch/clear event
+// on a worker; nothing here runs on the show or keystroke path (R1/R2).
+
+/// Pure path selection: `BLOODTOYS_HISTORY_FILE` override, then
+/// `%LOCALAPPDATA%\BloodToys\history` on Windows, then the temp dir (or home
+/// fallback) elsewhere — mirrors log_path_from.
+priv fn history_path_from(
+    override: Option<str>,
+    local_app_data: Option<str>,
+    tmp_dir: Option<str>,
+    home: Option<str>,
+    windows: bool,
+) -> str {
+    match override {
+        .Some(p) => p.clone(),
+        .None => if windows {
+            match local_app_data {
+                .Some(d) => "$d/BloodToys/history",
+                .None => "BloodToys/history",
+            }
+        } else {
+            match tmp_dir {
+                .Some(t) => "$t/bloodtoys/history",
+                .None => match home {
+                    .Some(h) => "$h/.bloodtoys/history",
+                    .None => "bloodtoys/history",
+                },
+            }
+        },
+    }
+}
+
+/// Resolves the history file path from the environment.
+priv fn default_history_path() -> str needs { std.sys.Env } {
+    let override = std.sys.Env.var("BLOODTOYS_HISTORY_FILE")
+    let local = std.sys.Env.var("LOCALAPPDATA")
+    let tmp = std.sys.Env.var("TMPDIR")
+    let home = std.sys.Env.var("HOME")
+    history_path_from(override, local, tmp, home, std.os.target() is .Windows)
+}
+
+/// Bounded read of the persisted history text. Missing, unreadable, oversized
+/// or non-UTF-8 files yield "" (best-effort state; never fails the app).
+priv fn history_read_text(path: str) -> str needs { std.sys.Fs } {
+    let out: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, HISTORY_MAX_FILE_BYTES)?
+        let text = std.text.from_utf8_slice(bytes.view_of())?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    out ?? ""
+}
+
+/// Loads history state from `path`; corrupt or missing files yield an empty or
+/// partial state via `history_parse`.
+priv fn history_load_file(path: str) -> HistoryState needs { std.sys.Fs } {
+    history_parse(history_read_text(path))
+}
+
+/// Atomically persists `state` to `path` (creates parent dirs, writes through
+/// `std.sys.Fs.write_atomic`). Returns false on IO error or if serialization
+/// would exceed the load cap; never panics and never leaves a partial file.
+priv fn history_save_file(path: str, state: HistoryState) -> bool needs { std.sys.Fs } {
+    let text = history_serialize(state)
+    if text.len() > HISTORY_MAX_FILE_BYTES {
+        return false
+    }
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}

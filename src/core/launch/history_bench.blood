@@ -1,0 +1,212 @@
+namespace bloodtoys
+
+// History and frecency benchmarks: `blood bench -k history` runs the six
+// `bench_history_*` functions below against a 64-entry state built before the
+// timed loop. The default/search benchmarks measure provider work; record_use,
+// serialize and parse cover the persistence model/codec paths (no file IO).
+
+priv const HISTORY_BENCH_ENTRIES: u64 = 64
+priv const HISTORY_BENCH_NOW: u64 = 1_700_000_000
+
+priv fn history_bench_candidate(i: u64) -> Candidate {
+    if i == 3u64 {
+        let c = Candidate {
+            provider: .Apps,
+            id: "app:3",
+            title: "Firefox",
+            subtitle: "Application",
+            aliases: ["firefox.exe"],
+            icon: .Symbol { name: "app" },
+            category: "Apps",
+            actions: [CandidateAction { id: "open", label: "Open", shortcut: "Enter" }],
+            default_action: 0,
+        }
+        return c
+    }
+    if i % 4u64 == 0u64 {
+        let q = std.text.with_capacity(16)
+        q.push("topic ")
+        std.text.push_u64(mut q, i)
+        let title = std.text.with_capacity(32)
+        title.push("Search the web for “")
+        title.push(q)
+        title.push("”")
+        let id = std.text.with_capacity(24)
+        id.push("search:")
+        std.text.push_u64(mut id, i)
+        let url = std.text.with_capacity(48)
+        url.push("https://www.google.com/search?q=topic%20")
+        std.text.push_u64(mut url, i)
+        Candidate {
+            provider: .Web,
+            id,
+            title,
+            subtitle: "Default browser · Web search",
+            aliases: [q.clone()],
+            icon: .Symbol { name: "globe" },
+            category: "Web",
+            actions: [
+                CandidateAction {
+                    id: "search",
+                    label: "Search",
+                    shortcut: "Enter",
+                    target: .Url { url },
+                },
+            ],
+            default_action: 0,
+        }
+    } else if i % 4u64 == 1u64 {
+        let id = std.text.with_capacity(24)
+        id.push("cmd:row:")
+        std.text.push_u64(mut id, i)
+        let title = std.text.with_capacity(24)
+        title.push("System command ")
+        std.text.push_u64(mut title, i)
+        let alias = std.text.with_capacity(24)
+        alias.push("command")
+        std.text.push_u64(mut alias, i)
+        Candidate {
+            provider: .Commands,
+            id,
+            title,
+            subtitle: "Windows · System command",
+            aliases: [alias],
+            icon: .Symbol { name: "power" },
+            category: "System",
+            actions: [
+                CandidateAction {
+                    id: "run",
+                    label: "Run",
+                    shortcut: "Enter",
+                    target: .System { command: .Lock },
+                },
+            ],
+            default_action: 0,
+        }
+    } else {
+        let id = std.text.with_capacity(24)
+        id.push("app:")
+        std.text.push_u64(mut id, i)
+        let title = std.text.with_capacity(24)
+        title.push("Application ")
+        std.text.push_u64(mut title, i)
+        let alias = std.text.with_capacity(24)
+        alias.push("app")
+        std.text.push_u64(mut alias, i)
+        alias.push(".exe")
+        Candidate {
+            provider: .Apps,
+            id,
+            title,
+            subtitle: "Application",
+            aliases: [alias],
+            icon: .Symbol { name: "app" },
+            category: "Apps",
+            actions: [CandidateAction { id: "open", label: "Open", shortcut: "Enter" }],
+            default_action: 0,
+        }
+    }
+}
+
+priv fn history_bench_state() -> HistoryState {
+    let state = history_state_new()
+    let i: u64 = 0
+    while i < HISTORY_BENCH_ENTRIES {
+        let c = history_bench_candidate(i)
+        let age = (i % 16u64) * 7_200u64
+        let first = HISTORY_BENCH_NOW - age
+        history_state_record_use(mut state, c, first)
+        if i % 3u64 == 0u64 {
+            history_state_record_use(mut state, c, first + 60u64)
+        }
+        i += 1
+    }
+    state
+}
+
+priv fn history_bench_rows_checksum(rows: [Candidate]) -> u64 {
+    let acc = rows.len()
+    for r in rows {
+        acc = acc.wrapping_add(r.id.len()).wrapping_add(r.title.len())
+    }
+    acc
+}
+
+priv fn history_bench_state_checksum(state: HistoryState) -> u64 {
+    let acc = history_state_len(state)
+    for e in state.entries {
+        acc = acc.wrapping_add(e.id.len()).wrapping_add(e.uses)
+    }
+    acc
+}
+
+pub fn bench_history_record_use(mut b: std.perf.Bencher) -> u64 {
+    let state = history_bench_state()
+    let c = history_bench_candidate(3u64)
+    let acc: u64 = 0
+    while b.step() {
+        let ok = history_state_record_use(mut state, c, HISTORY_BENCH_NOW + 100u64)
+        acc = acc.wrapping_add(if ok { 1u64 } else { 0u64 })
+    }
+    acc.wrapping_add(history_bench_state_checksum(state) & 1u64)
+}
+
+pub fn bench_history_defaults(mut b: std.perf.Bencher) -> u64 {
+    let state = history_bench_state()
+    let p = history_provider(state)
+    let ctx = context_new(HISTORY_BENCH_NOW)
+    ctx.frecency = history_state_frecency(state)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.defaults(ctx)
+        acc = acc.wrapping_add(history_bench_rows_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_history_search_hit(mut b: std.perf.Bencher) -> u64 {
+    let state = history_bench_state()
+    let p = history_provider(state)
+    let ctx = context_new(HISTORY_BENCH_NOW)
+    ctx.frecency = history_state_frecency(state)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("fire", true, ctx)
+        acc = acc.wrapping_add(history_bench_rows_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_history_search_miss(mut b: std.perf.Bencher) -> u64 {
+    let state = history_bench_state()
+    let p = history_provider(state)
+    let ctx = context_new(HISTORY_BENCH_NOW)
+    ctx.frecency = history_state_frecency(state)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("zzzz", true, ctx)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
+pub fn bench_history_serialize(mut b: std.perf.Bencher) -> u64 {
+    let state = history_bench_state()
+    let acc: u64 = 0
+    while b.step() {
+        let text = history_serialize(state)
+        acc = acc.wrapping_add(text.len())
+    }
+    acc
+}
+
+pub fn bench_history_parse(mut b: std.perf.Bencher) -> u64 {
+    let state = history_bench_state()
+    let text = history_serialize(state)
+    let acc: u64 = 0
+    while b.step() {
+        let parsed = history_parse(text)
+        acc = acc.wrapping_add(history_state_len(parsed))
+    }
+    acc
+}

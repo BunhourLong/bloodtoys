@@ -1,0 +1,552 @@
+namespace bloodtoys
+
+fn hcodec_cmd_candidate(id: str, title: str, move command: SystemCommand) -> Candidate {
+    Candidate {
+        provider: .Commands,
+        id: "cmd:$id",
+        title: title.clone(),
+        subtitle: "Windows · System command",
+        aliases: ["lock", "lock computer"],
+        icon: .Symbol { name: "lock" },
+        category: "System",
+        actions: [
+            CandidateAction {
+                id: "run",
+                label: "Run",
+                shortcut: "Enter",
+                target: .System { command },
+            },
+        ],
+        default_action: 0,
+    }
+}
+
+fn hcodec_url_candidate(id: str, title: str, url: str) -> Candidate {
+    Candidate {
+        provider: .Web,
+        id: id.clone(),
+        title: title.clone(),
+        subtitle: "Default browser · Web search",
+        aliases: ["alias"],
+        icon: .Symbol { name: "globe" },
+        category: "Web",
+        actions: [
+            CandidateAction {
+                id: "search",
+                label: "Search",
+                shortcut: "Enter",
+                target: .Url { url: url.clone() },
+            },
+        ],
+        default_action: 0,
+    }
+}
+
+fn hcodec_entry_text(state: HistoryState, provider: ProviderId, id: str) -> str {
+    match history_state_lookup(state, provider, id) {
+        .Some(e) => "${e.id}|${e.title}|${e.subtitle}|${e.category}|${e.action.id}|${e.action.label}|${e.action.shortcut}|${e.uses}|${e.last_used_unix}",
+        .None => "missing",
+    }
+}
+
+fn hcodec_join_line(parts: Vec<str>) -> str {
+    let out = std.text.with_capacity(128)
+    out.push(std.text.join(parts, "\t"))
+    out.push("\n")
+    out
+}
+
+fn hcodec_with_field(line: str, index: u64, value: str) -> str {
+    let parts = line.trim().split("\t")
+    parts[index] = value.clone()
+    hcodec_join_line(parts)
+}
+
+fn hcodec_base_line() -> str {
+    let state = history_state_new()
+    let c = hcodec_url_candidate("search:cats", "Search the web for “cats”", "https://www.google.com/search?q=cats")
+    assert history_state_record_use(mut state, c, 1_000)
+    history_serialize(state)
+}
+
+test "history codec round-trips all icon and target variants with unicode and separators" {
+    let state = history_state_new()
+    let special = Candidate {
+        provider: .Web,
+        id: "search:special",
+        title: "Line\tBreak\nPercent 100% “quote” café",
+        subtitle: "Sub\ttab",
+        category: "Web",
+        aliases: ["a,b", "tab\there", "new\nline", "100%"],
+        icon: .Symbol { name: "globe" },
+        actions: [
+            CandidateAction {
+                id: "open",
+                label: "Open",
+                shortcut: "Enter",
+                target: .Url { url: "https://example.com/a b?c=1&d=2#e" },
+            },
+        ],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, special, 1_234_567)
+
+    let app_icon = Candidate {
+        provider: .Files,
+        id: "file:1",
+        title: "Report",
+        subtitle: "Document",
+        category: "Files",
+        aliases: [],
+        icon: .App { path: "C:\\Program Files\\App\\app.exe" },
+        actions: [CandidateAction { id: "open", label: "Open", shortcut: "Enter" }],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, app_icon, 2_000)
+    let file_icon = Candidate {
+        provider: .Files,
+        id: "file:2",
+        title: "Notes",
+        subtitle: "Text",
+        category: "Files",
+        aliases: ["notes.txt"],
+        icon: .File { path: "/tmp/a b.txt" },
+        actions: [CandidateAction { id: "open", label: "Open", shortcut: "Enter" }],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, file_icon, 2_001)
+    let none_icon = Candidate {
+        provider: .Windows,
+        id: "win:1",
+        title: "Window One",
+        subtitle: "Window",
+        category: "Windows",
+        aliases: [],
+        icon: .None,
+        actions: [CandidateAction { id: "focus", label: "Switch", shortcut: "Enter" }],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, none_icon, 2_002)
+
+    assert history_state_record_use(mut state, hcodec_cmd_candidate("lock", "Lock computer", .Lock), 3_001)
+    assert history_state_record_use(mut state, hcodec_cmd_candidate("sleep", "Sleep", .Sleep), 3_002)
+    assert history_state_record_use(mut state, hcodec_cmd_candidate("restart", "Restart", .Restart), 3_003)
+    assert history_state_record_use(mut state, hcodec_cmd_candidate("shutdown", "Shut down", .Shutdown), 3_004)
+    assert history_state_record_use(mut state, hcodec_cmd_candidate("signout", "Sign out", .SignOut), 3_005)
+    assert history_state_record_use(mut state, hcodec_cmd_candidate("recycle", "Recycle bin", .RecycleBin), 3_006)
+    assert history_state_record_use(mut state, hcodec_cmd_candidate("display", "Display settings", .SettingsPage { uri: "ms-settings:display" }), 3_007)
+
+    let text = history_serialize(state)
+    assert !text.is_empty()
+    let parsed = history_parse(text)
+    assert history_state_len(parsed) == 11
+    assert history_serialize(parsed) == text
+
+    let e = match history_state_lookup(parsed, .Web, "search:special") {
+        .Some(v) => v,
+        .None => {
+            let fallback = HistoryEntry {
+                provider: .Web,
+                id: "x",
+                title: "x",
+                subtitle: "",
+                category: "",
+                icon: .None,
+                aliases: [],
+                action: CandidateAction { id: "", label: "" },
+                uses: 0,
+                last_used_unix: 0,
+            }
+            fallback
+        }
+    }
+    assert e.title == "Line\tBreak\nPercent 100% “quote” café"
+    assert e.subtitle == "Sub\ttab"
+    assert e.aliases.len() == 4
+    assert e.aliases[0] == "a,b"
+    assert e.aliases[1] == "tab\there"
+    assert e.aliases[2] == "new\nline"
+    assert e.aliases[3] == "100%"
+    assert e.uses == 1
+    assert e.last_used_unix == 1_234_567
+    assert e.action.target is .Url { url: "https://example.com/a b?c=1&d=2#e" }
+
+    let app = history_state_lookup(parsed, .Files, "file:1")
+    match app {
+        .Some(v) => {
+            assert v.icon is .App { path: "C:\\Program Files\\App\\app.exe" }
+            assert v.action.target is .None
+        }
+        .None => assert false,
+    }
+    let file = history_state_lookup(parsed, .Files, "file:2")
+    match file {
+        .Some(v) => match v.icon {
+            .File { path } => assert path == "/tmp/a b.txt",
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    let none = history_state_lookup(parsed, .Windows, "win:1")
+    match none {
+        .Some(v) => assert v.icon is .None,
+        .None => assert false,
+    }
+    let lock = history_state_lookup(parsed, .Commands, "cmd:lock")
+    match lock {
+        .Some(v) => assert v.action.target is .System { command: .Lock },
+        .None => assert false,
+    }
+    let sleep = history_state_lookup(parsed, .Commands, "cmd:sleep")
+    match sleep {
+        .Some(v) => assert v.action.target is .System { command: .Sleep },
+        .None => assert false,
+    }
+    let restart = history_state_lookup(parsed, .Commands, "cmd:restart")
+    match restart {
+        .Some(v) => assert v.action.target is .System { command: .Restart },
+        .None => assert false,
+    }
+    let shutdown = history_state_lookup(parsed, .Commands, "cmd:shutdown")
+    match shutdown {
+        .Some(v) => assert v.action.target is .System { command: .Shutdown },
+        .None => assert false,
+    }
+    let signout = history_state_lookup(parsed, .Commands, "cmd:signout")
+    match signout {
+        .Some(v) => assert v.action.target is .System { command: .SignOut },
+        .None => assert false,
+    }
+    let recycle = history_state_lookup(parsed, .Commands, "cmd:recycle")
+    match recycle {
+        .Some(v) => assert v.action.target is .System { command: .RecycleBin },
+        .None => assert false,
+    }
+    let display = history_state_lookup(parsed, .Commands, "cmd:display")
+    match display {
+        .Some(v) => match v.action.target {
+            .System { command: .SettingsPage { uri } } => assert uri == "ms-settings:display",
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "history codec serializes deterministically sorted by frecency key" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hcodec_url_candidate("z", "Zulu", "https://example.com/z"), 100)
+    assert history_state_record_use(mut state, hcodec_url_candidate("a", "Alpha", "https://example.com/a"), 200)
+    let text = history_serialize(state)
+    let lines = text.trim().split("\n")
+    assert lines.len() == 2
+    let first = lines[0].split("\t")
+    let second = lines[1].split("\t")
+    assert first[2] == "a"
+    assert second[2] == "z"
+    let parsed = history_parse(text)
+    assert history_serialize(parsed) == text
+
+    let empty = history_state_new()
+    assert history_serialize(empty) == ""
+    assert history_state_is_empty(history_parse(""))
+    assert history_state_is_empty(history_parse(""))
+}
+
+test "history percent decoder accepts valid escapes and rejects malformed input" {
+    match history_percent_decode("hello%20world") {
+        .Some(s) => assert s == "hello world",
+        .None => assert false,
+    }
+    match history_percent_decode("caf%C3%A9") {
+        .Some(s) => assert s == "café",
+        .None => assert false,
+    }
+    match history_percent_decode("caf%c3%a9") {
+        .Some(s) => assert s == "café",
+        .None => assert false,
+    }
+    match history_percent_decode("a%2fb%25") {
+        .Some(s) => assert s == "a/b%",
+        .None => assert false,
+    }
+    match history_percent_decode("plain-._~") {
+        .Some(s) => assert s == "plain-._~",
+        .None => assert false,
+    }
+    assert history_percent_decode("%").is_none()
+    assert history_percent_decode("%2").is_none()
+    assert history_percent_decode("%ZZ").is_none()
+    assert history_percent_decode("abc%").is_none()
+    assert history_percent_decode("%FF").is_none()
+    assert history_percent_decode("a%00b").is_none()
+}
+
+test "history parser skips corrupt lines and keeps valid ones" {
+    let base = hcodec_base_line()
+    assert history_state_len(history_parse(base)) == 1
+    assert history_state_len(history_parse("\n\n${base.trim()}\r\n\n")) == 1
+    assert history_state_len(history_parse("garbage\n${base}")) == 1
+    assert history_state_len(history_parse(hcodec_with_field(base, 0, "v2"))) == 0
+    let just_tab = "\t"
+    assert history_state_len(history_parse(just_tab)) == 0
+    let too_few_parts: Vec<str> = ["v1", "web", "id", "Title", "", "Web", "sym:globe", "", "open", "Open", "Enter", "none", "1"]
+    assert history_state_len(history_parse(hcodec_join_line(too_few_parts))) == 0
+    let too_many_parts: Vec<str> = ["v1", "web", "id", "Title", "", "Web", "sym:globe", "", "open", "Open", "Enter", "none", "1", "10", "extra"]
+    assert history_state_len(history_parse(hcodec_join_line(too_many_parts))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 3, "bad%ZZ"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 3, "bad%2"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 3, "%FF"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 3, "bad%00"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 6, "sym:bad%00"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "url:bad%00"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 1, "nope"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 1, "shell"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 1, "history"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 1, "calculator"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 6, "bad:x"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 6, "none"))) == 1
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "ftp:x"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "shell:whoami"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "sys:bogus"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "none"))) == 1
+    assert history_state_len(history_parse(hcodec_with_field(base, 12, "0"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 12, "abc"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 12, ""))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 13, "abc"))) == 0
+    let max_uses = history_parse(hcodec_with_field(base, 12, "18446744073709551615"))
+    assert history_state_len(max_uses) == 1
+    match history_state_lookup(max_uses, .Web, "search:cats") {
+        .Some(e) => assert e.uses == 18_446_744_073_709_551_615,
+        .None => assert false,
+    }
+    let max_last = history_parse(hcodec_with_field(base, 13, "18446744073709551615"))
+    assert history_state_len(max_last) == 1
+    match history_state_lookup(max_last, .Web, "search:cats") {
+        .Some(e) => assert e.last_used_unix == 18_446_744_073_709_551_615,
+        .None => assert false,
+    }
+    assert history_state_len(history_parse(hcodec_with_field(base, 12, "18446744073709551616"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 13, "18446744073709551616"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 2, ""))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 3, ""))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 3, std.text.repeat("a", 513)))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 4, std.text.repeat("a", 513)))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 5, std.text.repeat("a", 65)))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 8, std.text.repeat("a", 65)))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 9, std.text.repeat("a", 65)))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 10, std.text.repeat("a", 65)))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 6, "sym:${std.text.repeat("a", 513)}"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 11, "url:${std.text.repeat("a", 2049)}"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 7, "a,b,c,d,e,f,g,h,i"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 7, "a,,b"))) == 0
+    assert history_state_len(history_parse(hcodec_with_field(base, 7, std.text.repeat("a", 129)))) == 0
+    // A field with encoded length > line cap is skipped before splitting.
+    let huge_title = std.text.repeat("a", HISTORY_MAX_LINE_BYTES + 1)
+    assert history_state_len(history_parse(hcodec_with_field(base, 3, huge_title))) == 0
+    // A too-large file is rejected wholesale.
+    let huge = std.text.repeat("x", HISTORY_MAX_FILE_BYTES + 1)
+    assert history_state_is_empty(history_parse(huge))
+}
+
+test "history parser keeps last duplicate valid line" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hcodec_url_candidate("dup", "First", "https://example.com/1"), 100)
+    let first = history_serialize(state)
+    let state2 = history_state_new()
+    assert history_state_record_use(mut state2, hcodec_url_candidate("dup", "Second", "https://example.com/2"), 200)
+    let second = history_serialize(state2)
+    let combined = "${first}${second}"
+    let parsed = history_parse(combined)
+    assert history_state_len(parsed) == 1
+    assert history_serialize(parsed) == second
+    match history_state_lookup(parsed, .Web, "dup") {
+        .Some(e) => {
+            assert e.title == "Second"
+            assert e.uses == 1
+            assert e.last_used_unix == 200
+        }
+        .None => assert false,
+    }
+}
+
+test "history parser caps unique entries at 256 and keeps the earliest file order" {
+    let lines = std.text.with_capacity(64 * 300)
+    let i: u64 = 0
+    while i < 300 {
+        let state = history_state_new()
+        let id = std.text.with_capacity(12)
+        id.push("id:")
+        std.text.push_u64(mut id, i)
+        assert history_state_record_use(mut state, hcodec_url_candidate(id, "Row", "https://example.com/x"), 100 + i)
+        lines.push(history_serialize(state))
+        i += 1
+    }
+    let parsed = history_parse(lines)
+    assert history_state_len(parsed) == 256
+    match history_state_lookup(parsed, .Web, "id:0") {
+        .Some(e) => assert e.uses == 1,
+        .None => assert false,
+    }
+    assert history_state_lookup(parsed, .Web, "id:255").is_some()
+    assert history_state_lookup(parsed, .Web, "id:256").is_none()
+}
+
+test "history serializer skips hand-built shell and out-of-bounds entries" {
+    let state = history_state_new()
+    let shell_entry = HistoryEntry {
+        provider: .Web,
+        id: "shell",
+        title: "bad",
+        subtitle: "",
+        category: "Web",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction {
+            id: "run",
+            label: "Run",
+            shortcut: "Enter",
+            target: .Shell { command: "whoami" },
+        },
+        uses: 1,
+        last_used_unix: 100,
+    }
+    state.entries.push(shell_entry)
+    let shell_provider_entry = HistoryEntry {
+        provider: .Shell,
+        id: "sh",
+        title: "sh",
+        subtitle: "",
+        category: "",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction { id: "run", label: "Run" },
+        uses: 1,
+        last_used_unix: 100,
+    }
+    state.entries.push(shell_provider_entry)
+    let too_big = HistoryEntry {
+        provider: .Apps,
+        id: "big",
+        title: std.text.repeat("t", 513),
+        subtitle: "",
+        category: "",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction { id: "open", label: "Open" },
+        uses: 1,
+        last_used_unix: 100,
+    }
+    state.entries.push(too_big)
+    let nul_title = std.text.with_capacity(4u64)
+    nul_title.push("bad")
+    std.text.push_byte(mut nul_title, 0u8)
+    let nul_entry = HistoryEntry {
+        provider: .Apps,
+        id: "nul",
+        title: nul_title,
+        subtitle: "",
+        category: "",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction { id: "open", label: "Open" },
+        uses: 1,
+        last_used_unix: 100,
+    }
+    state.entries.push(nul_entry)
+    assert history_state_record_use(mut state, hcodec_url_candidate("ok", "Okay", "https://example.com/ok"), 100)
+    let text = history_serialize(state)
+    let lines = text.trim().split("\n")
+    assert lines.len() == 1
+    let parsed = history_parse(text)
+    assert history_state_len(parsed) == 1
+    assert history_state_lookup(parsed, .Web, "ok").is_some()
+}
+
+test "history codec exact bounds round-trip under line and file caps" {
+    let state = history_state_new()
+    let big_url = std.text.with_capacity(2050)
+    big_url.push("https://example.com/")
+    big_url.push(std.text.repeat("u", 2028))
+    let exact = Candidate {
+        provider: .Web,
+        id: std.text.repeat("i", 256),
+        title: std.text.repeat("t", 512),
+        subtitle: std.text.repeat("s", 512),
+        category: std.text.repeat("c", 64),
+        aliases: [std.text.repeat("a", 128), "short"],
+        icon: .Symbol { name: std.text.repeat("n", 512) },
+        actions: [
+            CandidateAction {
+                id: std.text.repeat("d", 64),
+                label: std.text.repeat("l", 64),
+                shortcut: std.text.repeat("k", 64),
+                target: .Url { url: big_url.clone() },
+            },
+        ],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, exact, 1)
+    let text = history_serialize(state)
+    let line_len = text.trim().len()
+    assert line_len <= HISTORY_MAX_LINE_BYTES
+    let parsed = history_parse(text)
+    assert history_state_len(parsed) == 1
+    assert history_serialize(parsed) == text
+
+    let many = history_state_new()
+    let i: u64 = 0
+    while i < 256 {
+        let id = std.text.with_capacity(12)
+        id.push("row:")
+        std.text.push_u64(mut id, i)
+        assert history_state_record_use(mut many, hcodec_url_candidate(id, "Row", "https://example.com/x"), 100 + i)
+        i += 1
+    }
+    let many_text = history_serialize(many)
+    assert many_text.len() <= HISTORY_MAX_FILE_BYTES
+    assert history_state_len(history_parse(many_text)) == 256
+    let e = history_state_lookup(many, .Web, "row:0")
+    assert e.is_some()
+    let rendered = hcodec_entry_text(many, .Web, "row:0")
+    assert rendered.len() > 0
+}
+
+test "history codec worst-case bounded entries stay under line and file caps" {
+    let state = history_state_new()
+    let spaces512 = std.text.repeat(" ", 512)
+    let spaces256 = std.text.repeat(" ", 250)
+    let spaces2048 = std.text.repeat(" ", 2048)
+    let i: u64 = 0
+    while i < 256 {
+        let id = std.text.with_capacity(256)
+        id.push(spaces256)
+        std.text.push_u64(mut id, i)
+        let alias_spaces = std.text.repeat(" ", 128)
+        let c = Candidate {
+            provider: .Web,
+            id,
+            title: spaces512.clone(),
+            subtitle: spaces512.clone(),
+            category: std.text.repeat(" ", 64),
+            aliases: [alias_spaces.clone(), alias_spaces.clone(), alias_spaces.clone(), alias_spaces.clone(), alias_spaces.clone(), alias_spaces.clone(), alias_spaces.clone(), alias_spaces],
+            icon: .Symbol { name: spaces512.clone() },
+            actions: [
+                CandidateAction {
+                    id: std.text.repeat(" ", 64),
+                    label: std.text.repeat(" ", 64),
+                    shortcut: std.text.repeat(" ", 64),
+                    target: .Url { url: spaces2048.clone() },
+                },
+            ],
+            default_action: 0,
+        }
+        assert history_state_record_use(mut state, c, i)
+        i += 1
+    }
+    assert history_state_len(state) == 256
+    let text = history_serialize(state)
+    assert text.len() <= HISTORY_MAX_FILE_BYTES
+    let parsed = history_parse(text)
+    assert history_state_len(parsed) == 256
+    assert history_serialize(parsed) == text
+}

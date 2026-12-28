@@ -1,0 +1,374 @@
+namespace bloodtoys
+
+// History and frecency state: bounded launch history, the `!!` History provider
+// and the frecency index derived from the same entries. Pure: no IO, no Win32,
+// no hidden wall clock (every record/query takes an injected unix timestamp).
+//
+// History rows are snapshots that keep the original candidate's provider, id,
+// title, subtitle, icon, category, aliases and default action. Preserving the
+// origin makes a `!!` row re-run through the same action target, resolve to the
+// same frecency key `provider:id` in rank, and increment the same entry when a
+// history row is launched again. Routing still uses ProviderId.History (`!!`),
+// `is_global = false`, so global queries never duplicate original rows.
+
+priv const HISTORY_WEIGHT: i64 = 80
+priv const HISTORY_MAX_ENTRIES: u64 = 256
+priv const HISTORY_MAX_ALIASES: u64 = 8
+
+priv const HISTORY_MAX_ID_BYTES: u64 = 256
+priv const HISTORY_MAX_TITLE_BYTES: u64 = 512
+priv const HISTORY_MAX_SUBTITLE_BYTES: u64 = 512
+priv const HISTORY_MAX_CATEGORY_BYTES: u64 = 64
+priv const HISTORY_MAX_ALIAS_BYTES: u64 = 128
+priv const HISTORY_MAX_ACTION_FIELD_BYTES: u64 = 64
+priv const HISTORY_MAX_ICON_BYTES: u64 = 512
+priv const HISTORY_MAX_TARGET_BYTES: u64 = 2048
+
+priv const HISTORY_FILE_VERSION: str = "v1"
+priv const HISTORY_MAX_LINE_BYTES: u64 = 24_576
+priv const HISTORY_MAX_FILE_BYTES: u64 = 8_388_608
+
+/// One launched item in history. `provider`/`id` are the original candidate's
+/// identity (its frecency key is `frecency_key(provider, id)`); the remaining
+/// fields are the snapshot needed to render and re-run the row from `!!` after
+/// a restart. `action` is the snapshotted default action.
+@derive(Eq, Show)
+priv struct HistoryEntry {
+    pub provider: ProviderId
+    pub id: str
+    pub title: str
+    pub subtitle: str
+    pub category: str
+    pub icon: IconRef
+    pub aliases: Vec<str>
+    pub action: CandidateAction
+    pub uses: u64 = 1
+    pub last_used_unix: u64 = 0
+}
+
+/// Bounded in-memory history keyed by `(provider, id)`. This is the single
+/// source of truth for persisted launch history and the ranking frecency index.
+priv struct HistoryState {
+    pub entries: Vec<HistoryEntry>
+}
+
+priv fn history_state_new() -> HistoryState {
+    HistoryState { entries: Vec.new<HistoryEntry>() }
+}
+
+priv fn history_state_len(state: HistoryState) -> u64 {
+    state.entries.len()
+}
+
+priv fn history_state_is_empty(state: HistoryState) -> bool {
+    state.entries.len() == 0
+}
+
+priv fn history_state_entries(state: HistoryState) -> [HistoryEntry] {
+    state.entries.view_of()
+}
+
+priv fn history_state_lookup(state: HistoryState, provider: ProviderId, id: str) -> Option<HistoryEntry> {
+    for e in state.entries {
+        if e.provider == provider && e.id == id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Providers whose launches may be recorded. Shell commands are never persisted
+/// or replayed (spec §5: shell only after an explicit `>` prefix); calculator
+/// results are ephemeral copy actions; history snapshots keep their origin
+/// provider, so `.History` is never a stored origin.
+priv fn history_provider_allowed(provider: ProviderId) -> bool {
+    match provider {
+        .Shell => false,
+        .Calculator => false,
+        .History => false,
+        _ => true,
+    }
+}
+
+/// Strings persisted by the codec must survive its percent-decoder: no NUL
+/// bytes (rejected by the decoder) and valid UTF-8. Keeps record/serialize and
+/// parse from disagreeing on what an entry is.
+priv fn history_text_clean(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return false
+        }
+        i += 1
+    }
+    if std.text.is_ascii(s) {
+        return true
+    }
+    let bytes = std.bytes.of_str(s)
+    std.bytes.is_valid_utf8(bytes.view_of())
+}
+
+priv fn history_icon_within(icon: IconRef) -> bool {
+    match icon {
+        .None => true,
+        .Symbol { name } => name.len() <= HISTORY_MAX_ICON_BYTES && history_text_clean(name),
+        .App { path } => path.len() <= HISTORY_MAX_ICON_BYTES && history_text_clean(path),
+        .File { path } => path.len() <= HISTORY_MAX_ICON_BYTES && history_text_clean(path),
+    }
+}
+
+priv fn history_target_within(target: ActionTarget) -> bool {
+    match target {
+        .None => true,
+        .Url { url } => url.len() <= HISTORY_MAX_TARGET_BYTES && history_text_clean(url),
+        .Shell { .. } => false,
+        .System { command } => match command {
+            .SettingsPage { uri } => uri.len() <= HISTORY_MAX_TARGET_BYTES && history_text_clean(uri),
+            _ => true,
+        },
+    }
+}
+
+priv fn history_candidate_recordable(c: Candidate) -> bool {
+    if !history_provider_allowed(c.provider) {
+        return false
+    }
+    if c.id.len() == 0 || c.id.len() > HISTORY_MAX_ID_BYTES || !history_text_clean(c.id) {
+        return false
+    }
+    if c.title.len() == 0 || c.title.len() > HISTORY_MAX_TITLE_BYTES || !history_text_clean(c.title) {
+        return false
+    }
+    if c.subtitle.len() > HISTORY_MAX_SUBTITLE_BYTES || !history_text_clean(c.subtitle) {
+        return false
+    }
+    if c.category.len() > HISTORY_MAX_CATEGORY_BYTES || !history_text_clean(c.category) {
+        return false
+    }
+    for a in c.aliases {
+        if !history_text_clean(a) {
+            return false
+        }
+    }
+    if !history_icon_within(c.icon) {
+        return false
+    }
+    if c.actions.len() == 0 || c.default_action >= c.actions.len() {
+        return false
+    }
+    let action = c.actions[c.default_action]
+    if action.id.len() > HISTORY_MAX_ACTION_FIELD_BYTES || !history_text_clean(action.id) {
+        return false
+    }
+    if action.label.len() > HISTORY_MAX_ACTION_FIELD_BYTES || !history_text_clean(action.label) {
+        return false
+    }
+    if action.shortcut.len() > HISTORY_MAX_ACTION_FIELD_BYTES || !history_text_clean(action.shortcut) {
+        return false
+    }
+    if !history_target_within(action.target) {
+        return false
+    }
+    true
+}
+
+priv fn history_entry_from_candidate(c: Candidate, now_unix: u64, uses: u64) -> HistoryEntry {
+    let action = c.actions[c.default_action]
+    let aliases: Vec<str> = Vec.with_capacity<str>(HISTORY_MAX_ALIASES)
+    for a in c.aliases {
+        if aliases.len() < HISTORY_MAX_ALIASES && a.len() > 0 && a.len() <= HISTORY_MAX_ALIAS_BYTES {
+            aliases.push(a.clone())
+        }
+    }
+    HistoryEntry {
+        provider: c.provider,
+        id: c.id.clone(),
+        title: c.title.clone(),
+        subtitle: c.subtitle.clone(),
+        category: c.category.clone(),
+        icon: c.icon.clone(),
+        aliases,
+        action: CandidateAction {
+            id: action.id.clone(),
+            label: action.label.clone(),
+            shortcut: action.shortcut.clone(),
+            target: action.target.clone(),
+        },
+        uses,
+        last_used_unix: now_unix,
+    }
+}
+
+/// True when `a` should be evicted before `b`: oldest `last_used_unix`, then
+/// fewest `uses`, then frecency key string ascending (deterministic).
+priv fn history_entry_evicts_before(a: HistoryEntry, b: HistoryEntry) -> bool {
+    if a.last_used_unix != b.last_used_unix {
+        return a.last_used_unix < b.last_used_unix
+    }
+    if a.uses != b.uses {
+        return a.uses < b.uses
+    }
+    let ka = frecency_key(a.provider, a.id)
+    let kb = frecency_key(b.provider, b.id)
+    match std.text.cmp(ka, kb) {
+        .Less => true,
+        _ => false,
+    }
+}
+
+priv fn history_evict_one(mut state: HistoryState) {
+    if state.entries.len() == 0 {
+        return
+    }
+    let victim: u64 = 0
+    let i: u64 = 1
+    while i < state.entries.len() {
+        if history_entry_evicts_before(state.entries[i], state.entries[victim]) {
+            victim = i
+        }
+        i += 1
+    }
+    let kept: Vec<HistoryEntry> = Vec.with_capacity<HistoryEntry>(state.entries.len() - 1)
+    let j: u64 = 0
+    while j < state.entries.len() {
+        if j != victim {
+            kept.push(state.entries[j].clone())
+        }
+        j += 1
+    }
+    state.entries = kept
+}
+
+/// Records one launch of `candidate` at `now_unix`. Non-recordable providers or
+/// malformed candidates leave the state unchanged and return false.
+priv fn history_state_record_use(mut state: HistoryState, c: Candidate, now_unix: u64) -> bool {
+    if !history_candidate_recordable(c) {
+        return false
+    }
+    let i: u64 = 0
+    while i < state.entries.len() {
+        if state.entries[i].provider == c.provider && state.entries[i].id == c.id {
+            let next_uses = state.entries[i].uses.saturating_add(1)
+            let updated = history_entry_from_candidate(c, now_unix, next_uses)
+            state.entries[i] = updated
+            return true
+        }
+        i += 1
+    }
+    if state.entries.len() >= HISTORY_MAX_ENTRIES {
+        history_evict_one(mut state)
+    }
+    let entry = history_entry_from_candidate(c, now_unix, 1)
+    state.entries.push(entry)
+    true
+}
+
+priv fn history_state_remove(mut state: HistoryState, provider: ProviderId, id: str) -> bool {
+    let kept: Vec<HistoryEntry> = Vec.with_capacity<HistoryEntry>(state.entries.len())
+    let removed = false
+    let i: u64 = 0
+    while i < state.entries.len() {
+        let e = state.entries[i]
+        if e.provider == provider && e.id == id {
+            removed = true
+        } else {
+            kept.push(e.clone())
+        }
+        i += 1
+    }
+    state.entries = kept
+    removed
+}
+
+priv fn history_state_clear(mut state: HistoryState) {
+    state.entries.clear()
+}
+
+/// Derives the ranking frecency index from history entries (the single source
+/// of truth): one `provider:id` entry per history item.
+priv fn history_state_frecency(state: HistoryState) -> FrecencyIndex {
+    let f = frecency_index_new()
+    for e in state.entries {
+        frecency_index_set(
+            mut f,
+            frecency_key(e.provider, e.id),
+            FrecencyEntry { uses: e.uses, last_used_unix: e.last_used_unix },
+        )
+    }
+    f
+}
+
+/// Snapshot candidate for a history entry: origin provider/id + one default
+/// action carrying the stored target.
+priv fn history_entry_candidate(e: HistoryEntry) -> Candidate {
+    let aliases: Vec<str> = Vec.with_capacity<str>(e.aliases.len())
+    for a in e.aliases {
+        aliases.push(a.clone())
+    }
+    let actions: Vec<CandidateAction> = [e.action.clone()]
+    Candidate {
+        provider: e.provider,
+        id: e.id.clone(),
+        title: e.title.clone(),
+        subtitle: e.subtitle.clone(),
+        aliases,
+        icon: e.icon.clone(),
+        category: e.category.clone(),
+        actions,
+        default_action: 0,
+    }
+}
+
+/// `!!` History provider. Snapshots keep the origin provider/id so frecency and
+/// action execution match the original candidate; `is_global` is false so only
+/// `!!` direct queries and the empty-query defaults view expose history rows.
+/// This is an immutable snapshot: rebuild it with `history_provider(state)` after
+/// recording/removing/clearing history. Entries are normalized once into a
+/// prepared batch at construction; defaults/search then reuse task 06's
+/// allocation-free scoring kernel and bounded top-N ranking, returning at most
+/// `ctx.max_results` rows (equivalent to ranking every entry and truncating).
+priv struct HistoryProvider {
+    batch: PreparedBatch,
+}
+
+priv fn history_provider(state: HistoryState) -> HistoryProvider {
+    let candidates: Vec<Candidate> = Vec.with_capacity<Candidate>(state.entries.len())
+    for e in state.entries {
+        // Defense in depth: even a hand-built state cannot surface a shell row.
+        if history_entry_encodable(e) {
+            candidates.push(history_entry_candidate(e))
+        }
+    }
+    let batch = prepared_batch_new(.History, false, HISTORY_WEIGHT, 0, move candidates)
+    HistoryProvider { batch }
+}
+
+impl Provider for HistoryProvider {
+    fn id(p: HistoryProvider) -> ProviderId {
+        .History
+    }
+    fn prefix(p: HistoryProvider) -> Option<str> {
+        .Some("!!")
+    }
+    fn is_global(p: HistoryProvider) -> bool {
+        false
+    }
+    fn weight(p: HistoryProvider) -> i64 {
+        HISTORY_WEIGHT
+    }
+    fn defaults(p: HistoryProvider, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        if p.batch.entries.len() == 0 || ctx.max_results == 0 {
+            return none
+        }
+        rank_prepared(p.batch.entries, "", ctx)
+    }
+    fn search(p: HistoryProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        if !direct || p.batch.entries.len() == 0 || ctx.max_results == 0 {
+            return none
+        }
+        let qnorm = normalize_text(text.trim())
+        rank_prepared(p.batch.entries, qnorm, ctx)
+    }
+}

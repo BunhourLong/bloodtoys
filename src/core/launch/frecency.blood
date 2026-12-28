@@ -55,7 +55,8 @@ priv fn frecency_key(provider: ProviderId, id: str) -> str {
     key
 }
 
-/// In-memory frecency table. Persistence belongs to the history/frecency task.
+/// In-memory frecency table. Persistence and the history/frecency integration
+/// live in history.blood (HistoryState) and src/platform/history_file.blood.
 priv struct FrecencyIndex {
     entries: Map<str, FrecencyEntry>
 }

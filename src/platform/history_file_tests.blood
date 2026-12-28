@@ -1,0 +1,219 @@
+namespace bloodtoys
+
+fn hfile_web_state(q: str, now: u64) -> HistoryState {
+    let state = history_state_new()
+    let c = Candidate {
+        provider: .Web,
+        id: "search:$q",
+        title: "Search the web for “$q”",
+        subtitle: "Default browser · Web search",
+        aliases: [q.clone()],
+        icon: .Symbol { name: "globe" },
+        category: "Web",
+        actions: [
+            CandidateAction {
+                id: "search",
+                label: "Search",
+                shortcut: "Enter",
+                target: .Url { url: "https://www.google.com/search?q=$q" },
+            },
+        ],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, c, now)
+    state
+}
+
+fn hfile_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn hfile_write_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn hfile_make_dir(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn hfile_env_one(k: str, v: str) -> std.sys.EnvMap {
+    let m = std.sys.EnvMap.empty()
+    let out: std.sys.EnvMap = try {
+        std.sys.EnvMap.set(move m, k, v)?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty(),
+    }
+    out
+}
+
+test "history path selection follows the documented state layout" {
+    assert history_path_from(.Some("custom/history"), .Some("/lad"), .Some("/tmp"), .Some("/home/u"), true) == "custom/history"
+    assert history_path_from(.Some("custom/history"), .None, .None, .None, false) == "custom/history"
+    assert history_path_from(.None, .Some("C:/Users/u/AppData/Local"), .Some("/tmp"), .Some("/home/u"), true) == "C:/Users/u/AppData/Local/BloodToys/history"
+    assert history_path_from(.None, .None, .Some("/tmp"), .Some("/home/u"), true) == "BloodToys/history"
+    assert history_path_from(.None, .Some("/lad"), .Some("/tmp"), .Some("/home/u"), false) == "/tmp/bloodtoys/history"
+    assert history_path_from(.None, .None, .None, .Some("/home/u"), false) == "/home/u/.bloodtoys/history"
+    assert history_path_from(.None, .None, .None, .None, false) == "bloodtoys/history"
+}
+
+test "default history path reads the environment" {
+    let windows = std.os.target() is .Windows
+    let fallback = if windows { "BloodToys/history" } else { "bloodtoys/history" }
+    provide { std.sys.Env.Empty } {
+        assert default_history_path() == fallback
+    }
+    let m = hfile_env_one("BLOODTOYS_HISTORY_FILE", "custom/history")
+    provide { std.sys.Env.Fixed(move m) } {
+        assert default_history_path() == "custom/history"
+    }
+}
+
+test "history file MemFs save and load round-trip creates parents and overwrites" {
+    provide { std.sys.MemFs } {
+        let state = hfile_web_state("cats", 1_000)
+        let path = "state/BloodToys/history"
+        assert history_save_file(path, state)
+        assert history_read_text(path).starts_with("v1\t")
+        let loaded = history_load_file(path)
+        assert history_state_len(loaded) == 1
+        match history_state_lookup(loaded, .Web, "search:cats") {
+            .Some(e) => {
+                assert e.title == "Search the web for “cats”"
+                assert e.uses == 1
+                assert e.last_used_unix == 1_000
+                assert e.action.target is .Url { url: "https://www.google.com/search?q=cats" }
+            }
+            .None => assert false,
+        }
+
+        let state2 = hfile_web_state("dogs", 2_000)
+        assert history_save_file(path, state2)
+        let loaded2 = history_load_file(path)
+        assert history_state_len(loaded2) == 1
+        assert history_state_lookup(loaded2, .Web, "search:dogs").is_some()
+        assert history_state_lookup(loaded2, .Web, "search:cats").is_none()
+    }
+}
+
+test "history file MemFs missing, corrupt, non-UTF-8 and oversized inputs are handled" {
+    provide { std.sys.MemFs } {
+        assert history_state_is_empty(history_load_file("missing/history"))
+        assert history_read_text("missing/history") == ""
+
+        let path = "state/history"
+        let state = hfile_web_state("cats", 1_000)
+        assert history_save_file(path, state)
+        let valid_line = history_serialize(state)
+        assert hfile_write_text(path, "${valid_line}garbage line\n")
+        let partial = history_load_file(path)
+        assert history_state_len(partial) == 1
+        assert history_state_lookup(partial, .Web, "search:cats").is_some()
+
+        let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8, 0x41u8]
+        assert hfile_write_bytes("bad/history", bad_bytes)
+        assert history_read_text("bad/history") == ""
+        assert history_state_is_empty(history_load_file("bad/history"))
+
+        let huge = std.text.repeat("a", HISTORY_MAX_FILE_BYTES + 1)
+        assert hfile_write_text("huge/history", huge)
+        assert history_read_text("huge/history") == ""
+        assert history_state_is_empty(history_load_file("huge/history"))
+    }
+}
+
+test "history file save failure returns false without clobbering" {
+    provide { std.sys.MemFs } {
+        assert hfile_write_text("blocker", "keep me")
+        assert !history_save_file("blocker/sub/history", hfile_web_state("cats", 1_000))
+        assert history_read_text("blocker") == "keep me"
+    }
+}
+
+test "history file real TempDir end-to-end save, reload and corrupt recovery" {
+    provide { std.sys.Host } {
+        let t = try {
+            std.r#test.TempDir.with_prefix("bloodtoys-history")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let path = "${t.path()}/state/BloodToys/history"
+        let state = hfile_web_state("weather", 1_700_000_000)
+        assert history_save_file(path, state)
+        assert history_read_text(path).starts_with("v1\t")
+
+        // Reloading through a fresh state behaves like a process restart.
+        let loaded = history_load_file(path)
+        assert history_state_len(loaded) == 1
+        match history_state_lookup(loaded, .Web, "search:weather") {
+            .Some(e) => {
+                assert e.title == "Search the web for “weather”"
+                assert e.uses == 1
+                assert e.last_used_unix == 1_700_000_000
+            }
+            .None => assert false,
+        }
+
+        let state2 = hfile_web_state("cats", 1_700_000_100)
+        assert history_save_file(path, state2)
+        let loaded2 = history_load_file(path)
+        assert history_state_len(loaded2) == 1
+        assert history_state_lookup(loaded2, .Web, "search:cats").is_some()
+
+        let valid_line = history_serialize(state2)
+        assert hfile_write_text(path, "${valid_line}not a history line\n")
+        let recovered = history_load_file(path)
+        assert history_state_len(recovered) == 1
+        assert history_state_lookup(recovered, .Web, "search:cats").is_some()
+
+        // Saving onto an existing directory fails cleanly.
+        let dir_path = "${t.path()}/state/BloodToys/as-dir"
+        assert hfile_make_dir(dir_path)
+        assert !history_save_file(dir_path, state2)
+        assert history_state_is_empty(history_load_file(dir_path))
+
+        t.close_quiet()
+    }
+}

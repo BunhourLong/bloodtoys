@@ -3,8 +3,8 @@
 The full `--bench` suite, the reference-machine record block, the first baseline table and the
 PowerToys Run comparison procedure belong to task 03 (blocked on task 02's Windows checkpoint).
 This file currently carries the task 06 launcher-core section, the task 07 calculator-provider
-section, and the task 10 quick-commands-provider section. Task 03 will add the remaining sections
-and the Windows `BloodToys.exe --bench` numbers.
+section, the task 10 quick-commands-provider section, and the task 12 history/frecency section.
+Task 03 will add the remaining sections and the Windows `BloodToys.exe --bench` numbers.
 
 ## Launcher core (task 06)
 
@@ -215,3 +215,67 @@ below, so it does not move the P4 budget.
   bloodtoys.launchbench.main -- --iterations 2000`: p99 0.240–0.272 ms across `f`, `fi`, `fire`,
   `firef`, `zzzz`, all PASS against P4's 33 ms p99 gate. `CommandsProvider` adds ≤ ~1.1 µs and
   0 allocations to a global miss.
+
+## History and frecency (task 12)
+
+Bounded launch history and ranking frecency live in `src/core/launch/history.blood` with the
+pure file codec in `history_codec.blood`; `src/platform/history_file.blood` owns path selection
+(`%LOCALAPPDATA%\BloodToys\history` on Windows, `BLOODTOYS_HISTORY_FILE` override) and atomic file
+IO. Each `HistoryEntry` stores the original candidate snapshot keyed by `provider:id`
+(`uses`, `last_used_unix`, title/subtitle/category/icon/aliases/default action) and is the single
+source of truth for both `!!` rows and `Context.frecency` (`history_state_frecency`). Shell
+commands and calculator results are never recorded; shell targets have no file encoding. At most
+256 entries are kept (least-recently-used eviction: oldest `last_used_unix`, then fewest `uses`,
+then key ascending). `HistoryProvider` keeps origin provider/id/actions so `!!` rows re-run the
+original action and re-launching one increments the same frecency entry; it normalizes entries once
+into a task 06 `PreparedBatch` at construction and uses `rank_prepared` for defaults/search, so
+the `!!` hot path gets the allocation-free scoring kernel and bounded top-N ranking.
+
+The file is a versioned line-oriented percent-encoded text format (`v1`, 14 tab-separated fields);
+malformed lines are skipped individually, input is bounded to 24 KiB per line and 8 MiB per file,
+duplicate keys keep the last valid line, and output is canonical (sorted by frecency key). Saves
+use `std.sys.Fs.write_atomic` after creating parent directories; reads use
+`read_regular_bounded`. No IO runs on the show or keystroke path: task 13 loads at startup and
+saves on a worker after a launch/clear event (R1/R2/R5).
+
+### How to run
+
+```sh
+blood bench -k history
+blood bench -k history --json
+```
+
+### Measured numbers (2026-12-29)
+
+Machine: Apple M5, 16 GB RAM, macOS 26.6.2 (arm64), Blood 0.0.25. `blood bench` builds `-O3`.
+Six benchmarks run against a 64-entry state built before the timed loop; allocation counts and
+heap bytes are from `blood bench -k history --json`.
+
+| Benchmark | median | p95 | allocs/iter | heap bytes/iter |
+|---|---|---|---|---|
+| `bench_history_defaults` (empty-view rows, 64 entries) | 960.7 ns | 1,229.6 ns | 18 | 3,088 B |
+| `bench_history_search_hit` (`!! fire` on 64 entries) | 6.63 µs | 7.03 µs | 4 | 568 B |
+| `bench_history_search_miss` (`!! zzzz` on 64 entries) | 5.76 µs | 5.98 µs | 1 | 200 B |
+| `bench_history_record_use` (existing entry update) | 48.9 ns | 52.2 ns | 1 | 200 B |
+| `bench_history_serialize` (64 entries) | 33.1 µs | 34.0 µs | 1,921 | 152,200 B |
+| `bench_history_parse` (64-entry canonical text) | 25.4 µs | 26.1 µs | 1,366 | 193,856 B |
+
+Run-to-run noise on the shared machine is ~10–20%. Serialize/parse are persistence paths (worker
+thread, not on show/keystroke); the first version of `HistoryProvider` normalized every entry on
+each `!!` search/defaults call (33 allocs / 15.5 KB per search miss, 161 allocs / 49.7 KB per
+64-entry defaults); switching to a pre-normalized `PreparedBatch` + `rank_prepared` cut that to
+0–1 allocs / ≤ 200 B on a miss and 18 allocs / 3 KB for defaults, and 2.5–3× faster.
+
+### Budget check
+
+- **R1/R2** — pure core has no IO/clock; file read/save are explicit platform calls (task 13 calls
+  them at startup / after launch on a worker); no timers or periodic writes in this task.
+- **R5** — `!!` search miss is 1 allocation (200 B) and defaults returns only top-N rows
+  (18 allocs / 3 KB for 8 rows); the scoring kernel remains task 06's zero-allocation probe.
+  `history_state_record_use` is 49 ns with 1 tiny allocation on an existing entry.
+- **R8** — numbers recorded here and in `plan/tasks/12-history-frecency.md` Notes.
+- **P4 (no regression)** — `blood bench -k launch` after task 12: medians 191.3–248.1 µs, p95
+  192.2–292.8 µs (task 10: 217.7–232.3 µs median, 220.7–326.9 µs p95 — same query path, shared
+  machine noise). `blood run --release bloodtoys.launchbench.main -- --iterations 2000`: p99
+  0.266–0.278 ms across `f`, `fi`, `fire`, `firef`, `zzzz`, all PASS against P4's 33 ms p99 gate.
+  No rank/score/provider hot-path code changed in this task.

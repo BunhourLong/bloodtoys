@@ -1,0 +1,977 @@
+namespace bloodtoys
+
+fn hist_web_candidate(q: str) -> Candidate {
+    let url = "https://www.google.com/search?q=$q"
+    Candidate {
+        provider: .Web,
+        id: "search:$q",
+        title: "Search the web for “$q”",
+        subtitle: "Default browser · Web search",
+        aliases: [q.clone()],
+        icon: .Symbol { name: "globe" },
+        category: "Web",
+        actions: [
+            CandidateAction {
+                id: "search",
+                label: "Search",
+                shortcut: "Enter",
+                target: .Url { url: url },
+            },
+        ],
+        default_action: 0,
+    }
+}
+
+fn hist_app_candidate(id: str, title: str) -> Candidate {
+    Candidate {
+        provider: .Apps,
+        id: id.clone(),
+        title: title.clone(),
+        subtitle: "Application",
+        aliases: ["$id.exe"],
+        icon: .Symbol { name: "app" },
+        category: "Apps",
+        actions: [CandidateAction { id: "open", label: "Open", shortcut: "Enter" }],
+        default_action: 0,
+    }
+}
+
+fn hist_cmd_candidate() -> Candidate {
+    Candidate {
+        provider: .Commands,
+        id: "cmd:lock",
+        title: "Lock computer",
+        subtitle: "Windows · System command",
+        aliases: ["lock", "lock computer", "workstation"],
+        icon: .Symbol { name: "lock" },
+        category: "System",
+        actions: [
+            CandidateAction {
+                id: "run",
+                label: "Run",
+                shortcut: "Enter",
+                target: .System { command: .Lock },
+            },
+        ],
+        default_action: 0,
+    }
+}
+
+fn hist_shell_candidate() -> Candidate {
+    Candidate {
+        provider: .Shell,
+        id: "run:ipconfig",
+        title: "ipconfig",
+        subtitle: "PowerShell · Shell command",
+        aliases: [],
+        icon: .Symbol { name: "square-terminal" },
+        category: "Command",
+        actions: [
+            CandidateAction {
+                id: "run",
+                label: "Run",
+                shortcut: "Enter",
+                target: .Shell { command: "ipconfig" },
+            },
+        ],
+        default_action: 0,
+    }
+}
+
+fn hist_calc_candidate() -> Candidate {
+    Candidate {
+        provider: .Calculator,
+        id: "expr:2+2",
+        title: "4",
+        subtitle: "2+2",
+        aliases: ["2+2"],
+        icon: .Symbol { name: "calculator" },
+        category: "Calculator",
+        actions: [CandidateAction { id: "copy", label: "Copy", shortcut: "Enter" }],
+        default_action: 0,
+    }
+}
+
+fn hist_lookup(state: HistoryState, provider: ProviderId, id: str) -> HistoryEntry {
+    match history_state_lookup(state, provider, id) {
+        .Some(e) => e,
+        .None => HistoryEntry {
+            provider: .Apps,
+            id: "missing",
+            title: "missing",
+            subtitle: "",
+            category: "",
+            icon: .None,
+            aliases: [],
+            action: CandidateAction { id: "", label: "", shortcut: "" },
+            uses: 0,
+            last_used_unix: 0,
+        },
+    }
+}
+
+fn hist_has(state: HistoryState, provider: ProviderId, id: str) -> bool {
+    history_state_lookup(state, provider, id).is_some()
+}
+
+@derive(Copy)
+struct HistApps {}
+
+impl Provider for HistApps {
+    fn id(p: HistApps) -> ProviderId {
+        .Apps
+    }
+    fn prefix(p: HistApps) -> Option<str> {
+        .None
+    }
+    fn is_global(p: HistApps) -> bool {
+        true
+    }
+    fn weight(p: HistApps) -> i64 {
+        100
+    }
+    fn defaults(p: HistApps, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        none
+    }
+    fn search(p: HistApps, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        let out: Vec<Candidate> = []
+        if text == "fire" {
+            out.push(hist_app_candidate("firefox", "Firefox"))
+            out.push(hist_app_candidate("firefox-beta", "Firefox Beta"))
+        } else if text == "firefox" {
+            out.push(hist_app_candidate("firefox", "Firefox"))
+        }
+        out
+    }
+}
+
+struct HistMixed {
+    kind: u8,
+    apps: HistApps,
+    calc: CalculatorProvider,
+    web: WebProvider,
+    uri: UriProvider,
+    shell: ShellProvider,
+    commands: CommandsProvider,
+    history: HistoryProvider,
+}
+
+impl Provider for HistMixed {
+    fn id(p: HistMixed) -> ProviderId {
+        match p.kind {
+            0u8 => p.apps.id(),
+            1u8 => p.calc.id(),
+            2u8 => p.web.id(),
+            3u8 => p.uri.id(),
+            4u8 => p.shell.id(),
+            5u8 => p.commands.id(),
+            _ => p.history.id(),
+        }
+    }
+    fn prefix(p: HistMixed) -> Option<str> {
+        match p.kind {
+            0u8 => p.apps.prefix(),
+            1u8 => p.calc.prefix(),
+            2u8 => p.web.prefix(),
+            3u8 => p.uri.prefix(),
+            4u8 => p.shell.prefix(),
+            5u8 => p.commands.prefix(),
+            _ => p.history.prefix(),
+        }
+    }
+    fn is_global(p: HistMixed) -> bool {
+        match p.kind {
+            0u8 => p.apps.is_global(),
+            1u8 => p.calc.is_global(),
+            2u8 => p.web.is_global(),
+            3u8 => p.uri.is_global(),
+            4u8 => p.shell.is_global(),
+            5u8 => p.commands.is_global(),
+            _ => p.history.is_global(),
+        }
+    }
+    fn weight(p: HistMixed) -> i64 {
+        match p.kind {
+            0u8 => p.apps.weight(),
+            1u8 => p.calc.weight(),
+            2u8 => p.web.weight(),
+            3u8 => p.uri.weight(),
+            4u8 => p.shell.weight(),
+            5u8 => p.commands.weight(),
+            _ => p.history.weight(),
+        }
+    }
+    fn defaults(p: HistMixed, ctx: Context) -> Vec<Candidate> {
+        match p.kind {
+            0u8 => p.apps.defaults(ctx),
+            1u8 => p.calc.defaults(ctx),
+            2u8 => p.web.defaults(ctx),
+            3u8 => p.uri.defaults(ctx),
+            4u8 => p.shell.defaults(ctx),
+            5u8 => p.commands.defaults(ctx),
+            _ => p.history.defaults(ctx),
+        }
+    }
+    fn search(p: HistMixed, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        match p.kind {
+            0u8 => p.apps.search(text, direct, ctx),
+            1u8 => p.calc.search(text, direct, ctx),
+            2u8 => p.web.search(text, direct, ctx),
+            3u8 => p.uri.search(text, direct, ctx),
+            4u8 => p.shell.search(text, direct, ctx),
+            5u8 => p.commands.search(text, direct, ctx),
+            _ => p.history.search(text, direct, ctx),
+        }
+    }
+}
+
+fn hist_registry_with(state: HistoryState) -> Registry<HistMixed> {
+    let ps: Vec<HistMixed> = [
+        HistMixed { kind: 0u8, apps: HistApps {}, calc: calculator_provider(), web: web_provider(), uri: uri_provider(), shell: shell_provider(), commands: commands_provider(), history: history_provider(history_state_new()) },
+        HistMixed { kind: 1u8, apps: HistApps {}, calc: calculator_provider(), web: web_provider(), uri: uri_provider(), shell: shell_provider(), commands: commands_provider(), history: history_provider(history_state_new()) },
+        HistMixed { kind: 2u8, apps: HistApps {}, calc: calculator_provider(), web: web_provider(), uri: uri_provider(), shell: shell_provider(), commands: commands_provider(), history: history_provider(history_state_new()) },
+        HistMixed { kind: 3u8, apps: HistApps {}, calc: calculator_provider(), web: web_provider(), uri: uri_provider(), shell: shell_provider(), commands: commands_provider(), history: history_provider(history_state_new()) },
+        HistMixed { kind: 4u8, apps: HistApps {}, calc: calculator_provider(), web: web_provider(), uri: uri_provider(), shell: shell_provider(), commands: commands_provider(), history: history_provider(history_state_new()) },
+        HistMixed { kind: 5u8, apps: HistApps {}, calc: calculator_provider(), web: web_provider(), uri: uri_provider(), shell: shell_provider(), commands: commands_provider(), history: history_provider(history_state_new()) },
+        HistMixed { kind: 6u8, apps: HistApps {}, calc: calculator_provider(), web: web_provider(), uri: uri_provider(), shell: shell_provider(), commands: commands_provider(), history: history_provider(state) },
+    ]
+    registry_new(move ps)
+}
+
+fn hist_registry_history_only(state: HistoryState) -> Registry<HistoryProvider> {
+    let ps: Vec<HistoryProvider> = [history_provider(state)]
+    registry_new(move ps)
+}
+
+fn hist_ctx(state: HistoryState, now_unix: u64) -> Context {
+    let ctx = context_new(now_unix)
+    ctx.frecency = history_state_frecency(state)
+    ctx
+}
+
+test "history provider metadata and empty state" {
+    let p = history_provider(history_state_new())
+    assert p.id() is .History
+    match p.prefix() {
+        .Some(v) => assert v == "!!",
+        .None => assert false,
+    }
+    assert !p.is_global()
+    assert p.weight() == 80
+    let ctx = context_new(100)
+    assert p.defaults(ctx).len() == 0
+    assert p.search("", true, ctx).len() == 0
+    assert p.search("fire", true, ctx).len() == 0
+    assert p.search("fire", false, ctx).len() == 0
+}
+
+test "history record accepts launchable candidates and rejects unsafe or ephemeral ones" {
+    let state = history_state_new()
+    let web = hist_web_candidate("cats")
+    assert history_state_record_use(mut state, web, 1_000)
+    assert history_state_len(state) == 1
+    assert history_state_lookup(state, .Web, "search:cats").is_some()
+
+    let cmd = hist_cmd_candidate()
+    assert history_state_record_use(mut state, cmd, 1_100)
+    assert history_state_len(state) == 2
+
+    let app = hist_app_candidate("firefox", "Firefox")
+    assert history_state_record_use(mut state, app, 1_200)
+    assert history_state_len(state) == 3
+
+    let shell = hist_shell_candidate()
+    assert !history_state_record_use(mut state, shell, 1_300)
+    let calc = hist_calc_candidate()
+    assert !history_state_record_use(mut state, calc, 1_300)
+    let hist_provider_candidate = Candidate {
+        provider: .History,
+        id: "x",
+        title: "x",
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, hist_provider_candidate, 1_300)
+    let shell_target_web = Candidate {
+        provider: .Web,
+        id: "search:bad",
+        title: "bad",
+        actions: [
+            CandidateAction {
+                id: "run",
+                label: "Run",
+                shortcut: "Enter",
+                target: .Shell { command: "whoami" },
+            },
+        ],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, shell_target_web, 1_300)
+    let no_actions = Candidate { provider: .Apps, id: "a", title: "A" }
+    assert !history_state_record_use(mut state, no_actions, 1_300)
+    let bad_default = Candidate {
+        provider: .Apps,
+        id: "a2",
+        title: "A2",
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 1,
+    }
+    assert !history_state_record_use(mut state, bad_default, 1_300)
+    let empty_id = Candidate {
+        provider: .Apps,
+        id: "",
+        title: "A3",
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, empty_id, 1_300)
+    let empty_title = Candidate {
+        provider: .Apps,
+        id: "a4",
+        title: "",
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, empty_title, 1_300)
+    assert history_state_len(state) == 3
+    assert !hist_has(state, .Shell, "run:ipconfig")
+    assert !hist_has(state, .Calculator, "expr:2+2")
+    assert !hist_has(state, .History, "x")
+}
+
+test "history record increments uses, updates timestamp and refreshes the snapshot" {
+    let state = history_state_new()
+    let first = hist_app_candidate("firefox", "Firefox")
+    assert history_state_record_use(mut state, first, 1_000)
+    let updated = hist_app_candidate("firefox", "Firefox Nightly")
+    assert history_state_record_use(mut state, updated, 2_000)
+    assert history_state_len(state) == 1
+    let e = hist_lookup(state, .Apps, "firefox")
+    assert e.uses == 2
+    assert e.last_used_unix == 2_000
+    assert e.title == "Firefox Nightly"
+    assert e.subtitle == "Application"
+    assert e.aliases.len() == 1
+    assert e.aliases[0] == "firefox.exe"
+    assert e.action.id == "open"
+    assert e.action.label == "Open"
+    assert e.action.shortcut == "Enter"
+
+    let huge = HistoryEntry {
+        provider: .Apps,
+        id: "saturate",
+        title: "Saturate",
+        subtitle: "",
+        category: "Apps",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction { id: "open", label: "Open" },
+        uses: 18_446_744_073_709_551_615,
+        last_used_unix: 1,
+    }
+    state.entries.push(huge)
+    let c = hist_app_candidate("saturate", "Saturate")
+    assert history_state_record_use(mut state, c, 5_000)
+    let sat = hist_lookup(state, .Apps, "saturate")
+    assert sat.uses == 18_446_744_073_709_551_615
+    assert sat.last_used_unix == 5_000
+}
+
+test "history record filters aliases and enforces field bounds" {
+    let state = history_state_new()
+    let many = Candidate {
+        provider: .Apps,
+        id: "many",
+        title: "Many",
+        aliases: ["", "a", "b", "c", "d", "e", "f", "g", "h", "i"],
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, many, 100)
+    let e = hist_lookup(state, .Apps, "many")
+    assert e.aliases.len() == 8
+    assert e.aliases[0] == "a"
+    assert e.aliases[7] == "h"
+
+    let long_alias = std.text.repeat("x", 129)
+    let c2 = Candidate {
+        provider: .Apps,
+        id: "long-alias",
+        title: "Long Alias",
+        aliases: [long_alias, "ok"],
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, c2, 100)
+    let e2 = hist_lookup(state, .Apps, "long-alias")
+    assert e2.aliases.len() == 1
+    assert e2.aliases[0] == "ok"
+
+    let long_id = std.text.repeat("i", 257)
+    let c3 = Candidate {
+        provider: .Apps,
+        id: long_id,
+        title: "Long Id",
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, c3, 100)
+    let long_title = std.text.repeat("t", 513)
+    let c4 = Candidate {
+        provider: .Apps,
+        id: "long-title",
+        title: long_title,
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, c4, 100)
+    let long_subtitle = Candidate {
+        provider: .Apps,
+        id: "long-subtitle",
+        title: "Sub",
+        subtitle: std.text.repeat("s", 513),
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, long_subtitle, 100)
+    let long_category = Candidate {
+        provider: .Apps,
+        id: "long-category",
+        title: "Cat",
+        category: std.text.repeat("c", 65),
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, long_category, 100)
+    let long_action = Candidate {
+        provider: .Apps,
+        id: "long-action",
+        title: "Act",
+        actions: [CandidateAction { id: "open", label: std.text.repeat("l", 65) }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, long_action, 100)
+    let long_icon = Candidate {
+        provider: .Apps,
+        id: "long-icon",
+        title: "Icon",
+        icon: .Symbol { name: std.text.repeat("n", 513) },
+        actions: [CandidateAction { id: "open", label: "Open" }],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, long_icon, 100)
+    let big_url = std.text.with_capacity(2060)
+    big_url.push("https://example.com/")
+    big_url.push(std.text.repeat("u", 2048))
+    let long_url = Candidate {
+        provider: .Web,
+        id: "long-url",
+        title: "Long URL",
+        actions: [
+            CandidateAction {
+                id: "open",
+                label: "Open",
+                target: .Url { url: big_url.clone() },
+            },
+        ],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, long_url, 100)
+    let big_uri = std.text.with_capacity(2060)
+    big_uri.push("ms-settings:")
+    big_uri.push(std.text.repeat("q", 2048))
+    let long_settings = Candidate {
+        provider: .Commands,
+        id: "cmd:long-uri",
+        title: "Long URI",
+        actions: [
+            CandidateAction {
+                id: "run",
+                label: "Open",
+                shortcut: "Enter",
+                target: .System { command: .SettingsPage { uri: big_uri.clone() } },
+            },
+        ],
+        default_action: 0,
+    }
+    assert !history_state_record_use(mut state, long_settings, 100)
+    assert history_state_len(state) == 2
+
+    // Exact bounds are accepted.
+    let exact = Candidate {
+        provider: .Web,
+        id: std.text.repeat("i", 256),
+        title: std.text.repeat("t", 512),
+        subtitle: std.text.repeat("s", 512),
+        category: std.text.repeat("c", 64),
+        aliases: [std.text.repeat("a", 128), "short"],
+        icon: .Symbol { name: std.text.repeat("n", 512) },
+        actions: [
+            CandidateAction {
+                id: std.text.repeat("d", 64),
+                label: std.text.repeat("l", 64),
+                shortcut: std.text.repeat("k", 64),
+                target: .Url { url: std.text.repeat("u", 2048) },
+            },
+        ],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, exact, 100)
+    assert history_state_len(state) == 3
+}
+
+test "history state remove, clear and lookup" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hist_app_candidate("a", "Alpha"), 100)
+    assert history_state_record_use(mut state, hist_app_candidate("b", "Beta"), 200)
+    assert history_state_is_empty(state) == false
+    assert history_state_entries(state).len() == 2
+    assert history_state_lookup(state, .Apps, "a").is_some()
+    assert history_state_remove(mut state, .Apps, "a")
+    assert !history_state_remove(mut state, .Apps, "a")
+    assert history_state_len(state) == 1
+    assert history_state_entries(state).len() == 1
+    assert history_state_lookup(state, .Apps, "a").is_none()
+    history_state_clear(mut state)
+    assert history_state_len(state) == 0
+    assert history_state_is_empty(state)
+}
+
+test "history cap evicts least recently used deterministically" {
+    let state = history_state_new()
+    let i: u64 = 0
+    while i < 256 {
+        let id = std.text.with_capacity(12)
+        id.push("app:")
+        std.text.push_u64(mut id, i)
+        assert history_state_record_use(mut state, hist_app_candidate(id, "App"), 1_000 + i)
+        i += 1
+    }
+    assert history_state_len(state) == 256
+    assert history_state_record_use(mut state, hist_app_candidate("fresh", "Fresh"), 5_000)
+    assert history_state_len(state) == 256
+    assert hist_has(state, .Apps, "app:0") == false
+    assert hist_has(state, .Apps, "app:1")
+    assert hist_has(state, .Apps, "fresh")
+
+    // Same last_used_unix: lower uses is evicted first, then key ascending.
+    let tie = history_state_new()
+    let a = HistoryEntry {
+        provider: .Apps,
+        id: "z",
+        title: "Zed",
+        subtitle: "",
+        category: "Apps",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction { id: "open", label: "Open" },
+        uses: 1,
+        last_used_unix: 500,
+    }
+    let b = HistoryEntry {
+        provider: .Apps,
+        id: "a",
+        title: "Alpha",
+        subtitle: "",
+        category: "Apps",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction { id: "open", label: "Open" },
+        uses: 1,
+        last_used_unix: 500,
+    }
+    let c = HistoryEntry {
+        provider: .Apps,
+        id: "m",
+        title: "Mike",
+        subtitle: "",
+        category: "Apps",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction { id: "open", label: "Open" },
+        uses: 2,
+        last_used_unix: 500,
+    }
+    tie.entries.push(a)
+    tie.entries.push(b)
+    tie.entries.push(c)
+    let i2: u64 = 3
+    while i2 < 256 {
+        let id = std.text.with_capacity(12)
+        id.push("fill:")
+        std.text.push_u64(mut id, i2)
+        tie.entries.push(HistoryEntry {
+            provider: .Apps,
+            id,
+            title: "Fill",
+            subtitle: "",
+            category: "Apps",
+            icon: .None,
+            aliases: [],
+            action: CandidateAction { id: "open", label: "Open" },
+            uses: 1,
+            last_used_unix: 1_000 + i2,
+        })
+        i2 += 1
+    }
+    assert history_state_len(tie) == 256
+    assert history_state_record_use(mut tie, hist_app_candidate("new", "New"), 500)
+    assert history_state_len(tie) == 256
+    assert hist_has(tie, .Apps, "a") == false
+    assert hist_has(tie, .Apps, "z")
+    assert hist_has(tie, .Apps, "m")
+    assert hist_has(tie, .Apps, "new")
+}
+
+test "history state derives the ranking frecency index as the single source of truth" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hist_app_candidate("firefox", "Firefox"), 1_000)
+    assert history_state_record_use(mut state, hist_app_candidate("firefox", "Firefox"), 1_100)
+    assert history_state_record_use(mut state, hist_cmd_candidate(), 1_200)
+    let f = history_state_frecency(state)
+    assert frecency_index_len(f) == 2
+    let app = match frecency_index_lookup(f, "apps:firefox") {
+        .Some(e) => e,
+        .None => FrecencyEntry {},
+    }
+    assert app.uses == 2
+    assert app.last_used_unix == 1_100
+    let cmd = match frecency_index_lookup(f, "commands:cmd:lock") {
+        .Some(e) => e,
+        .None => FrecencyEntry {},
+    }
+    assert cmd.uses == 1
+    assert cmd.last_used_unix == 1_200
+    assert frecency_index_boost(f, "apps:firefox", 1_200) == 2_000
+    assert frecency_index_boost(f, "commands:cmd:lock", 1_200) == 1_000
+    assert frecency_index_boost(f, "apps:missing", 1_200) == 0
+}
+
+test "history provider defaults and direct search preserve original candidates" {
+    let state = history_state_new()
+    let web = hist_web_candidate("cats")
+    assert history_state_record_use(mut state, web, 1_000)
+    let cmd = hist_cmd_candidate()
+    assert history_state_record_use(mut state, cmd, 1_100)
+    let app = hist_app_candidate("firefox", "Firefox")
+    assert history_state_record_use(mut state, app, 1_200)
+
+    let p = history_provider(state)
+    let ctx = hist_ctx(state, 1_200)
+    let defaults = p.defaults(ctx)
+    assert defaults.len() == 3
+    let empty_rows = p.search("   ", true, ctx)
+    assert empty_rows.len() == 3
+    assert p.search("cats", false, ctx).len() == 0
+
+    let fire = p.search("FIRE", true, ctx)
+    assert fire.len() == 1
+    assert fire[0].provider is .Apps
+    assert fire[0].id == "firefox"
+    assert fire[0].title == "Firefox"
+    assert fire[0].actions.len() == 1
+    assert fire[0].actions[0].id == "open"
+    assert fire[0].default_action == 0
+
+    let lock = p.search("lock", true, ctx)
+    assert lock.len() == 1
+    assert lock[0].provider is .Commands
+    assert lock[0].id == "cmd:lock"
+    assert lock[0].actions[0].target is .System { command: .Lock }
+
+    let cats = p.search("cats", true, ctx)
+    assert cats.len() == 1
+    assert cats[0].provider is .Web
+    assert cats[0].actions[0].target is .Url { url: "https://www.google.com/search?q=cats" }
+
+    let alias = p.search("firefox.exe", true, ctx)
+    assert alias.len() == 1
+    assert alias[0].id == "firefox"
+    assert p.search("zzzz", true, ctx).len() == 0
+}
+
+test "!! routes only to History and global queries never duplicate history rows" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hist_app_candidate("firefox", "Firefox"), 1_000)
+    let reg = hist_registry_with(state)
+    let ctx = hist_ctx(state, 2_000)
+
+    let direct = query(reg, "!! fire", ctx)
+    assert direct.len() == 1
+    assert direct[0].provider is .Apps
+    assert direct[0].id == "firefox"
+    assert direct[0].title == "Firefox"
+
+    let global = query(reg, "firefox", ctx)
+    assert global.len() == 1
+    assert global[0].provider is .Apps
+    assert global[0].id == "firefox"
+
+    // Apps provider matches "fire" with two rows and Commands matches
+    // "Firewall & network protection"; the history row is not global, so no
+    // third Apps row appears.
+    let fire = query(reg, "fire", ctx)
+    assert fire.len() == 3
+    assert fire[0].provider is .Apps
+    assert fire[0].id == "firefox"
+    assert fire[1].provider is .Apps
+    assert fire[1].id == "firefox-beta"
+    assert fire[2].provider is .Commands
+}
+
+test "history frecency boosts global ranking and decays with injected time" {
+    let state = history_state_new()
+    let app = hist_app_candidate("firefox-beta", "Firefox Beta")
+    assert history_state_record_use(mut state, app, 1_000)
+    assert history_state_record_use(mut state, app, 1_100)
+    let reg2 = hist_registry_with(state)
+    let fresh = query(reg2, "fire", hist_ctx(state, 1_200))
+    assert fresh.len() == 3
+    assert fresh[0].provider is .Apps
+    assert fresh[0].id == "firefox-beta"
+    assert fresh[1].provider is .Apps
+    assert fresh[1].id == "firefox"
+    assert fresh[2].provider is .Commands
+
+    let old = query(reg2, "fire", hist_ctx(state, 1_100 + 2_592_001))
+    assert old.len() == 3
+    assert old[0].provider is .Apps
+    assert old[0].id == "firefox"
+    assert old[1].provider is .Apps
+    assert old[1].id == "firefox-beta"
+    assert old[2].provider is .Commands
+}
+
+test "empty global query shows recent history rows and !! empty is ranked by frecency then title" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hist_app_candidate("slow", "Zulu"), 1_000)
+    assert history_state_record_use(mut state, hist_app_candidate("fast", "Alpha"), 1_000)
+    assert history_state_record_use(mut state, hist_app_candidate("fast", "Alpha"), 1_100)
+    let reg = hist_registry_with(state)
+    let ctx = hist_ctx(state, 1_200)
+    ctx.max_results = 8
+
+    let empty = query(reg, "", ctx)
+    assert empty.len() == 2
+    assert empty[0].id == "fast"
+    assert empty[1].id == "slow"
+
+    let bang = query(reg, "!!", ctx)
+    assert bang.len() == 2
+    assert bang[0].id == "fast"
+    assert bang[1].id == "slow"
+
+    let ws = query(reg, "   ", ctx)
+    assert ws.len() == 2
+    assert ws[0].id == "fast"
+
+    let limited = hist_ctx(state, 1_200)
+    limited.max_results = 1
+    let top1 = query(reg, "!!", limited)
+    assert top1.len() == 1
+    assert top1[0].id == "fast"
+
+    let zero = hist_ctx(state, 1_200)
+    zero.max_results = 0
+    assert query(reg, "!!", zero).len() == 0
+    assert query(reg, "", zero).len() == 0
+}
+
+test "!! empty view breaks equal-frecency ties by title case-insensitively" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hist_app_candidate("z", "Zulu"), 1_000)
+    assert history_state_record_use(mut state, hist_app_candidate("a", "alpha"), 1_000)
+    let reg = hist_registry_history_only(state)
+    let ctx = hist_ctx(state, 1_000)
+    let rows = query(reg, "!!", ctx)
+    assert rows.len() == 2
+    assert rows[0].id == "a"
+    assert rows[1].id == "z"
+    let empty = query(reg, "", ctx)
+    assert empty.len() == 2
+    assert empty[0].id == "a"
+    assert empty[1].id == "z"
+}
+
+fn hist_nul_suffix(base: str) -> str {
+    let out = std.text.with_capacity(base.len() + 1u64)
+    out.push(base)
+    std.text.push_byte(mut out, 0u8)
+    out
+}
+
+test "history rejects NUL bytes in every stored field" {
+    let state = history_state_new()
+    let nul = hist_nul_suffix("bad")
+    let c_id = hist_app_candidate("ok", "Ok")
+    c_id.id = nul.clone()
+    assert !history_state_record_use(mut state, c_id, 100)
+
+    let c_title = hist_app_candidate("ok", "Ok")
+    c_title.title = nul.clone()
+    assert !history_state_record_use(mut state, c_title, 100)
+
+    let c_sub = hist_app_candidate("ok", "Ok")
+    c_sub.subtitle = nul.clone()
+    assert !history_state_record_use(mut state, c_sub, 100)
+
+    let c_cat = hist_app_candidate("ok", "Ok")
+    c_cat.category = nul.clone()
+    assert !history_state_record_use(mut state, c_cat, 100)
+
+    let c_alias = hist_app_candidate("ok", "Ok")
+    c_alias.aliases = [nul.clone()]
+    assert !history_state_record_use(mut state, c_alias, 100)
+
+    let c_aid = hist_app_candidate("ok", "Ok")
+    c_aid.actions[0].id = nul.clone()
+    assert !history_state_record_use(mut state, c_aid, 100)
+
+    let c_alabel = hist_app_candidate("ok", "Ok")
+    c_alabel.actions[0].label = nul.clone()
+    assert !history_state_record_use(mut state, c_alabel, 100)
+
+    let c_ashort = hist_app_candidate("ok", "Ok")
+    c_ashort.actions[0].shortcut = nul.clone()
+    assert !history_state_record_use(mut state, c_ashort, 100)
+
+    let c_icon = hist_app_candidate("ok", "Ok")
+    c_icon.icon = .Symbol { name: nul.clone() }
+    assert !history_state_record_use(mut state, c_icon, 100)
+
+    let c_url = hist_web_candidate("ok")
+    c_url.actions[0].target = .Url { url: nul.clone() }
+    assert !history_state_record_use(mut state, c_url, 100)
+
+    let c_uri = hist_cmd_candidate()
+    c_uri.actions[0].target = .System { command: .SettingsPage { uri: nul.clone() } }
+    assert !history_state_record_use(mut state, c_uri, 100)
+
+    assert history_state_len(state) == 0
+    assert history_state_record_use(mut state, hist_app_candidate("ok", "Ok"), 100)
+    assert history_state_len(state) == 1
+}
+
+test "hand-built shell entry never surfaces through the History provider" {
+    let state = history_state_new()
+    state.entries.push(HistoryEntry {
+        provider: .Web,
+        id: "tampered",
+        title: "Tampered",
+        subtitle: "",
+        category: "Web",
+        icon: .None,
+        aliases: [],
+        action: CandidateAction {
+            id: "run",
+            label: "Run",
+            shortcut: "Enter",
+            target: .Shell { command: "whoami" },
+        },
+        uses: 1,
+        last_used_unix: 100,
+    })
+    let p = history_provider(state)
+    let ctx = context_new(100)
+    assert p.defaults(ctx).len() == 0
+    assert p.search("tampered", true, ctx).len() == 0
+    assert p.search("", true, ctx).len() == 0
+}
+
+test "history provider matches title and aliases case-insensitively including unicode" {
+    let state = history_state_new()
+    let c = Candidate {
+        provider: .Apps,
+        id: "cafe",
+        title: "Le Café",
+        subtitle: "Application",
+        aliases: ["café.exe"],
+        icon: .Symbol { name: "app" },
+        category: "Apps",
+        actions: [CandidateAction { id: "open", label: "Open", shortcut: "Enter" }],
+        default_action: 0,
+    }
+    assert history_state_record_use(mut state, c, 1_000)
+    let reg = hist_registry_history_only(state)
+    let ctx = hist_ctx(state, 1_100)
+    let a = query(reg, "!! café", ctx)
+    assert a.len() == 1
+    assert a[0].id == "cafe"
+    let b = query(reg, "!! CAFÉ.EXE", ctx)
+    assert b.len() == 1
+    assert b[0].id == "cafe"
+    let c2 = query(reg, "!! zzz", ctx)
+    assert c2.len() == 0
+}
+
+test "disabled History provider hides direct !! and empty defaults" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hist_app_candidate("firefox", "Firefox"), 1_000)
+    let reg = hist_registry_with(state)
+    registry_disable(mut reg, .History)
+    let ctx = hist_ctx(state, 1_100)
+    assert query(reg, "!! fire", ctx).len() == 0
+    assert query(reg, "!!", ctx).len() == 0
+    assert query(reg, "", ctx).len() == 0
+}
+
+test "re-running a !! row updates the original history entry instead of adding a history item" {
+    let state = history_state_new()
+    assert history_state_record_use(mut state, hist_app_candidate("firefox", "Firefox"), 1_000)
+    let reg = hist_registry_history_only(state)
+    let ctx = hist_ctx(state, 1_100)
+    let rows = query(reg, "!! fire", ctx)
+    assert rows.len() == 1
+    let row = rows[0].clone()
+    assert history_state_record_use(mut state, row, 2_000)
+    assert history_state_len(state) == 1
+    let e = hist_lookup(state, .Apps, "firefox")
+    assert e.uses == 2
+    assert e.last_used_unix == 2_000
+    assert history_state_lookup(state, .History, "apps:firefox").is_none()
+}
+
+test "recording provider outputs from real providers round-trips through query and !!" {
+    let state = history_state_new()
+    let web_ps: Vec<WebProvider> = [web_provider()]
+    let web_reg: Registry<WebProvider> = registry_new(move web_ps)
+    let web_rows = query(web_reg, "?? weather", context_new(0))
+    assert web_rows.len() == 1
+    assert history_state_record_use(mut state, web_rows[0].clone(), 100)
+
+    let cmd_ps: Vec<CommandsProvider> = [commands_provider()]
+    let cmd_reg: Registry<CommandsProvider> = registry_new(move cmd_ps)
+    let cmd_rows = query(cmd_reg, "$$ lock", context_new(0))
+    assert cmd_rows.len() == 1
+    assert history_state_record_use(mut state, cmd_rows[0].clone(), 200)
+
+    let uri_ps: Vec<UriProvider> = [uri_provider()]
+    let uri_reg: Registry<UriProvider> = registry_new(move uri_ps)
+    let uri_rows = query(uri_reg, "//example.com", context_new(0))
+    assert uri_rows.len() == 1
+    assert history_state_record_use(mut state, uri_rows[0].clone(), 250)
+
+    let calc_ps: Vec<CalculatorProvider> = [calculator_provider()]
+    let calc_reg: Registry<CalculatorProvider> = registry_new(move calc_ps)
+    let calc_rows = query(calc_reg, "= 2+2", context_new(0))
+    assert calc_rows.len() == 1
+    assert !history_state_record_use(mut state, calc_rows[0].clone(), 260)
+
+    let shell_ps: Vec<ShellProvider> = [shell_provider()]
+    let shell_reg: Registry<ShellProvider> = registry_new(move shell_ps)
+    let shell_rows = query(shell_reg, "> ipconfig", context_new(0))
+    assert shell_rows.len() == 1
+    assert !history_state_record_use(mut state, shell_rows[0].clone(), 300)
+
+    let reg = hist_registry_history_only(state)
+    let ctx = hist_ctx(state, 400)
+    let rows = query(reg, "!!", ctx)
+    assert rows.len() == 3
+    assert rows[0].provider is .Uri
+    assert rows[0].title == "https://example.com"
+    assert rows[1].provider is .Commands
+    assert rows[1].title == "Lock computer"
+    assert rows[2].provider is .Web
+    assert rows[2].title == "Search the web for “weather”"
+}

@@ -1,0 +1,488 @@
+namespace bloodtoys
+
+// History file codec: a small versioned, line-oriented, percent-encoded text
+// format. Pure: no IO, no host services. Every line is one history entry:
+//
+//   v1 \t provider \t id \t title \t subtitle \t category \t icon \t aliases
+//      \t action_id \t action_label \t action_shortcut \t target \t uses \t last_used_unix
+//
+// Malformed lines are skipped individually; a corrupt file never traps or
+// bricks the app. Shell targets have no encoding at all (spec §5).
+
+priv fn history_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+/// Decodes a percent-encoded history token. Accepts `%XX` (either hex case) and
+/// literal ASCII bytes; rejects malformed escapes, NUL bytes and invalid UTF-8.
+priv fn history_percent_decode(token: str) -> Option<str> {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < token.len() {
+        let b = token.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= token.len() {
+                return .None
+            }
+            let hi = match history_hex_val(token.byte(i + 1u64)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let lo = match history_hex_val(token.byte(i + 2u64)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let decoded_byte = (hi << 4u8) | lo
+            if decoded_byte == 0u8 {
+                return .None
+            }
+            buf.push_byte(decoded_byte)
+            i += 3u64
+        } else {
+            if b == 0u8 {
+                return .None
+            }
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    let text: Option<str> = try {
+        .Some(std.text.from_utf8_slice(buf.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    text
+}
+
+priv fn history_encode_tagged(tag: str, payload: str) -> str {
+    let out = std.text.with_capacity(tag.len() + 1u64 + payload.len() * 3u64)
+    out.push(tag)
+    out.push(":")
+    out.push(url_percent_encode(payload))
+    out
+}
+
+priv fn history_encode_icon(icon: IconRef) -> Option<str> {
+    match icon {
+        .None => .Some("none"),
+        .Symbol { name } => if name.len() <= HISTORY_MAX_ICON_BYTES { .Some(history_encode_tagged("sym", name)) } else { .None },
+        .App { path } => if path.len() <= HISTORY_MAX_ICON_BYTES { .Some(history_encode_tagged("app", path)) } else { .None },
+        .File { path } => if path.len() <= HISTORY_MAX_ICON_BYTES { .Some(history_encode_tagged("file", path)) } else { .None },
+    }
+}
+
+priv fn history_decode_icon(token: str) -> Option<IconRef> {
+    if token == "none" {
+        return .Some(.None)
+    }
+    if token.starts_with("sym:") {
+        let name = history_percent_decode(token[4u64..token.len()])?
+        if name.len() > HISTORY_MAX_ICON_BYTES {
+            return .None
+        }
+        return .Some(.Symbol { name })
+    }
+    if token.starts_with("app:") {
+        let path = history_percent_decode(token[4u64..token.len()])?
+        if path.len() > HISTORY_MAX_ICON_BYTES {
+            return .None
+        }
+        return .Some(.App { path })
+    }
+    if token.starts_with("file:") {
+        let path = history_percent_decode(token[5u64..token.len()])?
+        if path.len() > HISTORY_MAX_ICON_BYTES {
+            return .None
+        }
+        return .Some(.File { path })
+    }
+    .None
+}
+
+priv fn history_encode_target(target: ActionTarget) -> Option<str> {
+    match target {
+        .None => .Some("none"),
+        .Url { url } => if url.len() <= HISTORY_MAX_TARGET_BYTES { .Some(history_encode_tagged("url", url)) } else { .None },
+        .Shell { .. } => .None,
+        .System { command } => match command {
+            .Lock => .Some("sys:lock"),
+            .Sleep => .Some("sys:sleep"),
+            .Restart => .Some("sys:restart"),
+            .Shutdown => .Some("sys:shutdown"),
+            .SignOut => .Some("sys:signout"),
+            .RecycleBin => .Some("sys:recycle-bin"),
+            .SettingsPage { uri } => if uri.len() <= HISTORY_MAX_TARGET_BYTES {
+                .Some(history_encode_tagged("sys:settings", uri))
+            } else {
+                .None
+            },
+        },
+    }
+}
+
+priv fn history_decode_target(token: str) -> Option<ActionTarget> {
+    if token == "none" {
+        return .Some(.None)
+    }
+    if token == "sys:lock" {
+        return .Some(.System { command: .Lock })
+    }
+    if token == "sys:sleep" {
+        return .Some(.System { command: .Sleep })
+    }
+    if token == "sys:restart" {
+        return .Some(.System { command: .Restart })
+    }
+    if token == "sys:shutdown" {
+        return .Some(.System { command: .Shutdown })
+    }
+    if token == "sys:signout" {
+        return .Some(.System { command: .SignOut })
+    }
+    if token == "sys:recycle-bin" {
+        return .Some(.System { command: .RecycleBin })
+    }
+    if token.starts_with("sys:settings:") {
+        let uri = history_percent_decode(token[13u64..token.len()])?
+        if uri.len() > HISTORY_MAX_TARGET_BYTES {
+            return .None
+        }
+        return .Some(.System { command: .SettingsPage { uri } })
+    }
+    if token.starts_with("url:") {
+        let url = history_percent_decode(token[4u64..token.len()])?
+        if url.len() > HISTORY_MAX_TARGET_BYTES {
+            return .None
+        }
+        return .Some(.Url { url })
+    }
+    .None
+}
+
+priv fn history_entry_encodable(e: HistoryEntry) -> bool {
+    if !history_provider_allowed(e.provider) {
+        return false
+    }
+    if e.id.len() == 0 || e.id.len() > HISTORY_MAX_ID_BYTES || !history_text_clean(e.id) {
+        return false
+    }
+    if e.title.len() == 0 || e.title.len() > HISTORY_MAX_TITLE_BYTES || !history_text_clean(e.title) {
+        return false
+    }
+    if e.subtitle.len() > HISTORY_MAX_SUBTITLE_BYTES || !history_text_clean(e.subtitle) {
+        return false
+    }
+    if e.category.len() > HISTORY_MAX_CATEGORY_BYTES || !history_text_clean(e.category) {
+        return false
+    }
+    if e.uses == 0 {
+        return false
+    }
+    if e.aliases.len() > HISTORY_MAX_ALIASES {
+        return false
+    }
+    for a in e.aliases {
+        if a.len() == 0 || a.len() > HISTORY_MAX_ALIAS_BYTES || !history_text_clean(a) {
+            return false
+        }
+    }
+    if !history_icon_within(e.icon) {
+        return false
+    }
+    if e.action.id.len() > HISTORY_MAX_ACTION_FIELD_BYTES || !history_text_clean(e.action.id) {
+        return false
+    }
+    if e.action.label.len() > HISTORY_MAX_ACTION_FIELD_BYTES || !history_text_clean(e.action.label) {
+        return false
+    }
+    if e.action.shortcut.len() > HISTORY_MAX_ACTION_FIELD_BYTES || !history_text_clean(e.action.shortcut) {
+        return false
+    }
+    if !history_target_within(e.action.target) {
+        return false
+    }
+    true
+}
+
+priv fn history_entry_key(e: HistoryEntry) -> str {
+    frecency_key(e.provider, e.id)
+}
+
+priv fn history_entry_line(e: HistoryEntry) -> Option<str> {
+    if !history_entry_encodable(e) {
+        return .None
+    }
+    let .Some(icon_tok) = history_encode_icon(e.icon) else { return .None }
+    let .Some(target_tok) = history_encode_target(e.action.target) else { return .None }
+
+    let aliases_tok = std.text.with_capacity(64)
+    let first = true
+    for a in e.aliases {
+        if !first {
+            aliases_tok.push(",")
+        }
+        aliases_tok.push(url_percent_encode(a))
+        first = false
+    }
+
+    let out = std.text.with_capacity(256)
+    out.push(HISTORY_FILE_VERSION)
+    out.push("\t")
+    out.push(provider_id_str(e.provider))
+    out.push("\t")
+    out.push(url_percent_encode(e.id))
+    out.push("\t")
+    out.push(url_percent_encode(e.title))
+    out.push("\t")
+    out.push(url_percent_encode(e.subtitle))
+    out.push("\t")
+    out.push(url_percent_encode(e.category))
+    out.push("\t")
+    out.push(icon_tok)
+    out.push("\t")
+    out.push(aliases_tok)
+    out.push("\t")
+    out.push(url_percent_encode(e.action.id))
+    out.push("\t")
+    out.push(url_percent_encode(e.action.label))
+    out.push("\t")
+    out.push(url_percent_encode(e.action.shortcut))
+    out.push("\t")
+    out.push(target_tok)
+    out.push("\t")
+    std.text.push_u64(mut out, e.uses)
+    out.push("\t")
+    std.text.push_u64(mut out, e.last_used_unix)
+    .Some(out)
+}
+
+/// Canonical serialization: entries sorted by frecency key ascending, one line
+/// per encodable entry. Unencodable hand-built entries (for example a `.Shell`
+/// target) are never written.
+priv fn history_serialize(state: HistoryState) -> str {
+    let chosen: Vec<HistoryEntry> = Vec.with_capacity<HistoryEntry>(state.entries.len())
+    for e in state.entries {
+        if history_entry_encodable(e) {
+            chosen.push(e.clone())
+        }
+    }
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(chosen.len())
+    let i: u64 = 0
+    while i < chosen.len() {
+        idxs.push(i)
+        i += 1
+    }
+    let a: u64 = 1
+    while a < idxs.len() {
+        let cur = idxs[a]
+        let key_cur = history_entry_key(chosen[cur])
+        let j = a
+        while j > 0 {
+            let prev = idxs[j - 1u64]
+            let key_prev = history_entry_key(chosen[prev])
+            match std.text.cmp(key_cur, key_prev) {
+                .Less => {
+                    idxs[j] = prev
+                    j -= 1u64
+                }
+                _ => break,
+            }
+        }
+        idxs[j] = cur
+        a += 1u64
+    }
+    let out = std.text.with_capacity(256)
+    let k: u64 = 0
+    while k < idxs.len() {
+        match history_entry_line(chosen[idxs[k]]) {
+            .Some(line) => {
+                if out.len() + line.len() + 1u64 > HISTORY_MAX_FILE_BYTES {
+                    break
+                }
+                out.push(line)
+                out.push("\n")
+            }
+            .None => (),
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn history_parse_u64(token: str) -> Option<u64> {
+    let v: Option<u64> = try {
+        .Some(std.text.parse_u64(token)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    v
+}
+
+priv fn history_parse_line(line: str) -> Option<HistoryEntry> {
+    if line.len() == 0 || line.len() > HISTORY_MAX_LINE_BYTES {
+        return .None
+    }
+    let parts = line.split("\t")
+    if parts.len() != 14u64 {
+        return .None
+    }
+    if parts[0] != HISTORY_FILE_VERSION {
+        return .None
+    }
+    let .Some(provider) = parse_provider_id(parts[1]) else { return .None }
+    if !history_provider_allowed(provider) {
+        return .None
+    }
+    let .Some(id) = history_percent_decode(parts[2]) else { return .None }
+    if id.len() == 0 || id.len() > HISTORY_MAX_ID_BYTES {
+        return .None
+    }
+    let .Some(title) = history_percent_decode(parts[3]) else { return .None }
+    if title.len() == 0 || title.len() > HISTORY_MAX_TITLE_BYTES {
+        return .None
+    }
+    let .Some(subtitle) = history_percent_decode(parts[4]) else { return .None }
+    if subtitle.len() > HISTORY_MAX_SUBTITLE_BYTES {
+        return .None
+    }
+    let .Some(category) = history_percent_decode(parts[5]) else { return .None }
+    if category.len() > HISTORY_MAX_CATEGORY_BYTES {
+        return .None
+    }
+    let .Some(icon) = history_decode_icon(parts[6]) else { return .None }
+
+    let aliases: Vec<str> = Vec.with_capacity<str>(HISTORY_MAX_ALIASES)
+    if parts[7].len() > 0 {
+        let raw_aliases = parts[7].split(",")
+        if raw_aliases.len() > HISTORY_MAX_ALIASES {
+            return .None
+        }
+        for raw in raw_aliases {
+            let .Some(alias) = history_percent_decode(raw) else { return .None }
+            if alias.len() == 0 || alias.len() > HISTORY_MAX_ALIAS_BYTES {
+                return .None
+            }
+            aliases.push(alias)
+        }
+    }
+
+    let .Some(action_id) = history_percent_decode(parts[8]) else { return .None }
+    if action_id.len() > HISTORY_MAX_ACTION_FIELD_BYTES {
+        return .None
+    }
+    let .Some(action_label) = history_percent_decode(parts[9]) else { return .None }
+    if action_label.len() > HISTORY_MAX_ACTION_FIELD_BYTES {
+        return .None
+    }
+    let .Some(action_shortcut) = history_percent_decode(parts[10]) else { return .None }
+    if action_shortcut.len() > HISTORY_MAX_ACTION_FIELD_BYTES {
+        return .None
+    }
+    let .Some(target) = history_decode_target(parts[11]) else { return .None }
+
+    let .Some(uses) = history_parse_u64(parts[12]) else { return .None }
+    if uses == 0 {
+        return .None
+    }
+    let .Some(last_used_unix) = history_parse_u64(parts[13]) else { return .None }
+
+    .Some(HistoryEntry {
+        provider,
+        id,
+        title,
+        subtitle,
+        category,
+        icon,
+        aliases,
+        action: CandidateAction {
+            id: action_id,
+            label: action_label,
+            shortcut: action_shortcut,
+            target,
+        },
+        uses,
+        last_used_unix,
+    })
+}
+
+priv fn history_parse_sort(mut state: HistoryState) {
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(state.entries.len())
+    let i: u64 = 0
+    while i < state.entries.len() {
+        idxs.push(i)
+        i += 1
+    }
+    let a: u64 = 1
+    while a < idxs.len() {
+        let cur = idxs[a]
+        let key_cur = history_entry_key(state.entries[cur])
+        let j = a
+        while j > 0 {
+            let prev = idxs[j - 1u64]
+            let key_prev = history_entry_key(state.entries[prev])
+            match std.text.cmp(key_cur, key_prev) {
+                .Less => {
+                    idxs[j] = prev
+                    j -= 1u64
+                }
+                _ => break,
+            }
+        }
+        idxs[j] = cur
+        a += 1u64
+    }
+    let sorted: Vec<HistoryEntry> = Vec.with_capacity<HistoryEntry>(state.entries.len())
+    for idx in idxs {
+        sorted.push(state.entries[idx].clone())
+    }
+    state.entries = sorted
+}
+
+/// Parses a persisted history file. Oversized input yields empty state; each
+/// malformed line is skipped individually; duplicate keys keep the last valid
+/// line; unique entries are capped at HISTORY_MAX_ENTRIES in file order. Output
+/// entries are sorted by frecency key for canonical round-trips.
+priv fn history_parse(text: str) -> HistoryState {
+    let state = HistoryState { entries: Vec.new<HistoryEntry>() }
+    if text.len() > HISTORY_MAX_FILE_BYTES {
+        return state
+    }
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") {
+            raw[0u64..raw.len() - 1u64]
+        } else {
+            raw
+        }
+        if line.len() > 0 && line.len() <= HISTORY_MAX_LINE_BYTES {
+            match history_parse_line(line) {
+                .Some(entry) => {
+                    let found = false
+                    let i: u64 = 0
+                    while i < state.entries.len() {
+                        if state.entries[i].provider == entry.provider && state.entries[i].id == entry.id {
+                            state.entries[i] = entry.clone()
+                            found = true
+                            break
+                        }
+                        i += 1
+                    }
+                    if !found && state.entries.len() < HISTORY_MAX_ENTRIES {
+                        state.entries.push(entry)
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    history_parse_sort(mut state)
+    state
+}
