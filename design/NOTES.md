@@ -56,7 +56,7 @@ Waiting on the user's pick (A, B, C, or a named mix). Once chosen, record the de
 
 ---
 
-# Suite shell & shared overlays — task 22 (design review, waiting for approval)
+# Suite shell & shared overlays — task 22 (approved 2026-12-29: F and the overlays)
 
 The suite shell design is the gate for Settings, tray, first run, About and every overlay tool (spec A12/A12a). Nothing under `src/` changed for it.
 
@@ -124,4 +124,16 @@ Also checked by scripted DOM/mouse-style clicks in both directions (all passed, 
 
 ## Status
 
-Task 22 is `needs user approval` in `plan/PLAN.md`; all 13 rows in `design/approvals.md` are `waiting`; `plan/spec.md` has not been edited because no user words exist yet. When the user answers in the chat, record their exact words in `design/approvals.md`, record the chosen direction and tokens in `plan/spec.md` → `## Chosen design`, and only then mark task 22 `done`.
+The user approved F on 2026-12-29 (`design/approvals.md`, `design/direction-approved.md`). `design/review-suite.html` is the older A/B review page; `suite-f.html` is the contract now.
+
+## More directions: C, D and E (added 2026-12-29 at the user's request)
+
+Open `design/choose-suite.html`: it shows all five directions in one page. Same 40 tools, journey, states and Fluent tokens as A and B.
+
+- **C · Keymap** (`suite-c.html`): the settings page is a keyboard, one layer per modifier set. Free, taken and Windows-owned keys are visible while recording. Clicking an empty key gives it a tool. Cost: 25 of 40 tools have no hotkey and live in the list below.
+- **D · One panel** (`suite-d.html`): no settings window; tools, options and the recorder are rows in the approved launcher. Cost: one list at a time, no overview.
+- **E · Workbench** (`suite-e.html`): only tools that are on, as live panels; the rest sit in eight drawers; tool pages have a preview to try first. Cost: every tool needs its own panel and preview. Only 8 tools have a real preview here; the others show a placeholder.
+
+Checked in headless Chrome from `file://`: the keyboard-only journey passes in all three (C 13, D 12, E 13 key presses), every button on 12 screens and states was clicked, 0 script errors, 0 network requests. Not checked: a screen reader, real Windows, Firefox and Safari.
+
+- **F · Combined** (`suite-f.html`, approved 2026-12-29): E is the settings window, D's rows live in the launcher, C's keyboard is the hotkey recorder in both. Changes to the approved launcher: a `:` prefix and chip for tools, tool results next to apps, `Ctrl+J` / `Ctrl+K` to move, and the panel grows to 548px while recording a hotkey. Build order: launcher rows, recorder, workbench window, then live panels tool by tool. The keyboard-only journey passes in the window (13 key presses) and in the launcher; every button on 16 screens and states was clicked with 0 errors.

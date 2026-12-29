@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Choose the BloodToys suite shell</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0E1013;color:#E7E9EE;font:14px/1.5 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif}
+header{max-width:1000px;margin:0 auto;padding:24px 20px 0}
+h1{font-size:24px;line-height:1.2;margin:0 0 4px}
+p{margin:0;color:#B9C0CC;max-width:75ch}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0 12px}
+nav button{font:inherit;font-weight:600;color:inherit;background:none;border:1px solid #454B56;border-radius:4px;padding:7px 13px;cursor:pointer}
+nav button:hover{background:#1B1F26}
+nav button[aria-selected=true]{background:#60CDFF;border-color:#60CDFF;color:#06131F}
+button:focus-visible,a:focus-visible{outline:2px solid #60CDFF;outline-offset:2px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:2px 14px;margin:0 0 14px}
+dt{font-weight:600}dd{margin:0;color:#B9C0CC}
+a{color:#60CDFF}
+iframe{display:block;width:100%;max-width:1000px;height:1000px;border:0;margin:0 auto}
+</style>
+</head>
+<body>
+<header>
+<h1>Choose the BloodToys suite shell</h1>
+<p>Six working prototypes with the same tools and the same data. Click around, then reply with a letter.</p>
+<nav role="tablist" aria-label="Directions"></nav>
+<dl id="info" aria-live="polite"></dl>
+</header>
+<iframe id="f" title="Prototype"></iframe>
+<script>
+const D = {
+  f: ['F · Combined', 'E is the settings window, D is inside Alt + Space, and the keyboard from C records hotkeys in both.', 'Everyday users get a calm window. Keyboard users type : and never touch the mouse.', 'The most to build in total. It also adds a : prefix to the launcher you approved.'],
+  c: ['C · Keymap', 'The keyboard is the settings page. Lit keys are tools that are on. Click an empty key to give it a job.', 'You see free and taken hotkeys before you press anything.', '25 of the 40 tools have no hotkey, so they live in the list under the keyboard.'],
+  d: ['D · One panel', 'No settings window. Every tool and option is a row in the launcher you already approved.', 'The fastest by keyboard, and the least new UI to build.', 'You see one list at a time, and mouse users get no overview of all tools.'],
+  e: ['E · Workbench', 'You see only the tools you use, and each one is live. The rest wait in drawers.', 'Calm with 40 tools, and you can try a tool before turning it on.', 'The most to build: each tool needs its own small live panel and preview.'],
+  a: ['A · Switchboard', 'All tools as cards in groups, with a switch on each card.', 'Familiar, and every tool has a description.', 'A long scroll with 40 tools.'],
+  b: ['B · Index', 'All tools in a dense list on the left, details on the right.', 'Familiar, compact, and quick to scan.', 'Close to how PowerToys looks. Small targets.']
+};
+const nav = document.querySelector('nav');
+for (const k in D) { const b = document.createElement('button'); b.dataset.k = k; b.role = 'tab'; b.textContent = D[k][0]; b.onclick = () => { location.hash = k; }; nav.append(b); }
+function show() {
+  const k = D[location.hash.slice(1)] ? location.hash.slice(1) : 'f', [, idea, good, cost] = D[k], src = `prototypes/suite-${k}.html`;
+  for (const b of nav.children) b.setAttribute('aria-selected', b.dataset.k === k);
+  document.getElementById('info').innerHTML = `<dt>Idea</dt><dd>${idea}</dd><dt>Best at</dt><dd>${good}</dd><dt>Costs</dt><dd>${cost}</dd><dt>File</dt><dd><a href="${src}">${src}</a></dd>`;
+  document.getElementById('f').src = src;
+}
+addEventListener('hashchange', show); show();
+</script>
+</body>
+</html>

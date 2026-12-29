@@ -8,3 +8,12 @@
 - **Rejected:** A — Lumen; C — Ledger.
 - **Tokens recorded in:** `plan/spec.md` → `## Chosen design`.
 - **Next:** task 02 builds the hotkey + placeholder panel spike with these tokens (placeholder content only); task 13 builds the production launcher.
+
+# Suite shell approved
+
+- **Date:** 2026-12-29
+- **Reviewed:** `design/choose-suite.html` with directions A to F.
+- **User's choice (verbatim):** `yes that looks great going with f`
+- **Chosen:** F, combined (`design/prototypes/suite-f.html`): E is the settings window, D's rows live in the launcher, C's keyboard is the hotkey recorder in both.
+- **Rejected as standalone designs:** A, B, C, D, E.
+- **Shared overlays (verbatim):** `suite overlays already looks good tho`, `design/prototypes/suite-overlays.html`.
