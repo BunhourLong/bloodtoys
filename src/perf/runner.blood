@@ -40,12 +40,14 @@ fn bench_disk_loop(dir: str, worker: u64) needs { std.sys.Fs } {
 }
 
 fn bench_spawn_loop() needs { std.sys.Process } {
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
     loop {
-        let cmd = std.sys.command("cmd.exe")
-        std.sys.arg(mut cmd, "/d")
-        std.sys.arg(mut cmd, "/c")
-        std.sys.arg(mut cmd, "exit")
-        std.sys.arg(mut cmd, "0")
+        let cmd = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--version")
         let _ = try {
             let _ = std.sys.Process.run(cmd)?
             true

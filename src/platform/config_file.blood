@@ -157,9 +157,9 @@ priv fn config_save_file(path: str, model: Config) -> Result<(), str> needs { Fs
         .Ok(t) => t,
         .Err(e) => return .Err(config_error_text(e)),
     }
-    let tmp = "$path.tmp"
+    let tmp = atomic_temp_path(path, "cfg")
     let bak = "$path.bak"
-    let bak_tmp = "$path.bak.tmp"
+    let bak_tmp = atomic_temp_path(path, "bak")
 
     let parent_err = try {
         FsAtomic.ensure_parent(path)?

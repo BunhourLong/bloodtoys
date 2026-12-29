@@ -165,7 +165,7 @@ test "winrt await maps completion cancellation timeout and shutdown and releases
                         assert false
                         return
                     }
-                    let res = winrt_await(move op, 250u64, .None)
+                    let res = winrt_await(move op, IID_IASYNC_COMPLETED_STORAGE_FOLDER, 250u64, .None)
                     let got = match res {
                         .Ok(o) => o,
                         .Err(_) => {
@@ -193,7 +193,7 @@ test "winrt await maps completion cancellation timeout and shutdown and releases
                     assert false
                     return
                 }
-                let res = winrt_await(move op, 500u64, .Some(shutdown))
+                let res = winrt_await(move op, IID_IASYNC_COMPLETED_STORAGE_FOLDER, 500u64, .Some(shutdown))
                 match res {
                     .Ok(o) => assert o is .Shutdown,
                     .Err(_) => assert false,
@@ -215,7 +215,7 @@ test "winrt await surfaces backend errors and wrong apartment without leaking" {
                     assert false
                     return
                 }
-                let .Err(e) = winrt_await(move op, 100u64, .None) else {
+                let .Err(e) = winrt_await(move op, IID_IASYNC_COMPLETED_STORAGE_FOLDER, 100u64, .None) else {
                     fake_object_free(obj)
                     assert false
                     return
@@ -232,7 +232,7 @@ test "winrt await surfaces backend errors and wrong apartment without leaking" {
                     assert false
                     return
                 }
-                let .Err(e) = winrt_await(move op, 100u64, .None) else {
+                let .Err(e) = winrt_await(move op, IID_IASYNC_COMPLETED_STORAGE_FOLDER, 100u64, .None) else {
                     fake_object_free(obj)
                     assert false
                     return
@@ -253,6 +253,19 @@ test "winrt async info iid is the documented interface not IUnknown" {
     assert IID_IASYNC_INFO.d4[0] == 0xC0u8
     assert IID_IASYNC_INFO.d4[7] == 0x46u8
     assert IID_IASYNC_INFO != IID_IUNKNOWN
+}
+
+test "winrt async delegate QI uses a strict full-16-byte allowlist" {
+    let handler = IID_IASYNC_COMPLETED_STORAGE_FOLDER
+    assert async_qi_allowed(IID_IUNKNOWN, handler)
+    assert async_qi_allowed(IID_IAGILE_OBJECT, handler)
+    assert async_qi_allowed(handler, handler)
+    assert !async_qi_allowed(IID_IINSPECTABLE, handler)
+    assert !async_qi_allowed(IID_IASYNC_INFO, handler)
+    let near = Guid { d1: handler.d1, d2: handler.d2, d3: handler.d3, d4: [0xBAu8, 0x54u8, 0x3Au8, 0x07u8, 0xD6u8, 0xA9u8, 0x68u8, 0x75u8] }
+    assert !async_qi_allowed(near, handler)
+    let weak_ref = Guid { d1: 0x00000038u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] }
+    assert !async_qi_allowed(weak_ref, handler)
 }
 
 test "winrt await status closes completed and canceled operations and returns error codes" {

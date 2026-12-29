@@ -79,10 +79,19 @@ priv fn live_ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoErr
     }
 }
 
-/// Writes `bytes` to `path`, flushes them to stable storage, and closes the
-/// descriptor even when the write or sync fails.
+/// Builds a unique temp path in the same directory as `path` so concurrent
+/// saves never collide and exclusive creation (`O_CREAT | O_EXCL`) refuses
+/// pre-planted symlinks.
+pub fn atomic_temp_path(path: str, tag: str) -> str {
+    let ns = std.perf.now_ns()
+    "${path}.${tag}.${ns}.tmp"
+}
+
+/// Writes `bytes` to `path` via exclusive creation (`O_RDWR | O_CREAT | O_EXCL`,
+/// refusing symlinks and existing files), flushes them to stable storage, and
+/// closes the descriptor even when the write or sync fails.
 priv fn live_write_synced_close(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Truncate)?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
     let write_res: Option<std.sys.IoKind> = try {
         std.sys.Fs.write_all(fd, bytes.view_of())?
         std.sys.Fs.sync(fd, .Stable)?

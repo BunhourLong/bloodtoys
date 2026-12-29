@@ -117,10 +117,11 @@ fn rest_env_one(k: str, v: str) -> std.sys.EnvMap {
 }
 
 test "restore path selection follows the documented state layout" {
-    assert restore_path_from(.Some("r"), .Some("lad"), .Some("tmp"), "zones", true) == "r/zones.toml"
-    assert restore_path_from(.None, .Some("C:/Users/a/AppData/Local"), .Some("tmp"), "zones", true) == "C:/Users/a/AppData/Local/BloodToys/restore/zones.toml"
-    assert restore_path_from(.None, .None, .Some("tmp"), "zones", false) == "tmp/bloodtoys/restore/zones.toml"
-    assert restore_path_from(.None, .None, .None, "zones", true) == "BloodToys/restore/zones.toml"
+    assert restore_path_from(.Some("r"), .Some("lad"), .Some("/xdg"), .Some("/home/u"), "zones", true) == "r/zones.toml"
+    assert restore_path_from(.None, .Some("C:/Users/a/AppData/Local"), .Some("/xdg"), .Some("/home/u"), "zones", true) == "C:/Users/a/AppData/Local/BloodToys/restore/zones.toml"
+    assert restore_path_from(.None, .None, .Some("/xdg"), .Some("/home/u"), "zones", false) == "/xdg/bloodtoys/restore/zones.toml"
+    assert restore_path_from(.None, .None, .None, .Some("/home/u"), "zones", false) == "/home/u/.local/state/bloodtoys/restore/zones.toml"
+    assert restore_path_from(.None, .None, .None, .None, "zones", true) == "BloodToys/restore/zones.toml"
     let m = rest_env_one("BLOODTOYS_RESTORE_DIR", "dev/restore")
     provide { std.sys.Env.Fixed(move m) } {
         assert default_restore_path("zones") == "dev/restore/zones.toml"

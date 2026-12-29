@@ -19,11 +19,13 @@ pub struct RestoreLoad {
 }
 
 /// Pure path selection: `$BLOODTOYS_RESTORE_DIR/ID.toml`, else Windows
-/// `%LOCALAPPDATA%\BloodToys\restore\ID.toml`, else temp dir `bloodtoys/restore`.
+/// `%LOCALAPPDATA%\BloodToys\restore\ID.toml`, else user-private XDG state
+/// (`$XDG_STATE_HOME/bloodtoys/restore` or `$HOME/.local/state/bloodtoys/restore`).
 priv fn restore_path_from(
     dir_override: Option<str>,
     local_app_data: Option<str>,
-    tmp_dir: Option<str>,
+    xdg_state: Option<str>,
+    home_dir: Option<str>,
     tool_id: str,
     windows: bool,
 ) -> str {
@@ -42,9 +44,15 @@ priv fn restore_path_from(
         }
         return "BloodToys/restore/$tool_id.toml"
     }
-    match tmp_dir {
-        .Some(t) => if t.len() > 0u64 {
-            return "$t/bloodtoys/restore/$tool_id.toml"
+    match xdg_state {
+        .Some(x) => if x.len() > 0u64 {
+            return "$x/bloodtoys/restore/$tool_id.toml"
+        },
+        .None => (),
+    }
+    match home_dir {
+        .Some(h) => if h.len() > 0u64 {
+            return "$h/.local/state/bloodtoys/restore/$tool_id.toml"
         },
         .None => (),
     }
@@ -54,8 +62,9 @@ priv fn restore_path_from(
 priv fn default_restore_path(tool_id: str) -> str needs { std.sys.Env } {
     let override = std.sys.Env.var("BLOODTOYS_RESTORE_DIR")
     let local = std.sys.Env.var("LOCALAPPDATA")
-    let tmp = std.sys.Env.var("TMPDIR")
-    restore_path_from(override, local, tmp, tool_id, std.os.target() is .Windows)
+    let xdg = std.sys.Env.var("XDG_STATE_HOME")
+    let home = std.sys.Env.var("HOME")
+    restore_path_from(override, local, xdg, home, tool_id, std.os.target() is .Windows)
 }
 
 /// File storage for the restore journal (C6): write before a change, clear
@@ -154,9 +163,9 @@ priv fn restore_save_at(path: str, journal: RestoreLog) -> Result<(), str> needs
     if parent_err.len() > 0u64 {
         return .Err("cannot create restore directory: $parent_err")
     }
-    let tmp = "$path.tmp"
+    let tmp = atomic_temp_path(path, "rst")
     let bak = "$path.bak"
-    let bak_tmp = "$path.bak.tmp"
+    let bak_tmp = atomic_temp_path(path, "bak")
     match restore_write_synced(tmp, text) {
         .Err(e) => {
             let _ = restore_remove_quiet(tmp)

@@ -339,7 +339,7 @@ priv fn interop_mta_job() -> MtaReport needs { ApartmentRuntime, WinRtOps, ComOp
                         .Err(e) => rep.async_code = e.code,
                         .Ok(op_raw) => match ComPtr.adopt(op_raw) {
                             .Some(op) => {
-                                let waited = winrt_await(move op, 5000u64, Option.None)
+                                let waited = winrt_await(move op, IID_IASYNC_COMPLETED_STORAGE_FOLDER, 5000u64, Option.None)
                                 match waited {
                                     .Err(e) => rep.async_code = e.code,
                                     .Ok(outcome) => {

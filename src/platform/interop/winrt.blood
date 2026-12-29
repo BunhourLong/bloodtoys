@@ -1,6 +1,8 @@
 namespace bloodtoys
 
 pub const IID_IASYNC_INFO: Guid = Guid { d1: 0x00000036u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] }
+pub const IID_IAGILE_OBJECT: Guid = Guid { d1: 0x94EA2B94u32, d2: 0xE9CCu16, d3: 0x49E0u16, d4: [0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8] }
+pub const IID_IASYNC_COMPLETED_STORAGE_FOLDER: Guid = Guid { d1: 0xC211026Eu32, d2: 0x9E63u16, d3: 0x5452u16, d4: [0xBAu8, 0x54u8, 0x3Au8, 0x07u8, 0xD6u8, 0xA9u8, 0x68u8, 0x74u8] }
 pub const IID_IURI_RUNTIME_CLASS_FACTORY: Guid = Guid { d1: 0x44A9796Fu32, d2: 0x723Eu16, d3: 0x4FDFu16, d4: [0xA2u8, 0x18u8, 0x03u8, 0x3Eu8, 0x75u8, 0xB0u8, 0xC0u8, 0x84u8] }
 pub const IID_IURI_RUNTIME_CLASS: Guid = Guid { d1: 0x9E365E57u32, d2: 0x48B2u16, d3: 0x4160u16, d4: [0x95u8, 0x6Fu8, 0xC7u8, 0x38u8, 0x51u8, 0x20u8, 0xBBu8, 0xFCu8] }
 pub const IID_ISTORAGE_FOLDER_STATICS: Guid = Guid { d1: 0x08F327FFu32, d2: 0x85D5u16, d3: 0x48B9u16, d4: [0xAEu8, 0xE9u8, 0x28u8, 0x51u8, 0x1Eu8, 0x33u8, 0x9Fu8, 0x9Fu8] }
@@ -90,6 +92,13 @@ shareable extern service WinRtCbSymbols {
     fn invoke() -> std.ffi.CFn<fn(u64, u64, u32) -> i32>
 }
 
+/// Strict 16-byte allowlist for the WinRT async completion delegate: only
+/// `IUnknown`, `IAgileObject`, and the caller-declared `IAsyncOperationCompletedHandler<T>`
+/// IID are accepted so unknown COM interfaces never dispatch into wrong or OOB vtable slots.
+pub fn async_qi_allowed(riid: Guid, handler_iid: Guid) -> bool {
+    riid == IID_IUNKNOWN || riid == IID_IAGILE_OBJECT || riid == handler_iid
+}
+
 @target(os = "windows")
 @c_fn("bt_async_qi")
 fn bt_async_qi(this: u64, riid: u64, out: u64) -> i32 {
@@ -98,15 +107,37 @@ fn bt_async_qi(this: u64, riid: u64, out: u64) -> i32 {
             if riid == 0u64 || out == 0u64 {
                 return HRESULT_E_POINTER.to_i32()
             }
-            let d1 = std.ffi.Ptr.from_raw<u32>(riid).read()
-            let d2 = std.ffi.Ptr.from_raw<u16>(riid + 4u64).read()
-            let d3 = std.ffi.Ptr.from_raw<u16>(riid + 6u64).read()
-            let b0 = std.ffi.Ptr.from_raw<u8>(riid + 8u64).read()
-            let b7 = std.ffi.Ptr.from_raw<u8>(riid + 15u64).read()
-            let com_tail = d2 == 0u16 && d3 == 0u16 && b0 == 0xC0u8 && b7 == 0x46u8
-            let is_marshal = com_tail && (d1 == 0x00000003u32 || d1 == 0x0000003Cu32)
-            let is_inspectable = d1 == 0xAF86E2E0u32 && d2 == 0xB12Du16 && d3 == 0x4C6Au16
-            if is_marshal || is_inspectable {
+            let queried = Guid {
+                d1: std.ffi.Ptr.from_raw<u32>(riid).read(),
+                d2: std.ffi.Ptr.from_raw<u16>(riid + 4u64).read(),
+                d3: std.ffi.Ptr.from_raw<u16>(riid + 6u64).read(),
+                d4: [
+                    std.ffi.Ptr.from_raw<u8>(riid + 8u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(riid + 9u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(riid + 10u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(riid + 11u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(riid + 12u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(riid + 13u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(riid + 14u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(riid + 15u64).read(),
+                ],
+            }
+            let expected = Guid {
+                d1: std.ffi.Ptr.from_raw<u32>(this + 24u64).read(),
+                d2: std.ffi.Ptr.from_raw<u16>(this + 28u64).read(),
+                d3: std.ffi.Ptr.from_raw<u16>(this + 30u64).read(),
+                d4: [
+                    std.ffi.Ptr.from_raw<u8>(this + 32u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(this + 33u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(this + 34u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(this + 35u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(this + 36u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(this + 37u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(this + 38u64).read(),
+                    std.ffi.Ptr.from_raw<u8>(this + 39u64).read(),
+                ],
+            }
+            if !async_qi_allowed(queried, expected) {
                 std.ffi.MutPtr.from_raw<u64>(out).write(0u64)
                 return HRESULT_E_NOINTERFACE.to_i32()
             }
@@ -168,7 +199,7 @@ pub shareable service WinRtOps {
     fn create_hstring(text: str) -> Result<u64, WinError>
     fn hstring_to_str(raw: u64) -> Result<str, WinError>
     fn delete_hstring(raw: u64) -> Result<(), WinError>
-    fn await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError>
+    fn await_operation(raw: u64, handler_iid: Guid, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError>
 }
 
 priv fn wide_error_as_win(e: WideError, call: str) -> WinError {
@@ -402,7 +433,7 @@ priv fn cancel_operation(raw: u64) -> Result<(), WinError> needs { ComOps } {
     }
 }
 
-priv fn live_await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> needs { WinRtSync, WinErrorApi, ComOps, WinRtCbSymbols, Memory } {
+priv fn live_await_operation(raw: u64, handler_iid: Guid, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> needs { WinRtSync, WinErrorApi, ComOps, WinRtCbSymbols, Memory } {
     if !(std.os.target() is .Windows) {
         return .Err(winrt_unsupported("IAsyncInfo"))
     }
@@ -410,16 +441,30 @@ priv fn live_await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -
     if event == 0u64 {
         return .Err(last_error_from(WinErrorApi.GetLastError(), "CreateEventW"))
     }
-    let base = WinRtSync.HeapAlloc(WinRtSync.GetProcessHeap(), 8u32, 64u64)
+    // 80-byte delegate block: [0..8] vtable ptr, [8..12] refcount, [16..24] event,
+    // [24..40] expected handler IID (16 bytes), [48..80] 4-slot vtable.
+    let base = WinRtSync.HeapAlloc(WinRtSync.GetProcessHeap(), 8u32, 80u64)
     if base == 0u64 {
         let gle = WinErrorApi.GetLastError()
         let _ = WinRtSync.CloseHandle(event)
         return .Err(last_error_from(gle, "HeapAlloc"))
     }
-    let vt = base + 32u64
+    let vt = base + 48u64
     Memory.write_u64(base, vt)
     Memory.write_i32(base + 8u64, 1i32)
     Memory.write_u64(base + 16u64, event)
+    Memory.write_u32(base + 24u64, handler_iid.d1)
+    Memory.write_u16(base + 28u64, handler_iid.d2)
+    Memory.write_u16(base + 30u64, handler_iid.d3)
+    let d4_lo = handler_iid.d4[0u64].to_u64()
+        | (handler_iid.d4[1u64].to_u64() << 8u64)
+        | (handler_iid.d4[2u64].to_u64() << 16u64)
+        | (handler_iid.d4[3u64].to_u64() << 24u64)
+        | (handler_iid.d4[4u64].to_u64() << 32u64)
+        | (handler_iid.d4[5u64].to_u64() << 40u64)
+        | (handler_iid.d4[6u64].to_u64() << 48u64)
+        | (handler_iid.d4[7u64].to_u64() << 56u64)
+    Memory.write_u64(base + 32u64, d4_lo)
     Memory.write_u64(vt, std.ffi.CFn.raw(WinRtCbSymbols.qi()))
     Memory.write_u64(vt + 8u64, std.ffi.CFn.raw(WinRtCbSymbols.addref()))
     Memory.write_u64(vt + 16u64, std.ffi.CFn.raw(WinRtCbSymbols.release()))
@@ -483,8 +528,8 @@ pub layer LiveWinRtOps: WinRtOps needs { WinRt, WinRtSync, WinErrorApi, ComOps, 
     fn delete_hstring(raw: u64) -> Result<(), WinError> {
         live_delete_hstring(raw)
     }
-    fn await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> {
-        live_await_operation(raw, timeout_ms, shutdown)
+    fn await_operation(raw: u64, handler_iid: Guid, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> {
+        live_await_operation(raw, handler_iid, timeout_ms, shutdown)
     }
 }
 
@@ -522,8 +567,9 @@ pub layer FakeWinRtOps(factory_raw: u64, instance_raw: u64, fail_activation: boo
             .Err(win_error_from_hresult(HRESULT_E_INVALIDARG.to_i32(), "WindowsDeleteString"))
         }
     }
-    fn await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> {
+    fn await_operation(raw: u64, handler_iid: Guid, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> {
         let _ = raw
+        let _ = handler_iid
         let _ = timeout_ms
         let _ = shutdown
         if fail_await {
@@ -645,7 +691,7 @@ pub fn winrt_uri_absolute_uri(uri: ComPtr) -> Result<str, WinError> needs { Apar
     HString.take_str(move h)
 }
 
-pub fn winrt_await(move op: ComPtr, timeout_ms: u64, shutdown: Option<SyncHandle>) -> Result<AwaitOutcome, WinError> needs { ApartmentRuntime, WinRtOps, ComOps } {
+pub fn winrt_await(move op: ComPtr, handler_iid: Guid, timeout_ms: u64, shutdown: Option<SyncHandle>) -> Result<AwaitOutcome, WinError> needs { ApartmentRuntime, WinRtOps, ComOps } {
     match winrt_expect_mta() {
         .Err(e) => {
             let _ = ComPtr.release(move op)
@@ -658,7 +704,7 @@ pub fn winrt_await(move op: ComPtr, timeout_ms: u64, shutdown: Option<SyncHandle
         .None => Option.None,
     }
     let raw = ComPtr.raw(op)
-    let outcome = WinRtOps.await_operation(raw, timeout_ms, shutdown_raw)
+    let outcome = WinRtOps.await_operation(raw, handler_iid, timeout_ms, shutdown_raw)
     let _ = ComPtr.release(move op)
     outcome
 }

@@ -272,7 +272,8 @@ pub fn run_launch_tool(entries: Vec<ToolEntry>, configs: Vec<ToolStateConfig>, p
                 let _ = runner.send(mut state, PanelWin {}, PanelMsg.OpenInitial, { mut s, move msg, mut cmds => update_panel_hosted(mut s, move msg, mut cmds, arrival, req_atomic, resp_atomic) })
             }
             let pipe_stop = std.sync.Shared.new_atomic<bool>(false)
-            let pipe_task = fork { run_pipe_server(host, pipe_stop, req_atomic, resp_atomic) }
+            let pipe_listening = std.sync.Shared.new_atomic<bool>(false)
+            let pipe_task = fork { run_pipe_server(host, pipe_stop, pipe_listening, req_atomic, resp_atomic) }
             if plan.enabled {
                 if cfg.use_hotkey && windows {
                     let task = fork { run_hotkey_listener_for(cfg.hotkey, host, status, tid, stop, arrival) }
@@ -314,9 +315,12 @@ pub fn run_launch_tool(entries: Vec<ToolEntry>, configs: Vec<ToolStateConfig>, p
                 code = run_ui_loop_hosted(mut runner, mut state, arrival, req_atomic, resp_atomic)
             }
             pipe_stop.with { a => a.store(true, .Release) }
-            let _ = ToolPipe.server_wake()
+            if (pipe_listening.with { a => a.load(.Acquire) }) {
+                let _ = ToolPipe.server_wake()
+            }
             pipe_task.join_ok()
             pipe_stop.release_atomic()
+            pipe_listening.release_atomic()
         }
     }
     status.release_atomic()
@@ -337,12 +341,15 @@ pub fn run_launch_tool(entries: Vec<ToolEntry>, configs: Vec<ToolStateConfig>, p
 priv fn run_pipe_server(
     host: u64,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    listening: std.sync.Shared<std.sync.Atomic<bool>>,
     req_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
     resp_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { ToolPipe, UiInbox, Memory, CHeap, std.tasks.Tasks } {
+    let ls = listening.share()
     match ToolPipe.server_create() {
         .Err(_) => ()
         .Ok(server) => {
+            ls.with { a => a.store(true, .Release) }
             let sp = stop.share()
             let rq = req_atomic.share()
             let rs = resp_atomic.share()
@@ -382,12 +389,14 @@ priv fn run_pipe_server(
                     }
                 }
             }
+            ls.with { a => a.store(false, .Release) }
             sp.release_atomic()
             rq.release_atomic()
             rs.release_atomic()
             ToolPipe.server_close(server)
         }
     }
+    ls.release_atomic()
 }
 
 priv fn bridge_round_trip(
