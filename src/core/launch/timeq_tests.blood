@@ -1,0 +1,321 @@
+namespace bloodtoys
+
+fn time_test_zones() -> TimeZones {
+    let offsets: Vec<TimeZoneOffset> = [
+        TimeZoneOffset { zone_id: "Tokyo Standard Time", offset_sec: 32400 },
+        TimeZoneOffset { zone_id: "Eastern Standard Time", offset_sec: -18000 },
+        TimeZoneOffset { zone_id: "GMT Standard Time", offset_sec: 0 },
+        TimeZoneOffset { zone_id: "Romance Standard Time", offset_sec: 3600 },
+        TimeZoneOffset { zone_id: "Pacific Standard Time", offset_sec: -28800 },
+        TimeZoneOffset { zone_id: "AUS Eastern Standard Time", offset_sec: 39600 },
+        TimeZoneOffset { zone_id: "India Standard Time", offset_sec: 19800 },
+        TimeZoneOffset { zone_id: "UTC", offset_sec: 0 },
+    ]
+    TimeZones { local_offset_sec: 3600, offsets }
+}
+
+fn time_ctx(now: u64) -> Context {
+    context_new(now)
+}
+
+fn time_provider_test() -> TimeProvider {
+    time_provider(time_test_zones())
+}
+
+fn time_rows(text: str, now: u64) -> Vec<Candidate> {
+    let p = time_provider_test()
+    p.search(text, false, time_ctx(now))
+}
+
+fn time_row(text: str, now: u64) -> Candidate {
+    let rows = time_rows(text, now)
+    assert rows.len() == 1
+    rows[0].clone()
+}
+
+priv fn time_none(text: str) -> bool {
+    time_rows(text, 1_700_000_000).len() == 0
+}
+
+priv fn time_title(text: str) -> str {
+    let r = time_row(text, 1_700_000_000)
+    r.title.clone()
+}
+
+priv fn time_subtitle(text: str) -> str {
+    let r = time_row(text, 1_700_000_000)
+    r.subtitle.clone()
+}
+
+test "time provider metadata and defaults" {
+    let p = time_provider_test()
+    assert p.id() is .Time
+    assert p.is_global()
+    assert p.weight() == 470
+    assert p.prefix() is .None
+    assert p.defaults(time_ctx(1_700_000_000)).len() == 0
+}
+
+test "time city table maps to Windows zone ids and resolves offsets" {
+    let cities = time_cities()
+    assert cities.len() >= 40
+    let has_tokyo = false
+    let has_ny = false
+    let has_london = false
+    for c in cities {
+        assert c.zone_id.len() > 0
+        assert c.aliases.len() > 0
+        if c.display == "Tokyo" {
+            assert c.zone_id == "Tokyo Standard Time"
+            has_tokyo = true
+        }
+        if c.display == "New York" {
+            assert c.zone_id == "Eastern Standard Time"
+            has_ny = true
+        }
+        if c.display == "London" {
+            assert c.zone_id == "GMT Standard Time"
+            has_london = true
+        }
+    }
+    assert has_tokyo && has_ny && has_london
+
+    let .Some(tokyo) = time_city_lookup("TokYo") else { assert false; return }
+    assert tokyo.display == "Tokyo"
+    let .Some(nyc) = time_city_lookup("nyc") else { assert false; return }
+    assert nyc.zone_id == "Eastern Standard Time"
+    let .Some(new_york) = time_city_lookup("new york") else { assert false; return }
+    assert new_york.display == "New York"
+    assert time_city_lookup("atlantis") is .None
+    assert time_city_lookup("") is .None
+
+    let tz = time_test_zones()
+    assert time_zones_lookup(tz, "Tokyo Standard Time") == .Some(32400)
+    assert time_zones_lookup(tz, "Eastern Standard Time") == .Some(-18000)
+    assert time_zones_lookup(tz, "Missing Zone") is .None
+}
+
+priv layer TimeTestZoneRules: TimeZoneRules {
+    fn offset_at(zone_id: str, unix_sec: i64) -> Option<i64> {
+        if zone_id == "Tokyo Standard Time" {
+            return .Some(32400)
+        }
+        if zone_id == "Eastern Standard Time" {
+            return .Some(-18000)
+        }
+        if zone_id == "GMT Standard Time" {
+            return .Some(0)
+        }
+        if zone_id == "Romance Standard Time" {
+            return .Some(3600)
+        }
+        .None
+    }
+    fn local_offset_at(unix_sec: i64) -> Option<i64> {
+        .Some(3600)
+    }
+}
+
+test "time zones resolve from system rules service" {
+    provide { TimeTestZoneRules } {
+        let z = time_zones_resolve(1_700_000_000)
+        assert z.local_offset_sec == 3600
+        assert time_zones_lookup(z, "Tokyo Standard Time") == .Some(32400)
+        assert time_zones_lookup(z, "Eastern Standard Time") == .Some(-18000)
+        assert time_zones_lookup(z, "GMT Standard Time") == .Some(0)
+        assert time_zones_lookup(z, "Missing Zone") is .None
+        let p = time_provider(z)
+        let r = p.search("time in tokyo", false, time_ctx(1_700_000_000))
+        assert r.len() == 1
+        assert r[0].title == "07:13:20"
+    }
+}
+
+test "time table: cities, now, today, week numbers and unix conversions" {
+    let cases: Vec<(str, str)> = [
+        ("time in tokyo", "07:13:20"),
+        ("time in new york", "17:13:20"),
+        ("time in london", "22:13:20"),
+        ("time in paris", "23:13:20"),
+        ("time in los angeles", "14:13:20"),
+        ("time in sydney", "09:13:20"),
+        ("time in delhi", "03:43:20"),
+        ("time in utc", "22:13:20"),
+        ("time tokyo", "07:13:20"),
+        ("now", "23:13:20"),
+        ("today", "Tuesday, 14 November 2023"),
+        ("week number", "Week 46 of 2023"),
+        ("week number 2025-12-29", "Week 1 of 2026"),
+        ("week of 2021-01-01", "Week 53 of 2020"),
+        ("week number 2026-12-31", "Week 53 of 2026"),
+        ("unix 1700000000", "2023-11-14 22:13:20 UTC"),
+        ("unix 0", "1970-01-01 00:00:00 UTC"),
+        ("unix -1", "1969-12-31 23:59:59 UTC"),
+        ("unix 2023-11-14", "1699920000"),
+        ("unix 2023-11-14 12:30", "1699965000"),
+        ("2023-11-14 to unix", "1699920000"),
+        ("days until 24 dec", "40 days"),
+        ("days until 1 jan", "48 days"),
+        ("days until 2023-12-24", "40 days"),
+        ("days until 2023-11-14", "0 days"),
+        ("days until 2020-01-01", "1413 days ago"),
+        ("today + 45 days", "Friday, 29 December 2023"),
+        ("today - 14 days", "Tuesday, 31 October 2023"),
+        ("today + 2 weeks", "Tuesday, 28 November 2023"),
+        ("today + 5 workdays", "Tuesday, 21 November 2023"),
+        ("today - 3 workdays", "Thursday, 9 November 2023"),
+        ("5 workdays from today", "Tuesday, 21 November 2023"),
+        ("5 days from today", "Sunday, 19 November 2023"),
+    ]
+    for (query, want) in cases {
+        assert time_title(query) == want
+    }
+}
+
+test "time row shape, subtitles, aliases and local timezone details" {
+    let nowr = time_row("now", 1_700_000_000)
+    assert nowr.provider is .Time
+    assert nowr.id == "time:now"
+    assert nowr.category == "Time"
+    assert nowr.title == "23:13:20"
+    assert nowr.subtitle == "Tuesday, 14 November 2023 · UTC+01:00 · Unix 1700000000"
+    assert nowr.aliases.len() == 1
+    assert nowr.aliases[0] == "now"
+    assert nowr.default_action == 0
+    assert nowr.actions.len() == 1
+    assert nowr.actions[0].id == "copy"
+    assert nowr.actions[0].label == "Copy"
+    match nowr.icon {
+        .Symbol { name } => assert name == "clock",
+        _ => assert false,
+    }
+
+    let tok = time_row("time in tokyo", 1_700_000_000)
+    assert tok.id == "time:city:tokyo"
+    assert tok.title == "07:13:20"
+    assert tok.subtitle == "Tokyo · Wednesday, 15 November 2023 · UTC+09:00"
+    assert tok.aliases[0] == "time in tokyo"
+
+    let w = time_row("week number", 1_700_000_000)
+    assert w.title == "Week 46 of 2023"
+    assert w.subtitle == "ISO week · Monday, 13 November 2023 – Sunday, 19 November 2023"
+    assert w.id == "time:week"
+
+    let w2 = time_row("week number 2025-12-29", 1_700_000_000)
+    assert w2.title == "Week 1 of 2026"
+    assert w2.subtitle == "ISO week · Monday, 29 December 2025 – Sunday, 4 January 2026"
+
+    let u = time_row("unix 1700000000", 1_700_000_000)
+    assert u.id == "time:unix"
+    assert u.subtitle == "Unix 1700000000"
+
+    let ud = time_row("unix 2023-11-14", 1_700_000_000)
+    assert ud.title == "1699920000"
+    assert ud.subtitle == "2023-11-14 00:00:00 UTC"
+
+    let du = time_row("days until 24 dec", 1_700_000_000)
+    assert du.title == "40 days"
+    assert du.subtitle == "Until Sunday, 24 December 2023"
+    assert du.id == "time:days"
+
+    let td = time_row("today + 45 days", 1_700_000_000)
+    assert td.title == "Friday, 29 December 2023"
+    assert td.subtitle == "Today + 45 days"
+    assert td.id == "time:add"
+
+    let wd = time_row("today + 5 workdays", 1_700_000_000)
+    assert wd.title == "Tuesday, 21 November 2023"
+    assert wd.subtitle == "Today + 5 workdays · weekends skipped, holidays not counted"
+
+    let friday = time_row("today + 1 workday", 1_700_222_400)
+    assert friday.title == "Monday, 20 November 2023"
+    assert friday.subtitle == "Today + 1 workday · weekends skipped, holidays not counted"
+}
+
+test "days until leap day picks the next leap year and rejects overflow day" {
+    // 2025-03-01 12:00 UTC local +1 -> next 29 Feb is 2028-02-29 (1095 days).
+    let p = time_provider_test()
+    let r = p.search("days until 29 feb", false, time_ctx(1_740_830_400))
+    assert r.len() == 1
+    assert r[0].title == "1095 days"
+    assert r[0].subtitle == "Until Tuesday, 29 February 2028"
+    assert time_none("days until 257 dec")
+    assert time_none("days until 1 257")
+}
+
+test "time handles month names, case, spaces and 12h-related date forms" {
+    assert time_title("days until 24 DEC") == "40 days"
+    assert time_title("days until 24 December") == "40 days"
+    assert time_title("days until dec 24") == "40 days"
+    assert time_title("days until December 24") == "40 days"
+    assert time_title("days until 24 dec 2023") == "40 days"
+    assert time_title("days until 24 dec 2024") == "406 days"
+    assert time_title("today + 45 DAYS") == "Friday, 29 December 2023"
+    assert time_title("TODAY + 45 days") == "Friday, 29 December 2023"
+    assert time_title("today+45 days") == "Friday, 29 December 2023"
+    assert time_title("5 business days from today") == "Tuesday, 21 November 2023"
+    assert time_title("days till 24 dec") == "40 days"
+    assert time_title("days to 24 dec") == "40 days"
+    assert time_title("time  in   tokyo") == "07:13:20"
+    assert time_title("time in NEW YORK") == "17:13:20"
+}
+
+test "time rejects wrong input, unknown cities, unknown zones and overflow" {
+    let bad: Vec<str> = [
+        "",
+        "   ",
+        "time",
+        "time in",
+        "time in atlantis",
+        "time in tokyo extra",
+        "now extra",
+        "today extra",
+        "week",
+        "week number extra",
+        "week number 2025-13-01",
+        "week number 2025-02-30",
+        "week of",
+        "unix",
+        "unix abc",
+        "unix 253402300800",
+        "unix 999999999999999999999999",
+        "unix 2023-13-01",
+        "unix 2023-02-30",
+        "unix 2023-11-14 25:00",
+        "unix 2023-11-14 12:60",
+        "unix 2023-11-14 12:30 local",
+        "unix 2023-11-14 junk",
+        "unix 2023-11-14 to unix",
+        "days until",
+        "days until 31 feb",
+        "days until 32 dec",
+        "days until 0 dec",
+        "days until 24 smarch",
+        "days until 24 dec 99999",
+        "days until 257 dec",
+        "days until 1 257",
+        "today +",
+        "today + 5",
+        "today + five days",
+        "today + 100000000 days",
+        "today + 100001 workdays",
+        "today + 5 bananas",
+        "today + -5 days",
+        "5 workdays from",
+        "5 workdays tomorrow",
+        "Firefox",
+        "Visual Studio Code",
+        "Calculator",
+    ]
+    for q in bad {
+        assert time_none(q)
+    }
+    // Unknown zone mapping in the snapshot fails closed (no guessed offset).
+    let empty = time_provider(TimeZones { local_offset_sec: 0, offsets: [] })
+    assert empty.search("time in tokyo", false, time_ctx(1_700_000_000)).len() == 0
+    // Out-of-range now fails closed without trapping.
+    assert time_rows("now", std.u64.MAX).len() == 0
+    assert time_rows("today + 1 days", std.u64.MAX).len() == 0
+    let long = std.text.repeat("a", 200)
+    assert time_none(long)
+}

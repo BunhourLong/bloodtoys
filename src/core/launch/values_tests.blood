@@ -1,0 +1,457 @@
+namespace bloodtoys
+
+fn values_ctx() -> Context {
+    let ctx = context_new(1_700_000_000)
+    ctx.entropy = values_entropy_seq(1024, 0)
+    ctx
+}
+
+fn values_entropy_seq(n: u64, start: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        v.push((start + i).to_u8())
+        i += 1
+    }
+    v
+}
+
+fn values_rows(text: str, ctx: Context) -> Vec<Candidate> {
+    values_search(text, false, ctx)
+}
+
+fn values_row(text: str, ctx: Context) -> Candidate {
+    let rows = values_rows(text, ctx)
+    assert rows.len() == 1
+    rows[0].clone()
+}
+
+priv fn values_none(text: str) -> bool {
+    let ctx = values_ctx()
+    values_rows(text, ctx).len() == 0
+}
+
+priv fn values_title(text: str) -> str {
+    let r = values_row(text, values_ctx())
+    r.title.clone()
+}
+
+priv fn values_subtitle(text: str) -> str {
+    let r = values_row(text, values_ctx())
+    r.subtitle.clone()
+}
+
+test "values provider metadata and defaults" {
+    let p = ValuesProvider {}
+    assert p.id() is .Values
+    assert p.is_global()
+    assert p.weight() == 460
+    assert p.prefix() is .None
+    assert p.defaults(values_ctx()).len() == 0
+}
+
+priv layer ValuesTestEntropy: EntropySource {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let v: Vec<u8> = Vec.with_capacity<u8>(n)
+        let i: u64 = 0
+        while i < n {
+            v.push((i % 251).to_u8())
+            i += 1
+        }
+        v
+    }
+}
+
+test "values context entropy helper fills bytes from the injected service" {
+    let ctx = context_new(0)
+    assert ctx.entropy.len() == 0
+    provide { ValuesTestEntropy } {
+        values_context_fill_entropy(mut ctx) ?? ()
+    }
+    assert ctx.entropy.len() == 1024
+    assert ctx.entropy[0] == 0u8
+    assert ctx.entropy[1] == 1u8
+}
+
+test "uuid v4 and v7 from injected entropy, deterministic and fail closed" {
+    let ctx = values_ctx()
+    let a = values_row("uuid", ctx)
+    assert a.title == "00010203-0405-4607-8809-0a0b0c0d0e0f"
+    assert a.id == "value:uuid4"
+    assert a.category == "Values"
+    assert a.actions.len() == 1
+    assert a.actions[0].id == "copy"
+    assert a.aliases.len() == 1
+    assert a.aliases[0] == "uuid"
+    assert a.subtitle == "UUID v4 · random"
+
+    let b = values_row("uuid v4", values_ctx())
+    assert b.title == a.title
+    let c = values_row("GUID V4", values_ctx())
+    assert c.title == a.title
+
+    let v7 = values_row("uuid v7", values_ctx())
+    assert v7.title == "018bcfe5-6800-7001-8203-040506070809"
+    assert v7.id == "value:uuid7"
+    assert v7.subtitle == "UUID v7 · time-ordered"
+    assert values_row("guid v7", values_ctx()).title == v7.title
+
+    // A different time changes the v7 timestamp prefix.
+    let ctx2 = values_ctx()
+    ctx2.now_unix = 1_700_000_001
+    let v7b = values_row("uuid v7", ctx2)
+    assert v7b.title != v7.title
+    assert v7b.title.starts_with("018bcfe5-")
+
+    // No entropy means fail closed (no guessed randomness).
+    let empty = context_new(1_700_000_000)
+    assert values_rows("uuid", empty).len() == 0
+    assert values_rows("uuid v4", empty).len() == 0
+    assert values_rows("uuid v7", empty).len() == 0
+
+    // Short entropy and hostile time values are rejected without trapping.
+    let short = context_new(1_700_000_000)
+    short.entropy = values_entropy_seq(15, 0)
+    assert values_rows("uuid v4", short).len() == 0
+    let short9 = context_new(1_700_000_000)
+    short9.entropy = values_entropy_seq(9, 0)
+    assert values_rows("uuid v7", short9).len() == 0
+    let huge_time = values_ctx()
+    huge_time.now_unix = std.u64.MAX
+    assert values_rows("uuid v7", huge_time).len() == 0
+    let odd = values_ctx()
+    odd.entropy = values_entropy_seq(16, 0x80)
+    let v4 = values_row("uuid v4", odd)
+    assert v4.title.len() == 36
+    // Version nibble and variant nibble after masking.
+    assert v4.title.byte(14) == 52u8
+    assert v4.title.byte(19) == 56u8 || v4.title.byte(19) == 57u8 || v4.title.byte(19) == 97u8 || v4.title.byte(19) == 98u8
+}
+
+test "password generator honors length, classes, symbols and entropy" {
+    let p = values_row("password", values_ctx())
+    assert p.title.len() == 16
+    assert p.id == "value:password"
+    assert p.subtitle == "16 characters · letters, digits, symbols · never saved to history"
+    assert p.aliases[0] == "password"
+    assert p.actions[0].id == "copy"
+    assert p.category == "Values"
+
+    let p20 = values_row("password 20", values_ctx())
+    assert p20.title.len() == 20
+
+    let letters_only = values_row("password 12 letters", values_ctx())
+    assert letters_only.title.len() == 12
+    let i: u64 = 0
+    while i < letters_only.title.len() {
+        let b = letters_only.title.byte(i)
+        assert std.text.is_ascii_alpha(b)
+        i += 1
+    }
+
+    let digits_only = values_row("password 10 digits", values_ctx())
+    assert digits_only.title.len() == 10
+    let j: u64 = 0
+    while j < digits_only.title.len() {
+        assert std.text.is_ascii_digit(digits_only.title.byte(j))
+        j += 1
+    }
+
+    let no_symbols = values_row("password 24 no symbols", values_ctx())
+    assert no_symbols.title.len() == 24
+    let k: u64 = 0
+    let has_digit = false
+    let has_letter = false
+    while k < no_symbols.title.len() {
+        let b = no_symbols.title.byte(k)
+        assert std.text.is_ascii_alnum(b)
+        if std.text.is_ascii_digit(b) {
+            has_digit = true
+        } else {
+            has_letter = true
+        }
+        k += 1
+    }
+    assert has_digit && has_letter
+
+    let sym = values_row("password 32 symbols", values_ctx())
+    assert sym.title.len() == 32
+    let m: u64 = 0
+    let has_symbol = false
+    while m < sym.title.len() {
+        let b = sym.title.byte(m)
+        assert std.text.is_ascii_digit(b) || std.text.is_ascii_alpha(b) || b == 33u8 || b == 64u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 94u8 || b == 38u8 || b == 42u8 || b == 40u8 || b == 41u8 || b == 45u8 || b == 95u8 || b == 61u8 || b == 43u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 59u8 || b == 58u8 || b == 44u8 || b == 46u8 || b == 63u8 || b == 47u8
+        if !std.text.is_ascii_alnum(b) {
+            has_symbol = true
+        }
+        m += 1
+    }
+    assert has_symbol
+
+    let again = values_row("password 20", values_ctx())
+    assert again.title == p20.title
+    let ctx2 = values_ctx()
+    ctx2.entropy = values_entropy_seq(1024, 37)
+    let different = values_row("password 20", ctx2)
+    assert different.title != p20.title
+    assert different.title.len() == 20
+
+    // Default classes guarantee at least one of each class.
+    let def = values_row("password 4", values_ctx())
+    assert def.title.len() == 4
+    let has_l = false
+    let has_d = false
+    let has_s = false
+    let q: u64 = 0
+    while q < def.title.len() {
+        let b = def.title.byte(q)
+        if std.text.is_ascii_alpha(b) {
+            has_l = true
+        } else if std.text.is_ascii_digit(b) {
+            has_d = true
+        } else {
+            has_s = true
+        }
+        q += 1
+    }
+    assert has_l && has_d && has_s
+
+    // Fail closed without entropy; reject invalid lengths and class sets.
+    let empty = context_new(0)
+    assert values_rows("password", empty).len() == 0
+    assert values_none("password 3")
+    assert values_none("password 129")
+    assert values_none("password 0")
+    assert values_none("password -5")
+    assert values_none("password abc")
+    assert values_none("password 20 nothing")
+    assert values_none("password 20 no letters no digits no symbols")
+}
+
+test "hash generator supports md5, sha1, sha256 and sha512" {
+    let md5r = values_row("md5 hello", values_ctx())
+    assert md5r.title == "5d41402abc4b2a76b9719d911017c592"
+    assert md5r.subtitle == "MD5 · not for security"
+    assert md5r.category == "Values"
+    assert md5r.id == "value:hash:md5"
+    assert md5r.aliases[0] == "md5 hello"
+    assert values_title("MD5 hello") == md5r.title
+    assert values_title("hash md5 hello") == md5r.title
+
+    let sha1r = values_row("sha1 hello", values_ctx())
+    assert sha1r.title == "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+    assert sha1r.subtitle == "SHA-1 · not for security"
+    assert values_title("hash sha1 hello") == sha1r.title
+
+    let sha256r = values_row("sha256 hello", values_ctx())
+    assert sha256r.title == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert sha256r.subtitle == "SHA-256 · 256-bit"
+    assert sha256r.id == "value:hash:sha256"
+    assert values_title("hash sha256 hello") == sha256r.title
+    assert values_title("SHA256 hello") == sha256r.title
+    assert values_title("sha-256 hello") == sha256r.title
+    assert values_title("sha-1 hello") == sha1r.title
+    assert values_title("sha256 hello world") == "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+
+    let sha512r = values_row("sha512 hello", values_ctx())
+    assert sha512r.title == "9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043"
+    assert sha512r.subtitle == "SHA-512 · 512-bit"
+    assert values_title("sha-512 hello") == sha512r.title
+    assert values_title("hash md5 hello world") == "5eb63bbbe01eeed093cb22bb8f5acdc3"
+
+    assert values_none("md5")
+    assert values_none("md5 ")
+    assert values_none("hash hello")
+    assert values_none("sha3 hello")
+    let long_hash = std.text.with_capacity(2007)
+    long_hash.push("sha256 ")
+    long_hash.push(std.text.repeat("a", 2000))
+    assert values_none(long_hash)
+}
+
+test "base64 encodes and decodes strictly" {
+    assert values_title("base64 encode hello") == "aGVsbG8="
+    assert values_title("base64 encode hello world") == "aGVsbG8gd29ybGQ="
+    assert values_title("base64 encode héllo") == "aMOpbGxv"
+    let enc = values_row("base64 encode hello", values_ctx())
+    assert enc.subtitle == "Base64 · encoded"
+    assert enc.category == "Values"
+    assert enc.id == "value:base64"
+    assert enc.aliases[0] == "base64 encode hello"
+
+    let dec = values_row("base64 decode aGVsbG8=", values_ctx())
+    assert dec.title == "hello"
+    assert dec.subtitle == "Base64 · decoded"
+    assert values_title("base64 decode aGVsbG8gd29ybGQ=") == "hello world"
+    assert values_title("base64 decode aMOpbGxv") == "héllo"
+    let binary = values_row("base64 decode /w==", values_ctx())
+    assert binary.title == "0xff"
+    assert binary.subtitle == "Base64 · decoded bytes (hex)"
+    let empty_bytes = values_row("base64 decode AAEC", values_ctx())
+    assert empty_bytes.title == "0x000102"
+
+    assert values_none("base64 encode")
+    assert values_none("base64 decode")
+    assert values_none("base64 decode not-base64!")
+    assert values_none("base64 decode aGVsbG8")
+    assert values_none("base64 hello")
+    assert values_none("base64 decode aGVsbG8= extra")
+}
+
+test "url and html encode and decode" {
+    let ue = values_row("url encode hello world&x=1", values_ctx())
+    assert ue.title == "hello%20world%26x%3D1"
+    assert ue.subtitle == "URL · percent-encoded"
+    assert ue.id == "value:url"
+    assert values_title("url decode hello%20world%26x%3D1") == "hello world&x=1"
+    assert values_title("url decode hello+world") == "hello world"
+    assert values_title("url encode héllo") == "h%C3%A9llo"
+    assert values_title("url decode h%C3%A9llo") == "héllo"
+    assert values_none("url encode")
+    assert values_none("url decode")
+    assert values_none("url decode %ZZ")
+    assert values_none("url decode %00")
+    assert values_none("url decode %C3")
+    assert values_none("url foo hello")
+
+    let he = values_row("html encode <b>\"A\" & 'B'</b>", values_ctx())
+    assert he.title == "&lt;b&gt;&quot;A&quot; &amp; &#39;B&#39;&lt;/b&gt;"
+    assert he.subtitle == "HTML · encoded"
+    assert he.id == "value:html"
+    assert values_title("html decode &lt;b&gt;&quot;A&quot; &amp; &#39;B&#39;&lt;/b&gt;") == "<b>\"A\" & 'B'</b>"
+    assert values_title("html decode &lt;p&gt;Hi &amp; bye&lt;/p&gt;") == "<p>Hi & bye</p>"
+    assert values_title("html decode &#65;&#x41;&#X41;") == "AAA"
+    assert values_title("html decode &#x1F600;") == "😀"
+    let nb = std.text.from_utf8_slice([0xC2u8, 0xA0u8]) ?? ""
+    let nb_expected = std.text.with_capacity(3)
+    nb_expected.push("a")
+    nb_expected.push(nb)
+    nb_expected.push("b")
+    assert values_title("html decode a&nbsp;b") == nb_expected
+    assert values_title("html decode &bogus; &amp") == "&bogus; &amp"
+    assert values_title("html encode &copy;") == "&amp;copy;"
+    assert values_none("html encode")
+    assert values_none("html decode")
+    assert values_none("html decode &#xD800;")
+    assert values_none("html decode &#0;")
+    assert values_none("html foo hello")
+}
+
+test "number bases convert with prefixes, signs and overflow checks" {
+    assert values_title("255 to hex") == "0xff"
+    assert values_title("255 in binary") == "0b11111111"
+    assert values_title("255 to octal") == "0o377"
+    assert values_title("255 to dec") == "255"
+    assert values_title("0xff to dec") == "255"
+    assert values_title("0xFF in decimal") == "255"
+    assert values_title("0b1010 to hex") == "0xa"
+    assert values_title("0o17 to dec") == "15"
+    assert values_title("255 to base 36") == "73 (base 36)"
+    assert values_title("-255 to hex") == "-0xff"
+    assert values_title("+10 to bin") == "0b1010"
+    assert values_title("18446744073709551615 to hex") == "0xffffffffffffffff"
+    assert values_title("0xffffffffffffffff to dec") == "18446744073709551615"
+    assert values_title("convert 255 to hex") == "0xff"
+    assert values_title("255 in base 16") == "0xff"
+    let nr = values_row("255 to hex", values_ctx())
+    assert nr.subtitle == "255 = 0xff · hex 0xff · bin 0b11111111 · oct 0o377 · dec 255"
+    assert nr.category == "Values"
+    assert nr.id == "value:base"
+    assert nr.actions[0].id == "copy"
+
+    assert values_none("255")
+    assert values_none("255 to base 37")
+    assert values_none("255 to base 1")
+    assert values_none("255 to base")
+    assert values_none("255 to base x")
+    assert values_none("18446744073709551616 to hex")
+    assert values_none("0x10000000000000000 to dec")
+    assert values_none("0b102 to dec")
+    assert values_none("12,5 to hex")
+    assert values_none("zz to hex")
+    assert values_none("255 to hex extra")
+    assert values_none("255 to zz")
+}
+
+test "character by name, codepoint and html entity metadata" {
+    let snow = values_row("char snowman", values_ctx())
+    assert snow.title == "☃"
+    assert snow.subtitle == "U+2603 SNOWMAN · UTF-8 E2 98 83"
+    assert snow.category == "Values"
+    assert snow.id == "value:char"
+    assert snow.aliases[0] == "char snowman"
+    assert values_title("char u+2603") == "☃"
+    assert values_title("char 0x2603") == "☃"
+    assert values_title("char 9731") == "☃"
+    assert values_title("character snowman") == "☃"
+
+    let euro = values_row("char euro", values_ctx())
+    assert euro.title == "€"
+    assert euro.subtitle == "U+20AC EURO SIGN · UTF-8 E2 82 AC · HTML &euro;"
+    assert values_title("char €") == "€"
+
+    let heart = values_row("char heart", values_ctx())
+    assert heart.title == "♥"
+    assert heart.subtitle == "U+2665 BLACK HEART SUIT · UTF-8 E2 99 A5 · HTML &hearts;"
+
+    let emoji = values_row("char u+1f600", values_ctx())
+    assert emoji.title == "😀"
+    assert emoji.subtitle == "U+1F600 · UTF-8 F0 9F 98 80"
+
+    let nbsp = values_row("char nbsp", values_ctx())
+    assert nbsp.title == "U+00A0 NO-BREAK SPACE"
+    assert nbsp.subtitle == "U+00A0 NO-BREAK SPACE · UTF-8 C2 A0 · HTML &nbsp;"
+
+    let nl = values_row("char newline", values_ctx())
+    assert nl.title == "U+000A LINE FEED"
+    assert nl.subtitle == "U+000A LINE FEED · UTF-8 0A · HTML &#10;"
+
+    assert values_none("char")
+    assert values_none("char bogusname")
+    assert values_none("char u+d800")
+    assert values_none("char u+110000")
+    assert values_none("char u+0")
+    assert values_none("char u+zzzz")
+    assert values_none("char 0x")
+    assert values_none("char snowman extra")
+}
+
+test "lorem generates deterministic words, sentences and paragraphs" {
+    let def = values_row("lorem", values_ctx())
+    assert def.title.starts_with("Lorem ipsum dolor sit amet")
+    assert def.title.ends_with(".")
+    assert def.subtitle == "Lorem ipsum · 30 words"
+    assert def.category == "Values"
+    assert def.id == "value:lorem"
+    assert def.aliases[0] == "lorem"
+    assert values_title("lorem 5 words") == "Lorem ipsum dolor sit amet."
+    assert values_title("lorem 3") == "Lorem ipsum dolor."
+    let a = values_title("lorem 20")
+    let b = values_title("lorem 20")
+    assert a == b
+
+    let two_sent = values_row("lorem 2 sentences", values_ctx())
+    assert two_sent.subtitle == "Lorem ipsum · 2 sentences"
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < two_sent.title.len() {
+        if two_sent.title.byte(i) == 46u8 {
+            count += 1
+        }
+        i += 1
+    }
+    assert count == 2
+    assert two_sent.title.ends_with(".")
+
+    let paras = values_row("lorem 2 paragraphs", values_ctx())
+    assert paras.subtitle == "Lorem ipsum · 2 paragraphs"
+    assert paras.title.contains("\n\n")
+    assert paras.title.starts_with("Lorem ipsum")
+
+    assert values_none("lorem 0")
+    assert values_none("lorem -1")
+    assert values_none("lorem 10000")
+    assert values_none("lorem abc")
+    assert values_none("lorem 5 bananas")
+    assert values_none("lorem 2 sentences extra")
+}

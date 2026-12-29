@@ -1,0 +1,288 @@
+namespace bloodtoys
+
+enum AnswersMixed {
+    Units(UnitProvider)
+    Time(TimeProvider)
+    Values(ValuesProvider)
+    Timers(TimersProvider)
+}
+
+impl Provider for AnswersMixed {
+    fn id(p: AnswersMixed) -> ProviderId {
+        match p {
+            .Units(u) => u.id(),
+            .Time(t) => t.id(),
+            .Values(v) => v.id(),
+            .Timers(t) => t.id(),
+        }
+    }
+    fn prefix(p: AnswersMixed) -> Option<str> {
+        match p {
+            .Units(u) => u.prefix(),
+            .Time(t) => t.prefix(),
+            .Values(v) => v.prefix(),
+            .Timers(t) => t.prefix(),
+        }
+    }
+    fn is_global(p: AnswersMixed) -> bool {
+        match p {
+            .Units(u) => u.is_global(),
+            .Time(t) => t.is_global(),
+            .Values(v) => v.is_global(),
+            .Timers(t) => t.is_global(),
+        }
+    }
+    fn weight(p: AnswersMixed) -> i64 {
+        match p {
+            .Units(u) => u.weight(),
+            .Time(t) => t.weight(),
+            .Values(v) => v.weight(),
+            .Timers(t) => t.weight(),
+        }
+    }
+    fn defaults(p: AnswersMixed, ctx: Context) -> Vec<Candidate> {
+        match p {
+            .Units(u) => u.defaults(ctx),
+            .Time(t) => t.defaults(ctx),
+            .Values(v) => v.defaults(ctx),
+            .Timers(t) => t.defaults(ctx),
+        }
+    }
+    fn search(p: AnswersMixed, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        match p {
+            .Units(u) => u.search(text, direct, ctx),
+            .Time(t) => t.search(text, direct, ctx),
+            .Values(v) => v.search(text, direct, ctx),
+            .Timers(t) => t.search(text, direct, ctx),
+        }
+    }
+}
+
+fn answers_zones() -> TimeZones {
+    let offsets: Vec<TimeZoneOffset> = [
+        TimeZoneOffset { zone_id: "Tokyo Standard Time", offset_sec: 32400 },
+        TimeZoneOffset { zone_id: "Eastern Standard Time", offset_sec: -18000 },
+    ]
+    TimeZones { local_offset_sec: 3600, offsets }
+}
+
+fn answers_entropy() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(1024)
+    let i: u64 = 0
+    while i < 1024 {
+        v.push((i % 251).to_u8())
+        i += 1
+    }
+    v
+}
+
+fn answers_ctx() -> Context {
+    let ctx = context_new(1_700_000_000)
+    ctx.entropy = answers_entropy()
+    ctx
+}
+
+test "answer providers register ids, strings and stay out of history" {
+    assert provider_id_str(.Units) == "units"
+    assert provider_id_str(.Time) == "time"
+    assert provider_id_str(.Values) == "values"
+    assert provider_id_str(.Timers) == "timers"
+    assert parse_provider_id("units") is .Some(.Units)
+    assert parse_provider_id("time") is .Some(.Time)
+    assert parse_provider_id("values") is .Some(.Values)
+    assert parse_provider_id("timers") is .Some(.Timers)
+    assert provider_prefix(.Units) is .None
+    assert provider_prefix(.Time) is .None
+    assert provider_prefix(.Values) is .None
+    assert provider_prefix(.Timers) is .None
+    assert !history_provider_allowed(.Units)
+    assert !history_provider_allowed(.Time)
+    assert !history_provider_allowed(.Values)
+    assert !history_provider_allowed(.Timers)
+    assert history_provider_allowed(.Apps)
+}
+
+test "all new providers answer through the shared query pipeline" {
+    let ps: Vec<AnswersMixed> = [
+        AnswersMixed.Units(unit_provider()),
+        AnswersMixed.Time(time_provider(answers_zones())),
+        AnswersMixed.Values(values_provider()),
+        AnswersMixed.Timers(timers_provider(timer_store_new())),
+    ]
+    let reg = registry_new(move ps)
+    let ctx = answers_ctx()
+
+    let u = query(reg, "10 km in mi", ctx)
+    assert u.len() == 1
+    assert u[0].provider is .Units
+    assert u[0].title == "6.2137119224 mi"
+
+    let t = query(reg, "time in tokyo", ctx)
+    assert t.len() == 1
+    assert t[0].provider is .Time
+    assert t[0].title == "07:13:20"
+
+    let v = query(reg, "sha256 hello", ctx)
+    assert v.len() == 1
+    assert v[0].provider is .Values
+    assert v[0].title == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+    let p = query(reg, "password 12", ctx)
+    assert p.len() == 1
+    assert p[0].provider is .Values
+    assert p[0].title.len() == 12
+
+    let tm = query(reg, "timer 5 min tea", ctx)
+    assert tm.len() == 1
+    assert tm[0].provider is .Timers
+    assert tm[0].title == "Tea — 5 min"
+
+    let al = query(reg, "alarm 7:30", ctx)
+    assert al.len() == 1
+    assert al[0].provider is .Timers
+    assert al[0].title == "Alarm — 07:30"
+
+    // max_results=0 returns nothing; disabled providers stay silent.
+    let zero = context_new(1_700_000_000)
+    zero.max_results = 0
+    assert query(reg, "10 km in mi", zero).len() == 0
+    assert query(reg, "sha256 hello", zero).len() == 0
+    registry_disable(mut reg, .Values)
+    assert query(reg, "sha256 hello", ctx).len() == 0
+    assert query(reg, "uuid", ctx).len() == 0
+    assert query(reg, "10 km in mi", ctx).len() == 1
+}
+
+test "password and other answer rows are never recorded or serialized in history" {
+    let ctx = answers_ctx()
+    let vp = values_provider()
+    let rows = vp.search("password 16", false, ctx)
+    assert rows.len() == 1
+    let secret = rows[0].title.clone()
+    assert secret.len() == 16
+    assert rows[0].id == "value:password"
+    assert rows[0].aliases[0] == "password 16"
+    assert !rows[0].aliases[0].contains(secret)
+
+    let state = history_state_new()
+    assert !history_state_record_use(mut state, rows[0], 1_700_000_000)
+    assert history_state_len(state) == 0
+    let encoded = history_serialize(state)
+    assert encoded.len() == 0
+    assert !encoded.contains(secret)
+
+    let up = unit_provider()
+    let us = up.search("10 km in mi", false, ctx)
+    assert us.len() == 1
+    assert !history_state_record_use(mut state, us[0], 1_700_000_000)
+    let tp = time_provider(answers_zones())
+    let ts = tp.search("now", false, ctx)
+    assert ts.len() == 1
+    assert !history_state_record_use(mut state, ts[0], 1_700_000_000)
+    let tmp = timers_provider(timer_store_new())
+    let tms = tmp.search("timer 5 min tea", false, ctx)
+    assert tms.len() == 1
+    assert !history_state_record_use(mut state, tms[0], 1_700_000_000)
+    assert history_state_len(state) == 0
+
+    // A hand-written history line naming one of the new providers is skipped.
+    let line = "v1\tvalues\tvalue:password\tsecret\tsub\tcat\t\t\tcopy\tCopy\tEnter\tnone\t1\t1700000000\n"
+    let parsed = history_parse(line)
+    assert history_state_len(parsed) == 0
+}
+
+priv fn answers_names() -> Vec<str> {
+    let raw: str = "Firefox|Google Chrome|Microsoft Edge|Brave|Opera|Vivaldi|Safari|Chromium|Tor Browser|Arc|Visual Studio Code|Visual Studio|IntelliJ IDEA|PyCharm|WebStorm|Android Studio|Eclipse|NetBeans|Sublime Text|Notepad++|Vim|Neovim|Emacs|Git Bash|GitHub Desktop|GitKraken|Sourcetree|Docker Desktop|Postman|Insomnia|DBeaver|MySQL Workbench|pgAdmin|Xcode|Unity Hub|Unreal Engine|Blender|Godot|Rider|CLion|RubyMine|GoLand|PhpStorm|DataGrip|Zed|Cursor|Windsurf|Microsoft Word|Microsoft Excel|Microsoft PowerPoint|Microsoft Outlook|Microsoft OneNote|Microsoft Teams|Microsoft Access|Microsoft Publisher|LibreOffice|LibreOffice Writer|LibreOffice Calc|OpenOffice|WPS Office|Google Docs|Notion|Obsidian|Evernote|OneNote|Todoist|Trello|ClickUp|Asana|VLC media player|Spotify|iTunes|Apple Music|Amazon Music|Tidal|Audacity|OBS Studio|DaVinci Resolve|Adobe Premiere Pro|Adobe Photoshop|Adobe Illustrator|Adobe Lightroom|Adobe Acrobat Reader|GIMP|Inkscape|Krita|HandBrake|Shotcut|Kdenlive|Foobar2000|MusicBee|Plex|Kodi|Discord|Slack|Zoom|Skype|WhatsApp|Telegram|Signal|Element|Mattermost|Google Meet|Webex|TeamViewer|AnyDesk|RustDesk|PuTTY|WinSCP|FileZilla|Steam|Epic Games Launcher|GOG Galaxy|EA app|Ubisoft Connect|Battle.net|Xbox app|Roblox|Minecraft Launcher|League of Legends|Valorant|Counter-Strike 2|Dota 2|Fortnite|Apex Legends|Rocket League|Among Us|Stardew Valley|Hades|Cyberpunk 2077|Elden Ring|Baldur's Gate 3|Grand Theft Auto V|The Sims 4|7-Zip|WinRAR|PeaZip|Everything|PowerToys|Rufus|Etcher|Bitwarden|KeePassXC|1Password|LastPass|NordPass|Adobe Creative Cloud|Creative Cloud|CCleaner|Malwarebytes|Windows Defender|Windows Security|Windows Terminal|PowerShell|Command Prompt|Windows PowerShell|Task Manager|Control Panel|Settings|File Explorer|Registry Editor|Device Manager|Disk Management|Event Viewer|Resource Monitor|System Information|Snipping Tool|Paint|Paint 3D|Photos|Camera|Calculator|Calendar|Clock|Alarms & Clock|Notepad|WordPad|Sticky Notes|Voice Recorder|Media Player|Movies & TV|Groove Music|Microsoft Store|Xbox Game Bar|Weather|Maps|Mail|People|To Do|Phone Link|Your Phone|Remote Desktop Connection|Quick Assist|Magnifier|On-Screen Keyboard|Narrator|Character Map|Time & Language|Date & Time|Region|Language Settings|Keyboard Settings|Mouse Settings|Display Settings|Sound Settings|Network Settings|Bluetooth Settings|Wi-Fi Settings|VPN Settings|Power Settings|Storage Settings|Update Settings|Security Settings|Privacy Settings|Personalization|Background Settings|Theme Settings|Lock Screen Settings|Taskbar Settings|Start Settings|Search Settings|Multitasking Settings|Projecting Settings|Clipboard Settings|Notification Settings|Focus Assist|Night Light|Windows Update|DirectX Diagnostic Tool|System Configuration|Computer Management|Services|Task Scheduler|Performance Monitor|Command Palette|PowerToys Run|PowerToys Awake|PowerToys FancyZones|PowerToys Keyboard Manager|PowerToys Color Picker|PowerToys Text Extractor|PowerToys Screen Ruler|PowerToys Peek|PowerToys Mouse Utilities|PowerToys Advanced Paste|PowerToys Always On Top|PowerToys Crop and Lock|PowerToys Quick Accent|PowerToys Shortcut Guide|PowerToys Registry Preview|PowerToys Hosts File Editor|PowerToys Environment Variables|PowerToys Image Resizer|PowerToys PowerRename|PowerToys File Locksmith|PowerToys New+|PowerToys Mouse Without Borders|PowerToys Command Not Found|PowerToys Light Switch|PowerToys ZoomIt|Timer|Timers|Alarm|Alarms|Alarm Clock|Focus Timer|Pomodoro Timer|Stopwatch|Timely|Clockify|Time Machine|Time Tracker|Password Manager|Password Safe|Password Generator|Base64 Encoder|URL Builder|HTML Editor|UUID Generator|Hash Calculator|Lorem Ipsum Generator|Days of Wonder|Week Planner|Unit Converter|Calc|Calculator Plus|Word|Excel|OneNote|Windows Media Player|Windows Media Center|Windows Fax and Scan|Windows Mobility Center|Windows PowerShell ISE|Windows Sandbox|Windows Subsystem for Linux|Windows Terminal Preview|Microsoft Edge Beta|Microsoft Edge Dev|Microsoft Edge Canary|Google Chrome Beta|Google Chrome Dev|Google Chrome Canary|Firefox Developer Edition|Firefox Nightly|Mozilla Thunderbird|Mozilla SeaMonkey|Thunderbird|Notion Calendar|Google Drive|Microsoft OneDrive|Dropbox|Box|MEGA|pCloud|iCloud|iCloud Drive|Nextcloud|Syncthing|Resilio Sync|Google Photos|Apple Photos|IrfanView|XnView|FastStone Image Viewer|ImageGlass|ShareX|Greenshot|Lightshot|Flameshot|Snagit|Camtasia|Bandicam|OBS Studio Portable|Streamlabs Desktop|Twitch Studio|Voicemod|Equalizer APO|Peace Equalizer|VoiceMeeter|NVIDIA App|GeForce Experience|AMD Software|Intel Graphics Command Center|MSI Afterburner|HWMonitor|CPU-Z|GPU-Z|CrystalDiskInfo|CrystalDiskMark|SpeedFan|HWiNFO|Core Temp|Open Hardware Monitor|Process Explorer|Process Hacker|AutoHotkey|AutoIt|PowerShell 7|Windows Admin Center|Hyper-V Manager|VirtualBox|VMware Workstation|QEMU|Wireshark|Nmap|Zenmap|Fiddler|Charles Proxy|Proxifier|Clash Verge|Clash for Windows|v2rayN|WireGuard|OpenVPN Connect|Tailscale|ZeroTier|NordVPN|ExpressVPN|Surfshark|Private Internet Access|Mullvad VPN|Proton VPN|Bitwarden Desktop|KeePass|KeePass2|RoboForm|Dashlane|Sticky Password|Duplicati|Backblaze|Carbonite|Acronis True Image|Macrium Reflect|Clonezilla|Veeam Agent|Paragon Backup|EaseUS Todo Backup|AOMEI Backupper|Sandboxie|Windows Firewall|Windows Task Manager|Windows Command Processor|Windows Explorer|Windows Installer|Windows Script Host|Windows Media Player Legacy|Windows Photo Viewer|Windows Journal|Windows Reader|Windows Store|Windows Maps|Windows Mail|Windows Calendar|Windows Camera|Windows Clock|Windows Calculator|Windows Notepad|Windows Paint|Windows Snip|Windows Search|Windows Security Center|Windows Defender Firewall|Windows Defender Antivirus|Windows Update Assistant|Windows Update Medic Service"
+    let names: Vec<str> = std.text.split(raw, "|")
+    let fixture = launch_fixture_candidates(500)
+    let i: u64 = 0
+    while names.len() < 500 && i < fixture.len() {
+        names.push(fixture[i].title.clone())
+        i += 1
+    }
+    assert names.len() == 500
+    names
+}
+
+priv fn answers_registry() -> Registry<AnswersMixed> {
+    let ps: Vec<AnswersMixed> = [
+        AnswersMixed.Units(unit_provider()),
+        AnswersMixed.Time(time_provider(answers_zones())),
+        AnswersMixed.Values(values_provider()),
+        AnswersMixed.Timers(timers_provider(timer_store_new())),
+    ]
+    registry_new(move ps)
+}
+
+test "500 common app names bring up no answer from any new provider" {
+    let names = answers_names()
+    assert names.len() == 500
+    let reg = answers_registry()
+    let ctx = answers_ctx()
+    for name in names {
+        let rows = query(reg, name, ctx)
+        assert rows.len() == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn answers_miss_budget_probe(names: [str], time: TimeProvider, timers: TimersProvider) {
+    let ctx = context_new(1_700_000_000)
+    let units = unit_provider()
+    let values = values_provider()
+    for name in names {
+        assert units.search(name, false, ctx).len() == 0
+        assert time.search(name, false, ctx).len() == 0
+        assert values.search(name, false, ctx).len() == 0
+        assert timers.search(name, false, ctx).len() == 0
+    }
+}
+
+test "launcher bench report includes the new local answers" {
+    let rows: Vec<LaunchBenchRow> = [
+        LaunchBenchRow { query: "fire", samples: 10, p50_ns: 100_000, p95_ns: 150_000, p99_ns: 200_000 },
+    ]
+    let text = format_launch_bench_report(rows, 10)
+    assert text.contains("local answers:")
+    assert text.contains("10 km in mi -> 6.2137119224 mi")
+    assert text.contains("time in tokyo -> 07:13:20 (Tokyo · Wednesday, 15 November 2023 · UTC+09:00)")
+    assert text.contains("sha256 hello -> 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+    assert text.contains("uuid v4 -> 00010203-0405-4607-8809-0a0b0c0d0e0f")
+    assert text.contains("timer 5 min tea -> Tea — 5 min (Ends in 5 min · Timer)")
+    assert text.contains("alarm 7:30 -> Alarm — 07:30 (Next at 07:30)")
+}
+
+test "answer providers miss ordinary app names without allocation" {
+    let names: Vec<str> = [
+        "Firefox",
+        "Google Chrome",
+        "Visual Studio Code",
+        "Character Map",
+        "Password Manager",
+        "Alarm Clock",
+        "Alarms & Clock",
+        "Time & Language",
+        "Base64 Encoder",
+        "URL Builder",
+        "HTML Editor",
+        "UUID Generator",
+        "Hash Calculator",
+        "Lorem Ipsum",
+        "Timer",
+        "Timer 5x",
+        "Week Planner",
+        "Days of Wonder",
+        "7-Zip",
+        "1Password",
+        "Week number one",
+        "Today's Best",
+        "Time",
+        "Days",
+        "Unix",
+    ]
+    let tp = time_provider(answers_zones())
+    let tmp = timers_provider(timer_store_new())
+    answers_miss_budget_probe(names, tp, tmp)
+    let names2 = answers_names()
+    answers_miss_budget_probe(names2.view_of(), tp, tmp)
+}

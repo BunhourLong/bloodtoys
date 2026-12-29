@@ -86,6 +86,12 @@ priv fn history_provider_allowed(provider: ProviderId) -> bool {
         .Shell => false,
         .Calculator => false,
         .History => false,
+        // Local answers are ephemeral and may contain secrets (generated
+        // passwords): never persisted or replayed from history.
+        .Units => false,
+        .Time => false,
+        .Values => false,
+        .Timers => false,
         _ => true,
     }
 }

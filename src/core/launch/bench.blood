@@ -257,6 +257,8 @@ priv fn format_launch_bench_report(rows: [LaunchBenchRow], iterations: u64) -> s
     } else {
         out.push("P4: FAIL (a query shape missed the 33 ms p99 gate)\n")
     }
+    out.push("\n")
+    out.push(answers_bench_sample_text())
     out
 }
 

@@ -20,6 +20,13 @@ priv struct Context {
     pub now_unix: u64
     pub max_results: u64
     pub frecency: FrecencyIndex
+    /// Fresh bytes from the system's secure random source for one query
+    /// (fill with `values_context_fill_entropy` before querying). Empty means
+    /// random value generation fails closed.
+    pub entropy: Vec<u8> = []
+    /// User's decimal separator setting: false = point, true = comma. Input
+    /// accepts both; results follow this and show both forms.
+    pub decimal_comma: bool = false
 }
 
 priv fn context_new(now_unix: u64) -> Context {
@@ -27,6 +34,8 @@ priv fn context_new(now_unix: u64) -> Context {
         now_unix,
         max_results: DEFAULT_MAX_RESULTS,
         frecency: frecency_index_new(),
+        entropy: [],
+        decimal_comma: false,
     }
 }
 

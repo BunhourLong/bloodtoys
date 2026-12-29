@@ -1,0 +1,221 @@
+namespace bloodtoys
+
+// Local-answer provider benchmarks: `blood bench -k launch` runs the
+// `bench_answers_*` functions below alongside the 5,000-app pipeline.
+// Setup (zone snapshot, entropy buffer, provider/store construction) happens
+// before the first b.step(); the miss benchmarks cover the additive cost of the
+// four providers on an ordinary global keystroke.
+
+priv fn answers_bench_checksum(rows: [Candidate]) -> u64 {
+    let acc: u64 = rows.len()
+    for r in rows {
+        acc = acc.wrapping_add(r.title.len()).wrapping_add(r.subtitle.len())
+    }
+    acc
+}
+
+priv fn answers_bench_ctx() -> Context {
+    let ctx = context_new(1_700_000_000)
+    let e: Vec<u8> = Vec.with_capacity<u8>(1024)
+    let i: u64 = 0
+    while i < 1024 {
+        e.push((i % 251).to_u8())
+        i += 1
+    }
+    ctx.entropy = e
+    ctx
+}
+
+priv fn answers_bench_zones() -> TimeZones {
+    let offsets: Vec<TimeZoneOffset> = [
+        TimeZoneOffset { zone_id: "Tokyo Standard Time", offset_sec: 32400 },
+        TimeZoneOffset { zone_id: "Eastern Standard Time", offset_sec: -18000 },
+    ]
+    TimeZones { local_offset_sec: 3600, offsets }
+}
+
+pub fn bench_answers_units_hit(mut b: std.perf.Bencher) -> u64 {
+    let p = unit_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("10 km in mi", false, ctx)
+        acc = acc.wrapping_add(answers_bench_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_answers_units_miss(mut b: std.perf.Bencher) -> u64 {
+    let p = unit_provider()
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("Firefox", false, ctx)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
+pub fn bench_answers_time_hit(mut b: std.perf.Bencher) -> u64 {
+    let p = time_provider(answers_bench_zones())
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("time in tokyo", false, ctx)
+        acc = acc.wrapping_add(answers_bench_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_answers_time_miss(mut b: std.perf.Bencher) -> u64 {
+    let p = time_provider(answers_bench_zones())
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("Firefox", false, ctx)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
+pub fn bench_answers_values_hash(mut b: std.perf.Bencher) -> u64 {
+    let p = values_provider()
+    let ctx = answers_bench_ctx()
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("sha256 hello", false, ctx)
+        acc = acc.wrapping_add(answers_bench_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_answers_values_uuid(mut b: std.perf.Bencher) -> u64 {
+    let p = values_provider()
+    let ctx = answers_bench_ctx()
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("uuid v4", false, ctx)
+        acc = acc.wrapping_add(answers_bench_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_answers_values_password(mut b: std.perf.Bencher) -> u64 {
+    let p = values_provider()
+    let ctx = answers_bench_ctx()
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("password 20", false, ctx)
+        acc = acc.wrapping_add(answers_bench_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_answers_values_miss(mut b: std.perf.Bencher) -> u64 {
+    let p = values_provider()
+    let ctx = answers_bench_ctx()
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("Firefox", false, ctx)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
+pub fn bench_answers_timers_hit(mut b: std.perf.Bencher) -> u64 {
+    let p = timers_provider(timer_store_new())
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("timer 5 min tea", false, ctx)
+        acc = acc.wrapping_add(answers_bench_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_answers_timers_alarm(mut b: std.perf.Bencher) -> u64 {
+    let p = timers_provider(timer_store_new())
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("alarm 7:30", false, ctx)
+        acc = acc.wrapping_add(answers_bench_checksum(rows))
+    }
+    acc
+}
+
+pub fn bench_answers_timers_miss(mut b: std.perf.Bencher) -> u64 {
+    let p = timers_provider(timer_store_new())
+    let ctx = context_new(1_700_000_000)
+    let acc: u64 = 0
+    while b.step() {
+        let rows = p.search("Firefox", false, ctx)
+        acc = acc.wrapping_add(rows.len())
+    }
+    acc
+}
+
+/// Additive cost of all four answer providers on one ordinary global keystroke.
+pub fn bench_answers_global_miss(mut b: std.perf.Bencher) -> u64 {
+    let units = unit_provider()
+    let time = time_provider(answers_bench_zones())
+    let values = values_provider()
+    let timers = timers_provider(timer_store_new())
+    let ctx = answers_bench_ctx()
+    let acc: u64 = 0
+    while b.step() {
+        let total = units.search("Firefox", false, ctx).len() + time.search("Firefox", false, ctx).len() + values.search("Firefox", false, ctx).len() + timers.search("Firefox", false, ctx).len()
+        acc = acc.wrapping_add(total)
+    }
+    acc
+}
+
+priv fn answers_sample_line(mut out: str, query: str, title: str, subtitle: str) {
+    out.push("  ")
+    out.push(query)
+    out.push(" -> ")
+    out.push(title)
+    if subtitle.len() > 0 {
+        out.push(" (")
+        out.push(subtitle)
+        out.push(")")
+    }
+    out.push("\n")
+}
+
+/// Human-readable sample answers printed by the local launcher bench CLI as a
+/// real check of the new providers through their normal entry points.
+priv fn answers_bench_sample_text() -> str {
+    let out = std.text.with_capacity(512)
+    out.push("local answers:\n")
+    let ctx = answers_bench_ctx()
+    let units = unit_provider()
+    let ur = units.search("10 km in mi", false, ctx)
+    if ur.len() > 0 {
+        answers_sample_line(mut out, "10 km in mi", ur[0].title, ur[0].subtitle)
+    }
+    let time = time_provider(answers_bench_zones())
+    let tr = time.search("time in tokyo", false, ctx)
+    if tr.len() > 0 {
+        answers_sample_line(mut out, "time in tokyo", tr[0].title, tr[0].subtitle)
+    }
+    let values = values_provider()
+    let vr = values.search("sha256 hello", false, ctx)
+    if vr.len() > 0 {
+        answers_sample_line(mut out, "sha256 hello", vr[0].title, vr[0].subtitle)
+    }
+    let urand = values.search("uuid v4", false, ctx)
+    if urand.len() > 0 {
+        answers_sample_line(mut out, "uuid v4", urand[0].title, urand[0].subtitle)
+    }
+    let timers = timers_provider(timer_store_new())
+    let tm = timers.search("timer 5 min tea", false, ctx)
+    if tm.len() > 0 {
+        answers_sample_line(mut out, "timer 5 min tea", tm[0].title, tm[0].subtitle)
+    }
+    let al = timers.search("alarm 7:30", false, ctx)
+    if al.len() > 0 {
+        answers_sample_line(mut out, "alarm 7:30", al[0].title, al[0].subtitle)
+    }
+    out
+}

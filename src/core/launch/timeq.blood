@@ -1,0 +1,1359 @@
+namespace bloodtoys
+
+// Time provider: local clock answers, city times mapped to Windows time zone
+// IDs, ISO week numbers, Unix timestamps both ways, date differences and
+// calendar/work-day arithmetic. Pure: no hidden clock (now comes from Context)
+// and no Win32. City offsets come from the injectable `TimeZoneRules` service
+// (`time_zones_resolve`) so daylight-saving rules belong to the system.
+
+priv const TIME_WEIGHT: i64 = 470
+priv const TIME_MAX_INPUT_BYTES: u64 = 160
+priv const TIME_MIN_UNIX: i64 = -62_135_596_800
+priv const TIME_MAX_UNIX: i64 = 253_402_300_799
+priv const TIME_MIN_DAYS: i64 = -719_162
+priv const TIME_MAX_DAYS: i64 = 2_932_896
+priv const TIME_MAX_ADD_DAYS: i64 = 1_000_000
+priv const TIME_MAX_WORKDAYS: i64 = 100_000
+
+@derive(Copy, Eq, Show)
+priv struct CalDate {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+}
+
+@derive(Copy, Eq, Show)
+priv struct TimeParts {
+    pub date: CalDate
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub weekday: u8
+}
+
+@derive(Eq, Show)
+priv struct TimeZoneOffset {
+    pub zone_id: str
+    pub offset_sec: i64
+}
+
+@derive(Eq, Show)
+priv struct TimeZones {
+    pub local_offset_sec: i64
+    pub offsets: Vec<TimeZoneOffset>
+}
+
+priv struct TimeCity {
+    pub display: str
+    pub zone_id: str
+}
+
+priv struct TimeCityDef {
+    pub display: str
+    pub zone_id: str
+    pub aliases: str
+}
+
+/// System time zone rule source. Task 13/platform supplies a live layer over
+/// Windows dynamic time zone APIs; tests use a deterministic layer.
+priv service TimeZoneRules {
+    fn offset_at(zone_id: str, unix_sec: i64) -> Option<i64>
+    fn local_offset_at(unix_sec: i64) -> Option<i64>
+}
+
+/// display|alias|alias|...|Windows zone id, one city per line.
+priv const TIME_CITY_TABLE: str = "UTC|utc|universal|UTC
+London|london|GMT Standard Time
+Dublin|dublin|GMT Standard Time
+Lisbon|lisbon|GMT Standard Time
+Paris|paris|Romance Standard Time
+Madrid|madrid|Romance Standard Time
+Brussels|brussels|Romance Standard Time
+Copenhagen|copenhagen|Romance Standard Time
+Berlin|berlin|W. Europe Standard Time
+Rome|rome|W. Europe Standard Time
+Amsterdam|amsterdam|W. Europe Standard Time
+Stockholm|stockholm|W. Europe Standard Time
+Oslo|oslo|W. Europe Standard Time
+Vienna|vienna|W. Europe Standard Time
+Zurich|zurich|W. Europe Standard Time
+Prague|prague|Central Europe Standard Time
+Budapest|budapest|Central Europe Standard Time
+Belgrade|belgrade|Central Europe Standard Time
+Warsaw|warsaw|Central European Standard Time
+Athens|athens|FLE Standard Time
+Helsinki|helsinki|FLE Standard Time
+Kyiv|kyiv|kiev|FLE Standard Time
+Bucharest|bucharest|FLE Standard Time
+Sofia|sofia|FLE Standard Time
+Riga|riga|FLE Standard Time
+Tallinn|tallinn|FLE Standard Time
+Vilnius|vilnius|FLE Standard Time
+Istanbul|istanbul|Turkey Standard Time
+Moscow|moscow|Russian Standard Time
+Cairo|cairo|Egypt Standard Time
+Johannesburg|johannesburg|South Africa Standard Time
+Cape Town|cape town|South Africa Standard Time
+Lagos|lagos|W. Central Africa Standard Time
+Nairobi|nairobi|E. Africa Standard Time
+Jerusalem|jerusalem|Israel Standard Time
+Tel Aviv|tel aviv|Israel Standard Time
+Reykjavik|reykjavik|Greenwich Standard Time
+Dubai|dubai|Arabian Standard Time
+Tehran|tehran|Iran Standard Time
+Karachi|karachi|Pakistan Standard Time
+Delhi|delhi|new delhi|India Standard Time
+Mumbai|mumbai|bombay|India Standard Time
+Kolkata|kolkata|calcutta|India Standard Time
+Dhaka|dhaka|Bangladesh Standard Time
+Bangkok|bangkok|SE Asia Standard Time
+Jakarta|jakarta|SE Asia Standard Time
+Hanoi|hanoi|SE Asia Standard Time
+Singapore|singapore|Singapore Standard Time
+Kuala Lumpur|kuala lumpur|Singapore Standard Time
+Manila|manila|Singapore Standard Time
+Hong Kong|hong kong|China Standard Time
+Beijing|beijing|China Standard Time
+Shanghai|shanghai|China Standard Time
+Taipei|taipei|Taipei Standard Time
+Tokyo|tokyo|Tokyo Standard Time
+Osaka|osaka|Tokyo Standard Time
+Seoul|seoul|Korea Standard Time
+Sydney|sydney|AUS Eastern Standard Time
+Melbourne|melbourne|AUS Eastern Standard Time
+Brisbane|brisbane|E. Australia Standard Time
+Perth|perth|W. Australia Standard Time
+Auckland|auckland|New Zealand Standard Time
+New York|new york|nyc|Eastern Standard Time
+Boston|boston|Eastern Standard Time
+Washington|washington|washington dc|Eastern Standard Time
+Miami|miami|Eastern Standard Time
+Toronto|toronto|Eastern Standard Time
+Chicago|chicago|Central Standard Time
+Dallas|dallas|Central Standard Time
+Houston|houston|Central Standard Time
+Denver|denver|Mountain Standard Time
+Salt Lake City|salt lake city|Mountain Standard Time
+Phoenix|phoenix|US Mountain Standard Time
+Los Angeles|los angeles|la|Pacific Standard Time
+San Francisco|san francisco|sf|Pacific Standard Time
+Seattle|seattle|Pacific Standard Time
+Vancouver|vancouver|Pacific Standard Time
+Anchorage|anchorage|Alaskan Standard Time
+Honolulu|honolulu|Hawaiian Standard Time
+Mexico City|mexico city|Central Standard Time (Mexico)
+Sao Paulo|sao paulo|são paulo|rio de janeiro|rio|E. South America Standard Time
+Buenos Aires|buenos aires|Argentina Standard Time
+Santiago|santiago|Pacific SA Standard Time
+Bogota|bogota|bogotá|lima|SA Pacific Standard Time
+Caracas|caracas|Venezuela Standard Time"
+
+priv fn time_line_end(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n && s.byte(i) != 10u8 {
+        i += 1
+    }
+    if i > from && s.byte(i - 1) == 13u8 {
+        i - 1
+    } else {
+        i
+    }
+}
+
+priv fn time_line_next(s: str, end: u64) -> u64 {
+    if end >= s.len() {
+        s.len()
+    } else {
+        end + 1
+    }
+}
+
+priv fn time_first_pipe(s: str, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i < to {
+        if s.byte(i) == 124u8 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn time_last_pipe(s: str, from: u64, to: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i = from
+    while i < to {
+        if s.byte(i) == 124u8 {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn time_city_lookup(name: str) -> Option<TimeCity> {
+    let q: view str = name.trim_view()
+    if q.len() == 0 {
+        return .None
+    }
+    let n = TIME_CITY_TABLE.len()
+    let start: u64 = 0
+    while start < n {
+        let end = time_line_end(TIME_CITY_TABLE, start)
+        let .Some(first) = time_first_pipe(TIME_CITY_TABLE, start, end) else {
+            start = time_line_next(TIME_CITY_TABLE, end)
+            continue
+        }
+        let .Some(last) = time_last_pipe(TIME_CITY_TABLE, start, end) else {
+            start = time_line_next(TIME_CITY_TABLE, end)
+            continue
+        }
+        if first != last {
+            // Fields before the zone id are display + pipe-separated aliases.
+            let fields_end = last
+            let mut_cursor = start
+            while mut_cursor <= fields_end {
+                let next = match time_first_pipe(TIME_CITY_TABLE, mut_cursor, fields_end + 1) {
+                    .Some(p) => p,
+                    .None => fields_end,
+                }
+                let field: view str = TIME_CITY_TABLE[mut_cursor..next]
+                if field.len() == q.len() && std.text.eq_ignore_ascii_case(field, q) {
+                    let display_v: view str = TIME_CITY_TABLE[start..first]
+                    let zone_v: view str = TIME_CITY_TABLE[last + 1..end]
+                    let display = display_v.to_owned()
+                    let zone = zone_v.to_owned()
+                    return .Some(TimeCity { display, zone_id: zone })
+                }
+                if next == fields_end {
+                    break
+                }
+                mut_cursor = next + 1
+            }
+        }
+        start = time_line_next(TIME_CITY_TABLE, end)
+    }
+    .None
+}
+
+priv fn time_cities() -> Vec<TimeCityDef> {
+    let out: Vec<TimeCityDef> = Vec.with_capacity<TimeCityDef>(96)
+    let n = TIME_CITY_TABLE.len()
+    let start: u64 = 0
+    while start < n {
+        let end = time_line_end(TIME_CITY_TABLE, start)
+        if end > start {
+            if time_first_pipe(TIME_CITY_TABLE, start, end) is .Some(first) {
+                if time_last_pipe(TIME_CITY_TABLE, start, end) is .Some(last) {
+                    let display_v: view str = TIME_CITY_TABLE[start..first]
+                    let zone_v: view str = TIME_CITY_TABLE[last + 1..end]
+                    let display = display_v.to_owned()
+                    let zone = zone_v.to_owned()
+                    let aliases = if last > first {
+                        let alias_v: view str = TIME_CITY_TABLE[first + 1..last]
+                        alias_v.to_owned()
+                    } else {
+                        std.text.with_capacity(0)
+                    }
+                    out.push(TimeCityDef { display, zone_id: zone, aliases })
+                }
+            }
+        }
+        start = time_line_next(TIME_CITY_TABLE, end)
+    }
+    out
+}
+
+priv fn time_zones_lookup(zones: TimeZones, zone_id: str) -> Option<i64> {
+    for o in zones.offsets {
+        if o.zone_id == zone_id {
+            return .Some(o.offset_sec)
+        }
+    }
+    .None
+}
+
+priv fn time_now_i64(now_unix: u64) -> i64 {
+    if now_unix > TIME_MAX_UNIX.to_u64() {
+        TIME_MAX_UNIX
+    } else {
+        now_unix.to_i64()
+    }
+}
+
+/// Resolves the current offsets for every built-in city zone through the
+/// system time zone rules service. Called by the host (task 13) to build the
+/// `TimeZones` snapshot passed to `time_provider`.
+priv fn time_zones_resolve(now_unix: u64) -> TimeZones needs { TimeZoneRules } {
+    let ts = time_now_i64(now_unix)
+    let local = TimeZoneRules.local_offset_at(ts) ?? 0
+    let offsets: Vec<TimeZoneOffset> = Vec.with_capacity<TimeZoneOffset>(40)
+    for c in time_cities() {
+        let known = false
+        let i: u64 = 0
+        while i < offsets.len() {
+            if offsets[i].zone_id == c.zone_id {
+                known = true
+                break
+            }
+            i += 1
+        }
+        if !known {
+            match TimeZoneRules.offset_at(c.zone_id, ts) {
+                .Some(off) => offsets.push(TimeZoneOffset { zone_id: c.zone_id.clone(), offset_sec: off }),
+                .None => (),
+            }
+        }
+    }
+    TimeZones { local_offset_sec: local, offsets }
+}
+
+priv fn time_zones_utc() -> TimeZones {
+    TimeZones { local_offset_sec: 0, offsets: [] }
+}
+
+// ---------------------------------------------------------------------------
+// Calendar math (proleptic Gregorian, Howard Hinnant's algorithms)
+
+priv fn time_is_leap(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn time_days_in_month(year: i32, month: u8) -> u8 {
+    if month == 2u8 {
+        if time_is_leap(year) { 29u8 } else { 28u8 }
+    } else if month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8 {
+        30u8
+    } else {
+        31u8
+    }
+}
+
+priv fn time_days_from_civil(d: CalDate) -> i64 {
+    let y: i64 = if d.month <= 2u8 {
+        d.year.to_i64() - 1
+    } else {
+        d.year.to_i64()
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp: i64 = if d.month > 2u8 {
+        d.month.to_i64() - 3
+    } else {
+        d.month.to_i64() + 9
+    }
+    let doy = (153 * mp + 2) / 5 + d.day.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn time_civil_from_days(days: i64) -> CalDate {
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day: i64 = doy - (153 * mp + 2) / 5 + 1
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = if month <= 2 { y + 1 } else { y }
+    CalDate { year: year.to_i32(), month: month.to_u8(), day: day.to_u8() }
+}
+
+priv fn time_date_make(year: i32, month: u8, day: u8) -> Option<CalDate> {
+    if year < 1 || year > 9999 || month < 1u8 || month > 12u8 || day < 1u8 {
+        return .None
+    }
+    if day > time_days_in_month(year, month) {
+        return .None
+    }
+    .Some(CalDate { year, month, day })
+}
+
+priv fn time_date_add(d: CalDate, days: i64) -> Option<CalDate> {
+    let base = time_days_from_civil(d)
+    if days > TIME_MAX_ADD_DAYS || days < -TIME_MAX_ADD_DAYS {
+        return .None
+    }
+    let next = base + days
+    if next < TIME_MIN_DAYS || next > TIME_MAX_DAYS {
+        return .None
+    }
+    .Some(time_civil_from_days(next))
+}
+
+/// 0 = Monday .. 6 = Sunday
+priv fn time_weekday_index(d: CalDate) -> u8 {
+    let wd = (time_days_from_civil(d) + 3) % 7
+    if wd < 0 { (wd + 7).to_u8() } else { wd.to_u8() }
+}
+
+priv fn time_weekday_name(w: u8) -> str {
+    if w == 0u8 {
+        "Monday"
+    } else if w == 1u8 {
+        "Tuesday"
+    } else if w == 2u8 {
+        "Wednesday"
+    } else if w == 3u8 {
+        "Thursday"
+    } else if w == 4u8 {
+        "Friday"
+    } else if w == 5u8 {
+        "Saturday"
+    } else {
+        "Sunday"
+    }
+}
+
+priv fn time_month_name(m: u8) -> str {
+    if m == 1u8 {
+        "January"
+    } else if m == 2u8 {
+        "February"
+    } else if m == 3u8 {
+        "March"
+    } else if m == 4u8 {
+        "April"
+    } else if m == 5u8 {
+        "May"
+    } else if m == 6u8 {
+        "June"
+    } else if m == 7u8 {
+        "July"
+    } else if m == 8u8 {
+        "August"
+    } else if m == 9u8 {
+        "September"
+    } else if m == 10u8 {
+        "October"
+    } else if m == 11u8 {
+        "November"
+    } else {
+        "December"
+    }
+}
+
+priv fn time_month_from_name(s: str) -> Option<u8> {
+    if std.text.eq_ignore_ascii_case(s, "jan") || std.text.eq_ignore_ascii_case(s, "january") {
+        return .Some(1)
+    }
+    if std.text.eq_ignore_ascii_case(s, "feb") || std.text.eq_ignore_ascii_case(s, "february") {
+        return .Some(2)
+    }
+    if std.text.eq_ignore_ascii_case(s, "mar") || std.text.eq_ignore_ascii_case(s, "march") {
+        return .Some(3)
+    }
+    if std.text.eq_ignore_ascii_case(s, "apr") || std.text.eq_ignore_ascii_case(s, "april") {
+        return .Some(4)
+    }
+    if std.text.eq_ignore_ascii_case(s, "may") {
+        return .Some(5)
+    }
+    if std.text.eq_ignore_ascii_case(s, "jun") || std.text.eq_ignore_ascii_case(s, "june") {
+        return .Some(6)
+    }
+    if std.text.eq_ignore_ascii_case(s, "jul") || std.text.eq_ignore_ascii_case(s, "july") {
+        return .Some(7)
+    }
+    if std.text.eq_ignore_ascii_case(s, "aug") || std.text.eq_ignore_ascii_case(s, "august") {
+        return .Some(8)
+    }
+    if std.text.eq_ignore_ascii_case(s, "sep") || std.text.eq_ignore_ascii_case(s, "sept") || std.text.eq_ignore_ascii_case(s, "september") {
+        return .Some(9)
+    }
+    if std.text.eq_ignore_ascii_case(s, "oct") || std.text.eq_ignore_ascii_case(s, "october") {
+        return .Some(10)
+    }
+    if std.text.eq_ignore_ascii_case(s, "nov") || std.text.eq_ignore_ascii_case(s, "november") {
+        return .Some(11)
+    }
+    if std.text.eq_ignore_ascii_case(s, "dec") || std.text.eq_ignore_ascii_case(s, "december") {
+        return .Some(12)
+    }
+    .None
+}
+
+priv fn time_push_2(mut out: str, v: u8) {
+    if v < 10u8 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, v.to_u64())
+}
+
+priv fn time_push_year(mut out: str, year: i32) {
+    let y = year
+    if y < 1000 {
+        out.push("0")
+    }
+    if y < 100 {
+        out.push("0")
+    }
+    if y < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, y.to_i64())
+}
+
+priv fn time_format_iso(d: CalDate) -> str {
+    let out = std.text.with_capacity(10)
+    time_push_year(mut out, d.year)
+    out.push("-")
+    time_push_2(mut out, d.month)
+    out.push("-")
+    time_push_2(mut out, d.day)
+    out
+}
+
+priv fn time_format_long_date(d: CalDate) -> str {
+    let out = std.text.with_capacity(32)
+    out.push(time_weekday_name(time_weekday_index(d)))
+    out.push(", ")
+    std.text.push_u64(mut out, d.day.to_u64())
+    out.push(" ")
+    out.push(time_month_name(d.month))
+    out.push(" ")
+    std.text.push_i64(mut out, d.year.to_i64())
+    out
+}
+
+priv fn time_format_hms(h: u8, m: u8, s: u8) -> str {
+    let out = std.text.with_capacity(8)
+    time_push_2(mut out, h)
+    out.push(":")
+    time_push_2(mut out, m)
+    out.push(":")
+    time_push_2(mut out, s)
+    out
+}
+
+priv fn time_format_offset(offset_sec: i64) -> str {
+    if offset_sec == 0 {
+        return "UTC"
+    }
+    let neg = offset_sec < 0
+    let a = if neg { 0 - offset_sec } else { offset_sec }
+    let hours = a / 3600
+    let mins = (a % 3600) / 60
+    let out = std.text.with_capacity(10)
+    out.push("UTC")
+    if neg {
+        out.push("-")
+    } else {
+        out.push("+")
+    }
+    time_push_2(mut out, hours.to_u8())
+    out.push(":")
+    time_push_2(mut out, mins.to_u8())
+    out
+}
+
+priv fn time_format_datetime(parts: TimeParts) -> str {
+    let out = std.text.with_capacity(24)
+    out.push(time_format_iso(parts.date))
+    out.push(" ")
+    out.push(time_format_hms(parts.hour, parts.minute, parts.second))
+    out
+}
+
+priv fn time_format_datetime_utc(parts: TimeParts) -> str {
+    let out = time_format_datetime(parts)
+    out.push(" UTC")
+    out
+}
+
+priv fn time_parts_from_local_sec(local_sec: i64) -> Option<TimeParts> {
+    if local_sec < TIME_MIN_UNIX - 86400 || local_sec > TIME_MAX_UNIX + 86400 {
+        return .None
+    }
+    let q = local_sec / 86400
+    let r = local_sec % 86400
+    let days = if r < 0 { q - 1 } else { q }
+    if days < TIME_MIN_DAYS || days > TIME_MAX_DAYS {
+        return .None
+    }
+    let sod = local_sec - days * 86400
+    let date = time_civil_from_days(days)
+    let hour = (sod / 3600).to_u8()
+    let minute = ((sod % 3600) / 60).to_u8()
+    let second = (sod % 60).to_u8()
+    .Some(TimeParts { date, hour, minute, second, weekday: time_weekday_index(date) })
+}
+
+priv fn time_parts_from_unix(unix_sec: i64, offset_sec: i64) -> Option<TimeParts> {
+    if offset_sec > 86400 || offset_sec < -86400 {
+        return .None
+    }
+    let local = unix_sec + offset_sec
+    time_parts_from_local_sec(local)
+}
+
+priv fn time_unix_from_parts(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, offset_sec: i64) -> Option<i64> {
+    let .Some(date) = time_date_make(year, month, day) else { return .None }
+    if hour > 23u8 || minute > 59u8 || second > 59u8 || offset_sec > 86400 || offset_sec < -86400 {
+        return .None
+    }
+    let days = time_days_from_civil(date)
+    let local_sec = days * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+    let utc = local_sec - offset_sec
+    if utc < TIME_MIN_UNIX || utc > TIME_MAX_UNIX {
+        return .None
+    }
+    .Some(utc)
+}
+
+priv fn time_iso_week(d: CalDate) -> (i32, u64, CalDate, CalDate) {
+    let days = time_days_from_civil(d)
+    let wd = time_weekday_index(d).to_i64()
+    let thursday = days + (3 - wd)
+    let th_date = time_civil_from_days(thursday)
+    let jan1 = time_days_from_civil(CalDate { year: th_date.year, month: 1, day: 1 })
+    let doy = thursday - jan1 + 1
+    let week = ((doy + 6) / 7).to_u64()
+    let monday = time_civil_from_days(days - wd)
+    let sunday = time_civil_from_days(days - wd + 6)
+    (th_date.year, week, monday, sunday)
+}
+
+priv fn time_add_workdays(d: CalDate, n: i64) -> Option<CalDate> {
+    if n > TIME_MAX_WORKDAYS || n < -TIME_MAX_WORKDAYS {
+        return .None
+    }
+    if n == 0 {
+        return .Some(d)
+    }
+    let step: i64 = if n > 0 { 1 } else { -1 }
+    let remaining = if n > 0 { n } else { -n }
+    let days = time_days_from_civil(d)
+    let cur = days
+    while remaining > 0 {
+        cur += step
+        if cur < TIME_MIN_DAYS || cur > TIME_MAX_DAYS {
+            return .None
+        }
+        let wd = time_weekday_index(time_civil_from_days(cur))
+        if wd < 5u8 {
+            remaining -= 1
+        }
+    }
+    .Some(time_civil_from_days(cur))
+}
+
+// ---------------------------------------------------------------------------
+// Parsing helpers
+
+priv fn time_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn time_next_word(s: str, from: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let i = from
+    while i < n && time_is_ws(s.byte(i)) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let start = i
+    while i < n && !time_is_ws(s.byte(i)) {
+        i += 1
+    }
+    .Some((start, i))
+}
+
+priv fn time_view_is(s: str, a: u64, b: u64, word: str) -> bool {
+    b - a == word.len() && std.text.eq_ignore_ascii_case(s[a..b], word)
+}
+
+priv fn time_starts_word_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    if !std.text.eq_ignore_ascii_case(s[0..prefix.len()], prefix) {
+        return false
+    }
+    if s.len() == prefix.len() {
+        return true
+    }
+    time_is_ws(s.byte(prefix.len()))
+}
+
+priv fn time_starts_today(s: str) -> bool {
+    if s.len() < 5u64 {
+        return false
+    }
+    if !std.text.eq_ignore_ascii_case(s[0..5], "today") {
+        return false
+    }
+    if s.len() == 5u64 {
+        return true
+    }
+    let b = s.byte(5)
+    time_is_ws(b) || b == 43u8 || b == 45u8
+}
+
+priv fn time_parse_u32_digits(s: str) -> Option<u32> {
+    if s.len() == 0 || s.len() > 9 {
+        return .None
+    }
+    let v: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        v = v * 10 + (b - 48u8).to_u32()
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn time_parse_i64(s: str) -> Option<i64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    if s.byte(0) == 45u8 {
+        neg = true
+        i = 1
+    } else if s.byte(0) == 43u8 {
+        i = 1
+    }
+    if i >= s.len() || s.len() - i > 18 {
+        return .None
+    }
+    let mag: i64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        mag = mag * 10 + (b - 48u8).to_i64()
+        i += 1
+    }
+    .Some(if neg { 0 - mag } else { mag })
+}
+
+priv fn time_parse_iso_date(s: str) -> Option<CalDate> {
+    if s.len() != 10 {
+        return .None
+    }
+    if s.byte(4) != 45u8 || s.byte(7) != 45u8 {
+        return .None
+    }
+    let y0 = time_parse_u32_digits(s[0..4])?
+    let m0 = time_parse_u32_digits(s[5..7])?
+    let d0 = time_parse_u32_digits(s[8..10])?
+    if m0 < 1u32 || m0 > 12u32 || d0 < 1u32 || d0 > 31u32 {
+        return .None
+    }
+    time_date_make(y0.to_i32(), m0.to_u8(), d0.to_u8())
+}
+
+/// Parses date fields as `YYYY-MM-DD`, `24 dec [year]` or `dec 24 [year]`
+/// into month, day and optional explicit year. Allocation-free and validates
+/// day/month before narrowing to u8.
+priv fn time_parse_date_parts(s: str) -> Option<(u8, u8, Option<i32>)> {
+    let trimmed: view str = s.trim_view()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    if trimmed.contains("-") {
+        let .Some(d) = time_parse_iso_date(trimmed) else { return .None }
+        return .Some((d.month, d.day, .Some(d.year)))
+    }
+    let w0a: u64 = 0
+    let w0b: u64 = 0
+    let w1a: u64 = 0
+    let w1b: u64 = 0
+    let w2a: u64 = 0
+    let w2b: u64 = 0
+    let count: u64 = 0
+    let pos: u64 = 0
+    while time_next_word(trimmed, pos) is .Some((a, b)) {
+        if count == 0 {
+            w0a = a
+            w0b = b
+        } else if count == 1 {
+            w1a = a
+            w1b = b
+        } else if count == 2 {
+            w2a = a
+            w2b = b
+        }
+        count += 1
+        pos = b
+    }
+    if count != 2u64 && count != 3u64 {
+        return .None
+    }
+    let w0: view str = trimmed[w0a..w0b]
+    let w1: view str = trimmed[w1a..w1b]
+    let month: u8 = 0
+    let day32: u32 = 0
+    if time_month_from_name(w0) is .Some(m) {
+        month = m
+        let .Some(dv) = time_parse_u32_digits(w1) else { return .None }
+        day32 = dv
+    } else {
+        let .Some(dv) = time_parse_u32_digits(w0) else { return .None }
+        day32 = dv
+        let .Some(m) = time_month_from_name(w1) else { return .None }
+        month = m
+    }
+    if day32 < 1u32 || day32 > 31u32 {
+        return .None
+    }
+    let day = day32.to_u8()
+    let explicit_year: Option<i32> = .None
+    if count == 3u64 {
+        let w2: view str = trimmed[w2a..w2b]
+        let .Some(year) = time_parse_u32_digits(w2) else { return .None }
+        if year < 1 || year > 9999 {
+            return .None
+        }
+        let .Some(d) = time_date_make(year.to_i32(), month, day) else { return .None }
+        return .Some((d.month, d.day, .Some(d.year)))
+    }
+    .Some((month, day, explicit_year))
+}
+
+/// Parses a date written as `YYYY-MM-DD`, `24 dec [year]` or `dec 24 [year]`.
+/// Returns the date and whether an explicit year was given. Allocation-free.
+priv fn time_parse_date_text(s: str, default_year: i32) -> Option<(CalDate, bool)> {
+    let (m, day, explicit_year) = time_parse_date_parts(s)?
+    let y = match explicit_year {
+        .Some(y) => y,
+        .None => default_year,
+    }
+    let .Some(d) = time_date_make(y, m, day) else { return .None }
+    .Some((d, explicit_year is .Some(_)))
+}
+
+priv fn time_parse_hhmm(s: str) -> Option<(u8, u8)> {
+    let colon: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 58u8 {
+            colon = i
+            break
+        }
+        i += 1
+    }
+    if colon == 0 || colon + 1 >= s.len() || colon > 2 {
+        return .None
+    }
+    let hh = time_parse_u32_digits(s[0..colon])?
+    let mm = time_parse_u32_digits(s[colon + 1..s.len()])?
+    if hh > 23 || mm > 59 || s.len() - colon - 1 != 2 {
+        return .None
+    }
+    .Some((hh.to_u8(), mm.to_u8()))
+}
+
+// ---------------------------------------------------------------------------
+// Row builders
+
+priv fn time_local_parts(now_unix: u64, zones: TimeZones) -> Option<TimeParts> {
+    if now_unix > TIME_MAX_UNIX.to_u64() {
+        return .None
+    }
+    time_parts_from_unix(now_unix.to_i64(), zones.local_offset_sec)
+}
+
+priv fn time_candidate(id: str, title: str, subtitle: str, icon: IconRef, query: str) -> Candidate {
+    let aliases: Vec<str> = [query.trim()]
+    let actions: Vec<CandidateAction> = [
+        CandidateAction { id: "copy", label: "Copy", shortcut: "Enter" },
+    ]
+    Candidate {
+        provider: .Time,
+        id: id.clone(),
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        aliases,
+        icon: icon.clone(),
+        category: "Time",
+        actions,
+        default_action: 0,
+    }
+}
+
+priv fn time_now_row(query: str, zones: TimeZones, now_unix: u64) -> Option<Candidate> {
+    let .Some(local) = time_local_parts(now_unix, zones) else { return .None }
+    let title = time_format_hms(local.hour, local.minute, local.second)
+    let subtitle = std.text.with_capacity(64)
+    subtitle.push(time_format_long_date(local.date))
+    subtitle.push(" · ")
+    subtitle.push(time_format_offset(zones.local_offset_sec))
+    subtitle.push(" · Unix ")
+    std.text.push_u64(mut subtitle, now_unix)
+    .Some(time_candidate("time:now", title, subtitle, .Symbol { name: "clock" }, query))
+}
+
+priv fn time_today_row(query: str, zones: TimeZones, now_unix: u64) -> Option<Candidate> {
+    let .Some(local) = time_local_parts(now_unix, zones) else { return .None }
+    let title = time_format_long_date(local.date)
+    let (_, wk, _, _) = time_iso_week(local.date)
+    let subtitle = std.text.with_capacity(48)
+    subtitle.push("ISO ")
+    subtitle.push(time_format_iso(local.date))
+    subtitle.push(" · Week ")
+    std.text.push_u64(mut subtitle, wk)
+    .Some(time_candidate("time:today", title, subtitle, .Symbol { name: "calendar" }, query))
+}
+
+priv fn time_city_row(query: str, zones: TimeZones, now_unix: u64, city: TimeCity) -> Option<Candidate> {
+    if now_unix > TIME_MAX_UNIX.to_u64() {
+        return .None
+    }
+    let .Some(offset) = time_zones_lookup(zones, city.zone_id) else { return .None }
+    let .Some(parts) = time_parts_from_unix(now_unix.to_i64(), offset) else { return .None }
+    let title = time_format_hms(parts.hour, parts.minute, parts.second)
+    let subtitle = std.text.with_capacity(72)
+    subtitle.push(city.display)
+    subtitle.push(" · ")
+    subtitle.push(time_format_long_date(parts.date))
+    subtitle.push(" · ")
+    subtitle.push(time_format_offset(offset))
+    let lower = std.text.with_capacity(city.display.len())
+    let n = city.display.len()
+    let i: u64 = 0
+    while i < n {
+        let b = city.display.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            std.text.push_byte(mut lower, b + 32u8)
+        } else if b < 128u8 {
+            std.text.push_byte(mut lower, b)
+        } else {
+            lower.push(city.display[i..n])
+            break
+        }
+        i += 1
+    }
+    let id = std.text.with_capacity(11 + lower.len())
+    id.push("time:city:")
+    id.push(lower)
+    .Some(time_candidate(id, title, subtitle, .Symbol { name: "clock" }, query))
+}
+
+priv fn time_week_row(query: str, date: CalDate) -> Option<Candidate> {
+    let (year, week, monday, sunday) = time_iso_week(date)
+    let title = std.text.with_capacity(24)
+    title.push("Week ")
+    std.text.push_u64(mut title, week)
+    title.push(" of ")
+    std.text.push_i64(mut title, year.to_i64())
+    let subtitle = std.text.with_capacity(72)
+    subtitle.push("ISO week · ")
+    subtitle.push(time_format_long_date(monday))
+    subtitle.push(" – ")
+    subtitle.push(time_format_long_date(sunday))
+    .Some(time_candidate("time:week", title, subtitle, .Symbol { name: "calendar" }, query))
+}
+
+priv fn time_unix_seconds_row(query: str, sec: i64) -> Option<Candidate> {
+    let .Some(utc) = time_parts_from_unix(sec, 0) else { return .None }
+    let title = time_format_datetime_utc(utc)
+    let subtitle = std.text.with_capacity(24)
+    subtitle.push("Unix ")
+    std.text.push_i64(mut subtitle, sec)
+    .Some(time_candidate("time:unix", title, subtitle, .Symbol { name: "clock" }, query))
+}
+
+priv fn time_unix_date_row(query: str, sec: i64) -> Option<Candidate> {
+    let .Some(utc) = time_parts_from_unix(sec, 0) else { return .None }
+    let title = std.text.with_capacity(20)
+    std.text.push_i64(mut title, sec)
+    let subtitle = time_format_datetime_utc(utc)
+    .Some(time_candidate("time:unix", title, subtitle, .Symbol { name: "clock" }, query))
+}
+
+priv fn time_parse_unix_arg(arg: str, full_query: str) -> Option<Candidate> {
+    let trimmed: view str = arg.trim_view()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let words: Vec<str> = std.text.split_whitespace(trimmed)
+    if words.len() == 1u64 {
+        if time_parse_i64(words[0]) is .Some(sec) {
+            if sec < TIME_MIN_UNIX || sec > TIME_MAX_UNIX {
+                return .None
+            }
+            return time_unix_seconds_row(full_query, sec)
+        }
+    }
+    // Date form: date [HH:MM] [local|utc]
+    let date_words: u64 = if words.len() >= 1u64 && time_parse_iso_date(words[0]) is .Some(_) {
+        1
+    } else if words.len() >= 2u64 && time_month_from_name(words[0]) is .Some(_) {
+        2
+    } else if words.len() >= 2u64 && time_month_from_name(words[1]) is .Some(_) {
+        2
+    } else {
+        return .None
+    }
+    // Optional explicit year (4 digits) for text dates.
+    let year_follows = date_words == 2u64 && words.len() > 2u64 && words[2].len() == 4u64 && time_parse_u32_digits(words[2]) is .Some(_)
+    let consumed_date = if year_follows { 3u64 } else { date_words }
+    let pos = consumed_date
+    let date_text = std.text.with_capacity(32)
+    let k: u64 = 0
+    while k < consumed_date {
+        if k > 0 {
+            date_text.push(" ")
+        }
+        date_text.push(words[k])
+        k += 1
+    }
+    let .Some((date, _)) = time_parse_date_text(date_text, 1970) else { return .None }
+    let hour: u8 = 0
+    let minute: u8 = 0
+    if pos < words.len() {
+        if time_parse_hhmm(words[pos]) is .Some((h, m)) {
+            hour = h
+            minute = m
+            pos += 1
+        }
+    }
+    if pos != words.len() {
+        return .None
+    }
+    let .Some(sec) = time_unix_from_parts(date.year, date.month, date.day, hour, minute, 0, 0) else { return .None }
+    time_unix_date_row(full_query, sec)
+}
+
+priv fn time_days_until_row(query: str, zones: TimeZones, now_unix: u64, arg: str) -> Option<Candidate> {
+    let .Some(local) = time_local_parts(now_unix, zones) else { return .None }
+    let (month, day, explicit_year) = time_parse_date_parts(arg)?
+    let today_days = time_days_from_civil(local.date)
+    let target_date: Option<CalDate> = .None
+    if explicit_year is .Some(y) {
+        target_date = time_date_make(y, month, day)
+    } else {
+        let off: i32 = 0
+        while off <= 8 && target_date is .None {
+            match time_date_make(local.date.year + off, month, day) {
+                .Some(cand) => {
+                    if time_days_from_civil(cand) >= today_days {
+                        target_date = .Some(cand)
+                    }
+                }
+                .None => (),
+            }
+            off += 1
+        }
+    }
+    let .Some(target) = target_date else { return .None }
+    let diff = time_days_from_civil(target) - today_days
+    let title = std.text.with_capacity(24)
+    if diff == 0 {
+        title.push("0 days")
+    } else if diff > 0 {
+        std.text.push_i64(mut title, diff)
+        if diff == 1 { title.push(" day") } else { title.push(" days") }
+    } else {
+        let a = 0 - diff
+        std.text.push_i64(mut title, a)
+        if a == 1 { title.push(" day ago") } else { title.push(" days ago") }
+    }
+    let subtitle = std.text.with_capacity(48)
+    subtitle.push("Until ")
+    subtitle.push(time_format_long_date(target))
+    .Some(time_candidate("time:days", title, subtitle, .Symbol { name: "calendar" }, query))
+}
+
+priv fn time_add_row(query: str, zones: TimeZones, now_unix: u64) -> Option<Candidate> {
+    let .Some(local) = time_local_parts(now_unix, zones) else { return .None }
+    let s: view str = query.trim_view()
+    // Form 2: "N days from today" / "N workdays from today"
+    let first_b = s.byte(0)
+    if std.text.is_ascii_digit(first_b) {
+        let words: Vec<str> = std.text.split_whitespace(s)
+        if words.len() < 3u64 {
+            return .None
+        }
+        if !time_view_is(words[words.len() - 2u64], 0, words[words.len() - 2u64].len(), "from") || !time_view_is(words[words.len() - 1u64], 0, words[words.len() - 1u64].len(), "today") {
+            return .None
+        }
+        let .Some(n) = time_parse_i64(words[0]) else { return .None }
+        if n < 1 {
+            return .None
+        }
+        let unit_start: u64 = 1
+        let unit_end = words.len() - 2u64
+        let unit = std.text.with_capacity(24)
+        let k = unit_start
+        while k < unit_end {
+            if k > unit_start {
+                unit.push(" ")
+            }
+            unit.push(words[k])
+            k += 1
+        }
+        return time_apply_add(query, local.date, n, unit)
+    }
+    // Form 1: "today + N unit" / "today - N unit"
+    if !time_starts_today(s) {
+        return .None
+    }
+    let after_word = 5u64
+    if after_word >= s.len() {
+        return .None
+    }
+    let pos = after_word
+    let p = pos
+    while p < s.len() && time_is_ws(s.byte(p)) {
+        p += 1
+    }
+    if p >= s.len() {
+        return .None
+    }
+    let neg = false
+    if s.byte(p) == 43u8 || s.byte(p) == 45u8 {
+        neg = s.byte(p) == 45u8
+        p += 1
+    } else {
+        return .None
+    }
+    while p < s.len() && time_is_ws(s.byte(p)) {
+        p += 1
+    }
+    let num_start = p
+    while p < s.len() && std.text.is_ascii_digit(s.byte(p)) {
+        p += 1
+    }
+    if p == num_start || p - num_start > 9u64 {
+        return .None
+    }
+    let .Some(mag) = time_parse_u32_digits(s[num_start..p]) else { return .None }
+    let n = if neg { 0 - mag.to_i64() } else { mag.to_i64() }
+    if n == 0 {
+        return .None
+    }
+    while p < s.len() && time_is_ws(s.byte(p)) {
+        p += 1
+    }
+    if p >= s.len() {
+        return .None
+    }
+    let unit = std.text.with_capacity(24)
+    // normalize unit spaces to single spaces while lowercasing ASCII
+    let prev_space = false
+    while p < s.len() {
+        let ch = s.byte(p)
+        if time_is_ws(ch) {
+            if !prev_space && unit.len() > 0 {
+                unit.push(" ")
+            }
+            prev_space = true
+        } else if ch >= 65u8 && ch <= 90u8 {
+            std.text.push_byte(mut unit, ch + 32u8)
+            prev_space = false
+        } else if ch < 128u8 {
+            std.text.push_byte(mut unit, ch)
+            prev_space = false
+        } else {
+            return .None
+        }
+        p += 1
+    }
+    // trim trailing space
+    let norm = std.text.trim(unit)
+    time_apply_add(query, local.date, n, norm)
+}
+
+priv fn time_apply_add(query: str, today: CalDate, n: i64, unit_raw: str) -> Option<Candidate> {
+    let unit = std.text.trim(unit_raw)
+    if unit.len() == 0 {
+        return .None
+    }
+    let result: Option<CalDate> = .None
+    let label = std.text.with_capacity(32)
+    if unit == "day" || unit == "days" {
+        if n > TIME_MAX_ADD_DAYS || n < -TIME_MAX_ADD_DAYS {
+            return .None
+        }
+        result = time_date_add(today, n)
+        label.push("Today ")
+        if n >= 0 { label.push("+ ") } else { label.push("- ") }
+        std.text.push_u64(mut label, (if n < 0 { 0 - n } else { n }).to_u64())
+        if n == 1 || n == -1 { label.push(" day") } else { label.push(" days") }
+    } else if unit == "week" || unit == "weeks" {
+        if n > TIME_MAX_ADD_DAYS / 7 || n < -(TIME_MAX_ADD_DAYS / 7) {
+            return .None
+        }
+        result = time_date_add(today, n * 7)
+        label.push("Today ")
+        if n >= 0 { label.push("+ ") } else { label.push("- ") }
+        std.text.push_u64(mut label, (if n < 0 { 0 - n } else { n }).to_u64())
+        if n == 1 || n == -1 { label.push(" week") } else { label.push(" weeks") }
+    } else if unit == "workday" || unit == "workdays" || unit == "work day" || unit == "work days" || unit == "business day" || unit == "business days" || unit == "weekday" || unit == "weekdays" {
+        result = time_add_workdays(today, n)
+        let wcount = if n < 0 { 0 - n } else { n }
+        let is_today_form = query.len() >= 5u64 && std.text.eq_ignore_ascii_case(query[0..5], "today")
+        if is_today_form {
+            label.push("Today ")
+            if n >= 0 { label.push("+ ") } else { label.push("- ") }
+            std.text.push_u64(mut label, wcount.to_u64())
+            if wcount == 1 { label.push(" workday") } else { label.push(" workdays") }
+        } else {
+            std.text.push_u64(mut label, wcount.to_u64())
+            if wcount == 1 { label.push(" workday from today") } else { label.push(" workdays from today") }
+        }
+        label.push(" · weekends skipped, holidays not counted")
+    } else {
+        return .None
+    }
+    let .Some(date) = result else { return .None }
+    let title = time_format_long_date(date)
+    .Some(time_candidate("time:add", title, label, .Symbol { name: "calendar" }, query))
+}
+
+// ---------------------------------------------------------------------------
+// Provider
+
+priv struct TimeProvider {
+    zones: TimeZones
+}
+
+priv fn time_provider(zones: TimeZones) -> TimeProvider {
+    TimeProvider { zones: zones.clone() }
+}
+
+impl Provider for TimeProvider {
+    fn id(p: TimeProvider) -> ProviderId {
+        .Time
+    }
+    fn prefix(p: TimeProvider) -> Option<str> {
+        .None
+    }
+    fn is_global(p: TimeProvider) -> bool {
+        true
+    }
+    fn weight(p: TimeProvider) -> i64 {
+        TIME_WEIGHT
+    }
+    fn defaults(p: TimeProvider, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        none
+    }
+    fn search(p: TimeProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        time_search(text, direct, ctx, p.zones)
+    }
+}
+
+priv fn time_search(text: str, direct: bool, ctx: Context, zones: TimeZones) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if ctx.max_results == 0 {
+        return out
+    }
+    let s: view str = text.trim_view()
+    if s.len() == 0 || s.len() > TIME_MAX_INPUT_BYTES {
+        return out
+    }
+    let found: Option<Candidate> = .None
+    if std.text.eq_ignore_ascii_case(s, "now") {
+        found = time_now_row(s, zones, ctx.now_unix)
+    } else if std.text.eq_ignore_ascii_case(s, "today") {
+        found = time_today_row(s, zones, ctx.now_unix)
+    } else if time_starts_word_ci(s, "time") {
+        let .Some((a, b)) = time_next_word(s, 0) else { return out }
+        let rest_start = b
+        let .Some((c, d)) = time_next_word(s, b) else { return out }
+        if time_view_is(s, c, d, "in") || time_view_is(s, c, d, "to") {
+            rest_start = d
+        }
+        let rest = std.text.trim_view(s[rest_start..s.len()])
+        if rest.len() > 0 {
+            if time_city_lookup(rest) is .Some(city) {
+                found = time_city_row(s, zones, ctx.now_unix, city)
+            }
+        }
+    } else if time_starts_word_ci(s, "week") {
+        let .Some((_w0, w1)) = time_next_word(s, 0) else { return out }
+        let .Some((x, y)) = time_next_word(s, w1) else { return out }
+        let is_number = time_view_is(s, x, y, "number") || time_view_is(s, x, y, "no")
+        let is_of = time_view_is(s, x, y, "of")
+        if is_number {
+            if time_next_word(s, y).is_none() {
+                if time_local_parts(ctx.now_unix, zones) is .Some(local) {
+                    found = time_week_row(s, local.date)
+                }
+            } else {
+                let rest: view str = s[y..s.len()].trim_view()
+                if time_local_parts(ctx.now_unix, zones) is .Some(local) {
+                    if time_parse_date_text(rest, local.date.year) is .Some((date, _)) {
+                        found = time_week_row(s, date)
+                    }
+                }
+            }
+        } else if is_of {
+            let rest: view str = s[y..s.len()].trim_view()
+            if rest.len() > 0 {
+                if time_local_parts(ctx.now_unix, zones) is .Some(local) {
+                    if time_parse_date_text(rest, local.date.year) is .Some((date, _)) {
+                        found = time_week_row(s, date)
+                    }
+                }
+            }
+        }
+    } else if time_starts_word_ci(s, "unix") {
+        let .Some((a, b)) = time_next_word(s, 0) else { return out }
+        let arg = std.text.trim_view(s[b..s.len()])
+        found = time_parse_unix_arg(arg, s)
+    } else if time_starts_word_ci(s, "days") {
+        let .Some((_d0, d1)) = time_next_word(s, 0) else { return out }
+        let .Some((x, y)) = time_next_word(s, d1) else { return out }
+        if time_view_is(s, x, y, "until") || time_view_is(s, x, y, "till") || time_view_is(s, x, y, "to") {
+            let rest: view str = s[y..s.len()].trim_view()
+            if rest.len() > 0 {
+                found = time_days_until_row(s, zones, ctx.now_unix, rest)
+            }
+        }
+    } else if time_ends_with_to_unix(s) {
+        let prefix: view str = s[0u64..s.len() - 8u64]
+        if time_parse_unix_arg(prefix, s) is .Some(c) {
+            found = .Some(c)
+        }
+    } else if time_starts_today(s) && s.len() > 5u64 {
+        found = time_add_row(s, zones, ctx.now_unix)
+    } else if s.len() > 0 && std.text.is_ascii_digit(s.byte(0)) {
+        // "N days/workdays from today" checked without allocating on misses.
+        let prev_a: u64 = 0
+        let prev_b: u64 = 0
+        let last_a: u64 = 0
+        let last_b: u64 = 0
+        let count: u64 = 0
+        let pos: u64 = 0
+        while time_next_word(s, pos) is .Some((a, b)) {
+            prev_a = last_a
+            prev_b = last_b
+            last_a = a
+            last_b = b
+            count += 1
+            pos = b
+        }
+        if count >= 4u64 && time_view_is(s, last_a, last_b, "today") && time_view_is(s, prev_a, prev_b, "from") {
+            found = time_add_row(s, zones, ctx.now_unix)
+        }
+    }
+    match found {
+        .Some(c) => out.push(c),
+        .None => (),
+    }
+    out
+}
+
+priv fn time_ends_with_to_unix(s: str) -> bool {
+    if s.len() <= 8 {
+        return false
+    }
+    let tail: view str = s[s.len() - 8u64..s.len()]
+    std.text.eq_ignore_ascii_case(tail, " to unix")
+}

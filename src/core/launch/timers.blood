@@ -1,0 +1,1603 @@
+namespace bloodtoys
+
+// Timers engine and provider: countdown timers and one-shot alarms with pause,
+// resume, cancel, wall-clock deadlines that survive sleep and restarts, and a
+// single next-wake deadline (no ticking while hidden, R2). Pure core: no
+// threads, no OS timers, no UI. The host stores persisted state in a bounded
+// atomic file, advances at events/wakeups, shows a toast for each TimerFire and
+// plays a sound when `fire.sound` is set. Provider actions carry a
+// `TimerCommand` encoded in the action id (`timer_command_from_id`).
+
+priv const TIMERS_WEIGHT: i64 = 450
+const TIMERS_MAX_ACTIVE: u64 = 64
+const TIMERS_MAX_LABEL_BYTES: u64 = 120
+const TIMERS_MAX_DURATION_MS: u64 = 604_800_000
+const TIMERS_MAX_ALARM_AHEAD_MS: u64 = 31_622_400_000
+const TIMERS_MAX_FILE_BYTES: u64 = 65_536
+const TIMERS_MAX_LINE_BYTES: u64 = 512
+const TIMERS_MAX_PARSE_ERRORS: u64 = 256
+const TIMERS_MAX_UNIX_MS: u64 = 253_402_300_799_000
+const TIMERS_MAX_INPUT_BYTES: u64 = 240
+const TIMERS_FILE_VERSION: str = "v1"
+
+@derive(Copy, Eq, Show)
+priv enum TimerKind {
+    Timer
+    Alarm
+}
+
+@derive(Eq, Show)
+priv struct TimerEntry {
+    pub id: u64
+    pub kind: TimerKind
+    pub label: str
+    pub duration_ms: u64
+    pub deadline_ms: u64
+    pub remaining_ms: u64
+    pub paused: bool
+    pub sound: bool
+    pub created_ms: u64
+    pub hour: u8
+    pub minute: u8
+}
+
+@derive(Eq, Show)
+priv struct TimerStore {
+    pub timers: Vec<TimerEntry>
+    pub next_id: u64
+}
+
+@derive(Eq, Show)
+priv struct TimerFire {
+    pub id: u64
+    pub kind: TimerKind
+    pub label: str
+    pub sound: bool
+    pub fired_ms: u64
+}
+
+@derive(Eq, Show)
+priv enum TimerCommand {
+    AddTimer { duration_ms: u64, label: str, sound: bool }
+    AddAlarm { hour: u8, minute: u8, label: str, sound: bool }
+    Pause { id: u64 }
+    Resume { id: u64 }
+    Cancel { id: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TimersLoadStatus {
+    Missing
+    Ok
+    RecoveredFromBackup
+    Corrupt
+}
+
+@derive(Eq, Show)
+priv struct TimersFileLoad {
+    pub store: TimerStore
+    pub status: TimersLoadStatus
+    pub can_save: bool
+    pub errors: Vec<str>
+}
+
+@derive(Eq, Show)
+priv struct TimersParse {
+    pub store: TimerStore
+    pub errors: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Store and engine
+
+priv fn timer_store_new() -> TimerStore {
+    TimerStore { timers: Vec.new<TimerEntry>(), next_id: 1 }
+}
+
+priv fn timers_label_valid(s: str) -> bool {
+    if s.len() == 0 || s.len() > TIMERS_MAX_LABEL_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn timers_label_clean(raw: str) -> Option<str> {
+    let t: view str = raw.trim_view()
+    if !timers_label_valid(t) {
+        return .None
+    }
+    .Some(t.to_owned())
+}
+
+priv fn timers_display_label(label: str) -> str {
+    if label.len() == 0 {
+        return std.text.with_capacity(0)
+    }
+    let b = label.byte(0)
+    if b >= 97u8 && b <= 122u8 {
+        let out = std.text.with_capacity(label.len())
+        std.text.push_byte(mut out, b - 32u8)
+        let tail: view str = label[1..label.len()]
+        out.push(tail)
+        return out
+    }
+    label.clone()
+}
+
+priv fn timers_find_index(store: TimerStore, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.timers.len() {
+        if store.timers[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn timers_add_countdown(mut store: TimerStore, now_ms: u64, duration_ms: u64, label: str, sound: bool) -> Option<u64> {
+    if store.timers.len() >= TIMERS_MAX_ACTIVE || duration_ms == 0 || duration_ms > TIMERS_MAX_DURATION_MS {
+        return .None
+    }
+    let .Some(clean) = timers_label_clean(label) else { return .None }
+    if now_ms > TIMERS_MAX_UNIX_MS || now_ms > std.u64.MAX - duration_ms {
+        return .None
+    }
+    if store.next_id == 0 || store.next_id == std.u64.MAX {
+        return .None
+    }
+    let id = store.next_id
+    let deadline = now_ms + duration_ms
+    store.timers.push(TimerEntry {
+        id,
+        kind: .Timer,
+        label: clean,
+        duration_ms,
+        deadline_ms: deadline,
+        remaining_ms: 0,
+        paused: false,
+        sound,
+        created_ms: now_ms,
+        hour: 0,
+        minute: 0,
+    })
+    store.next_id += 1
+    .Some(id)
+}
+
+priv fn timers_add_alarm(mut store: TimerStore, now_ms: u64, hour: u8, minute: u8, deadline_ms: u64, label: str, sound: bool) -> Option<u64> {
+    if store.timers.len() >= TIMERS_MAX_ACTIVE || hour > 23u8 || minute > 59u8 {
+        return .None
+    }
+    let .Some(clean) = timers_label_clean(label) else { return .None }
+    if now_ms > TIMERS_MAX_UNIX_MS || deadline_ms <= now_ms || deadline_ms > TIMERS_MAX_UNIX_MS {
+        return .None
+    }
+    if deadline_ms - now_ms > TIMERS_MAX_ALARM_AHEAD_MS {
+        return .None
+    }
+    if store.next_id == 0 || store.next_id == std.u64.MAX {
+        return .None
+    }
+    let id = store.next_id
+    store.timers.push(TimerEntry {
+        id,
+        kind: .Alarm,
+        label: clean,
+        duration_ms: 0,
+        deadline_ms,
+        remaining_ms: 0,
+        paused: false,
+        sound,
+        created_ms: now_ms,
+        hour,
+        minute,
+    })
+    store.next_id += 1
+    .Some(id)
+}
+
+priv fn timers_pause(mut store: TimerStore, id: u64, now_ms: u64) -> bool {
+    let .Some(idx) = timers_find_index(store, id) else { return false }
+    let e = store.timers[idx].clone()
+    if e.paused || e.deadline_ms == 0 || e.deadline_ms <= now_ms {
+        return false
+    }
+    e.remaining_ms = e.deadline_ms - now_ms
+    e.deadline_ms = 0
+    e.paused = true
+    store.timers[idx] = e
+    true
+}
+
+priv fn timers_resume(mut store: TimerStore, id: u64, now_ms: u64) -> bool {
+    let .Some(idx) = timers_find_index(store, id) else { return false }
+    let e = store.timers[idx].clone()
+    if !e.paused || e.remaining_ms == 0 {
+        return false
+    }
+    if now_ms > TIMERS_MAX_UNIX_MS || now_ms > std.u64.MAX - e.remaining_ms {
+        return false
+    }
+    e.deadline_ms = now_ms + e.remaining_ms
+    e.remaining_ms = 0
+    e.paused = false
+    store.timers[idx] = e
+    true
+}
+
+priv fn timers_cancel(mut store: TimerStore, id: u64) -> bool {
+    let .Some(idx) = timers_find_index(store, id) else { return false }
+    let kept: Vec<TimerEntry> = Vec.with_capacity<TimerEntry>(store.timers.len() - 1)
+    let i: u64 = 0
+    while i < store.timers.len() {
+        if i != idx {
+            kept.push(store.timers[i].clone())
+        }
+        i += 1
+    }
+    store.timers = kept
+    true
+}
+
+priv fn timers_find(store: TimerStore, id: u64) -> Option<TimerEntry> {
+    match timers_find_index(store, id) {
+        .Some(idx) => .Some(store.timers[idx].clone()),
+        .None => .None,
+    }
+}
+
+priv fn timers_remaining_ms(entry: TimerEntry, now_ms: u64) -> u64 {
+    if entry.paused {
+        return entry.remaining_ms
+    }
+    if entry.deadline_ms == 0 || entry.deadline_ms <= now_ms {
+        0
+    } else {
+        entry.deadline_ms - now_ms
+    }
+}
+
+/// Removes every running timer whose wall-clock deadline has passed and returns
+/// one fire event per timer in deadline order. Overdue timers after sleep or a
+/// restart fire immediately; paused timers are untouched.
+priv fn timers_advance(mut store: TimerStore, now_ms: u64) -> Vec<TimerFire> {
+    let fires: Vec<TimerFire> = []
+    let due: Vec<TimerEntry> = Vec.with_capacity<TimerEntry>(store.timers.len())
+    for e in store.timers {
+        if !e.paused && e.deadline_ms != 0 && e.deadline_ms <= now_ms {
+            due.push(e.clone())
+        }
+    }
+    if due.len() == 0 {
+        return fires
+    }
+    due.sort_by { a, b =>
+        if a.deadline_ms != b.deadline_ms {
+            if a.deadline_ms < b.deadline_ms { .Less } else { .Greater }
+        } else if a.id != b.id {
+            if a.id < b.id { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    for e in due {
+        fires.push(TimerFire {
+            id: e.id,
+            kind: e.kind,
+            label: e.label.clone(),
+            sound: e.sound,
+            fired_ms: now_ms,
+        })
+    }
+    let kept: Vec<TimerEntry> = Vec.with_capacity<TimerEntry>(store.timers.len())
+    for e in store.timers {
+        let due_now = !e.paused && e.deadline_ms != 0 && e.deadline_ms <= now_ms
+        if !due_now {
+            kept.push(e.clone())
+        }
+    }
+    store.timers = kept
+    fires
+}
+
+/// The single next wake-up time the host should schedule, or None when no
+/// running timer exists (paused timers do not wake the process: R2).
+priv fn timers_next_wake_ms(store: TimerStore) -> Option<u64> {
+    let found: Option<u64> = .None
+    for e in store.timers {
+        if !e.paused && e.deadline_ms != 0 {
+            match found {
+                .Some(cur) => if e.deadline_ms < cur {
+                    found = .Some(e.deadline_ms)
+                },
+                .None => found = .Some(e.deadline_ms),
+            }
+        }
+    }
+    found
+}
+
+priv fn timers_push_unit(mut out: str, n: u64, unit: str) {
+    if n == 0 {
+        return
+    }
+    if out.len() > 0 {
+        out.push(" ")
+    }
+    std.text.push_u64(mut out, n)
+    out.push(" ")
+    out.push(unit)
+}
+
+priv fn timers_format_duration(ms: u64) -> str {
+    let out = std.text.with_capacity(32)
+    if ms == 0 {
+        out.push("0 ms")
+        return out
+    }
+    if ms < 1000 {
+        std.text.push_u64(mut out, ms)
+        out.push(" ms")
+        return out
+    }
+    let rest = ms
+    let days = rest / 86_400_000
+    rest = rest % 86_400_000
+    let hours = rest / 3_600_000
+    rest = rest % 3_600_000
+    let mins = rest / 60_000
+    rest = rest % 60_000
+    let secs = rest / 1000
+    let millis = rest % 1000
+    timers_push_unit(mut out, days, "d")
+    timers_push_unit(mut out, hours, "h")
+    timers_push_unit(mut out, mins, "min")
+    timers_push_unit(mut out, secs, "sec")
+    timers_push_unit(mut out, millis, "ms")
+    out
+}
+
+priv fn timers_format_remaining_hms(ms: u64) -> str {
+    let total: u64 = if ms == 0 {
+        0
+    } else if ms > std.u64.MAX - 999 {
+        ms / 1000
+    } else {
+        (ms + 999) / 1000
+    }
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    let out = std.text.with_capacity(12)
+    std.text.push_u64(mut out, h)
+    out.push(":")
+    if m < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, m)
+    out.push(":")
+    if s < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, s)
+    out
+}
+
+priv fn timers_format_remaining(ms: u64) -> str {
+    let total: u64 = if ms == 0 {
+        0
+    } else if ms > std.u64.MAX - 999 {
+        ms / 1000
+    } else {
+        (ms + 999) / 1000
+    }
+    let h = total / 3600
+    if h > 0 {
+        return timers_format_remaining_hms(ms)
+    }
+    let m = (total % 3600) / 60
+    let s = total % 60
+    let out = std.text.with_capacity(12)
+    std.text.push_u64(mut out, m)
+    out.push(":")
+    if s < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, s)
+    out
+}
+
+priv fn timers_floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+/// Next local occurrence of `hour:minute` strictly after `now_ms` using a
+/// single supplied offset (snapshot preview helper; `timer_next_alarm_ms_rules`
+/// is the exact scheduler for alarms that may cross a DST transition).
+priv fn timer_next_alarm_ms(now_ms: u64, hour: u8, minute: u8, local_offset_sec: i64) -> Option<u64> {
+    if hour > 23u8 || minute > 59u8 || local_offset_sec > 86400 || local_offset_sec < -86400 {
+        return .None
+    }
+    if now_ms > TIMERS_MAX_UNIX_MS {
+        return .None
+    }
+    let offset_ms = local_offset_sec * 1000
+    let local_now = now_ms.to_i64() + offset_ms
+    let day_ms: i64 = 86_400_000
+    let day_start = timers_floor_div_i64(local_now, day_ms) * day_ms
+    let target_local = day_start + hour.to_i64() * 3_600_000 + minute.to_i64() * 60_000
+    let next_local = if target_local > local_now { target_local } else { target_local + day_ms }
+    let utc_ms = next_local - offset_ms
+    if utc_ms <= now_ms.to_i64() || utc_ms < 0 {
+        return .None
+    }
+    let deadline = utc_ms.to_u64()
+    if deadline > TIMERS_MAX_UNIX_MS {
+        return .None
+    }
+    .Some(deadline)
+}
+
+/// Resolves a local wall-clock second to the earliest matching UTC second
+/// strictly after `now_ms` using the system local zone rules. Tries the
+/// offsets around the target instant so spring gaps return None (skipped) and
+/// fall-back repeated times pick the earliest instant after now.
+priv fn timer_resolve_local_wall(now_ms: u64, wall_sec: i64, base_off: i64) -> Option<i64> needs { TimeZoneRules } {
+    let approx = wall_sec - base_off
+    let offsets: Vec<i64> = Vec.with_capacity<i64>(8)
+    offsets.push(base_off)
+    let deltas: Vec<i64> = [-7200, -3600, 0, 3600, 7200]
+    for d in deltas {
+        if TimeZoneRules.local_offset_at(approx + d) is .Some(o) {
+            if !offsets.contains(o) {
+                offsets.push(o)
+            }
+        }
+    }
+    let best: Option<i64> = .None
+    for o in offsets {
+        let u = wall_sec - o
+        if TimeZoneRules.local_offset_at(u) is .Some(o2) && o2 == o {
+            let u_ms = u.to_u64() * 1000
+            if u_ms > now_ms && u_ms <= TIMERS_MAX_UNIX_MS {
+                match best {
+                    .Some(b) => if u < b { best = .Some(u) },
+                    .None => best = .Some(u),
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Exact next local occurrence of `hour:minute` strictly after `now_ms`,
+/// resolving offsets at the candidate local time through the system
+/// `TimeZoneRules` service (DST transitions included). Nonexistent spring
+/// times are skipped to the next valid day; repeated fall-back times fire at
+/// the first occurrence after now.
+priv fn timer_next_alarm_ms_rules(now_ms: u64, hour: u8, minute: u8) -> Option<u64> needs { TimeZoneRules } {
+    if hour > 23u8 || minute > 59u8 || now_ms > TIMERS_MAX_UNIX_MS {
+        return .None
+    }
+    let now_sec = (now_ms / 1000).to_i64()
+    let base_off = TimeZoneRules.local_offset_at(now_sec) ?? 0
+    let local_now = now_sec + base_off
+    let day_idx = timers_floor_div_i64(local_now, 86_400)
+    let tod: i64 = hour.to_i64() * 3600 + minute.to_i64() * 60
+    let attempt: i64 = 0
+    while attempt <= 4 {
+        let wall = (day_idx + attempt) * 86_400 + tod
+        if timer_resolve_local_wall(now_ms, wall, base_off) is .Some(u) {
+            return .Some(u.to_u64() * 1000)
+        }
+        attempt += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Commands and action ids
+
+priv fn timers_parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 20 {
+        return .None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        v = v * 10 + d
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn timers_percent_encode_push(mut out: str, s: str) {
+    std.url.encode_component(mut out, s)
+}
+
+priv fn timers_percent_decode(token: str) -> Option<str> {
+    let out = std.text.with_capacity(token.len())
+    let ok = try {
+        std.url.decode_component(token, mut out)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out.byte(i) == 0u8 {
+            return .None
+        }
+        i += 1
+    }
+    if !timers_label_valid(out) || !std.text.eq_ignore_ascii_case(out.trim_view(), out) {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn timer_command_id(cmd: TimerCommand) -> str {
+    let out = std.text.with_capacity(64)
+    match cmd {
+        .AddTimer { duration_ms, label, sound } => {
+            out.push("timer:add:countdown:")
+            std.text.push_u64(mut out, duration_ms)
+            out.push(":")
+            out.push(if sound { "1" } else { "0" })
+            out.push(":")
+            timers_percent_encode_push(mut out, label)
+        }
+        .AddAlarm { hour, minute, label, sound } => {
+            out.push("timer:add:alarm:")
+            std.text.push_u64(mut out, hour.to_u64())
+            out.push(":")
+            std.text.push_u64(mut out, minute.to_u64())
+            out.push(":")
+            out.push(if sound { "1" } else { "0" })
+            out.push(":")
+            timers_percent_encode_push(mut out, label)
+        }
+        .Pause { id } => {
+            out.push("timer:pause:")
+            std.text.push_u64(mut out, id)
+        }
+        .Resume { id } => {
+            out.push("timer:resume:")
+            std.text.push_u64(mut out, id)
+        }
+        .Cancel { id } => {
+            out.push("timer:cancel:")
+            std.text.push_u64(mut out, id)
+        }
+    }
+    out
+}
+
+priv fn timer_command_from_id(id: str) -> Option<TimerCommand> {
+    if id.len() == 0 || id.len() > 1024 || !id.starts_with("timer:") {
+        return .None
+    }
+    let parts: Vec<str> = std.text.split(id, ":")
+    if parts.len() < 3u64 {
+        return .None
+    }
+    if parts[0] != "timer" {
+        return .None
+    }
+    if parts[1] == "pause" || parts[1] == "resume" || parts[1] == "cancel" {
+        if parts.len() != 3u64 {
+            return .None
+        }
+        let .Some(tid) = timers_parse_u64(parts[2]) else { return .None }
+        if tid == 0 {
+            return .None
+        }
+        if parts[1] == "pause" {
+            return .Some(TimerCommand.Pause { id: tid })
+        }
+        if parts[1] == "resume" {
+            return .Some(TimerCommand.Resume { id: tid })
+        }
+        return .Some(TimerCommand.Cancel { id: tid })
+    }
+    if parts[1] == "add" {
+        if parts.len() < 3u64 {
+            return .None
+        }
+        if parts[2] == "countdown" {
+            if parts.len() != 6u64 {
+                return .None
+            }
+            let .Some(duration) = timers_parse_u64(parts[3]) else { return .None }
+            if duration == 0 || duration > TIMERS_MAX_DURATION_MS {
+                return .None
+            }
+            if parts[4] != "0" && parts[4] != "1" {
+                return .None
+            }
+            let .Some(label) = timers_percent_decode(parts[5]) else { return .None }
+            if label.len() == 0 {
+                return .None
+            }
+            return .Some(TimerCommand.AddTimer { duration_ms: duration, label, sound: parts[4] == "1" })
+        }
+        if parts[2] == "alarm" {
+            if parts.len() != 7u64 {
+                return .None
+            }
+            let .Some(hour) = timers_parse_u64(parts[3]) else { return .None }
+            let .Some(minute) = timers_parse_u64(parts[4]) else { return .None }
+            if hour > 23u64 || minute > 59u64 {
+                return .None
+            }
+            if parts[5] != "0" && parts[5] != "1" {
+                return .None
+            }
+            let .Some(label) = timers_percent_decode(parts[6]) else { return .None }
+            if label.len() == 0 {
+                return .None
+            }
+            return .Some(TimerCommand.AddAlarm {
+                hour: hour.to_u8(),
+                minute: minute.to_u8(),
+                label,
+                sound: parts[5] == "1",
+            })
+        }
+    }
+    .None
+}
+
+/// Applies a decoded command to the store. Returns the affected/created timer id
+/// when the action succeeded; alarm wall times resolve through `TimeZoneRules`.
+priv fn timers_apply_command(mut store: TimerStore, cmd: TimerCommand, now_ms: u64) -> Option<u64> needs { TimeZoneRules } {
+    match cmd {
+        .AddTimer { duration_ms, label, sound } => timers_add_countdown(mut store, now_ms, duration_ms, label, sound),
+        .AddAlarm { hour, minute, label, sound } => {
+            let .Some(deadline) = timer_next_alarm_ms_rules(now_ms, hour, minute) else { return .None }
+            timers_add_alarm(mut store, now_ms, hour, minute, deadline, label, sound)
+        }
+        .Pause { id } => if timers_pause(mut store, id, now_ms) { .Some(id) } else { .None },
+        .Resume { id } => if timers_resume(mut store, id, now_ms) { .Some(id) } else { .None },
+        .Cancel { id } => if timers_cancel(mut store, id) { .Some(id) } else { .None },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence codec and file
+
+priv fn timers_entry_line(e: TimerEntry) -> Option<str> {
+    if !timers_label_valid(e.label) || e.id == 0 {
+        return .None
+    }
+    let out = std.text.with_capacity(128)
+    out.push("t\t")
+    std.text.push_u64(mut out, e.id)
+    out.push("\t")
+    out.push(if e.kind is .Timer { "T" } else { "A" })
+    out.push("\t")
+    timers_percent_encode_push(mut out, e.label)
+    out.push("\t")
+    std.text.push_u64(mut out, e.duration_ms)
+    out.push("\t")
+    std.text.push_u64(mut out, e.deadline_ms)
+    out.push("\t")
+    std.text.push_u64(mut out, e.remaining_ms)
+    out.push("\t")
+    out.push(if e.paused { "1" } else { "0" })
+    out.push("\t")
+    out.push(if e.sound { "1" } else { "0" })
+    out.push("\t")
+    std.text.push_u64(mut out, e.created_ms)
+    out.push("\t")
+    std.text.push_u64(mut out, e.hour.to_u64())
+    out.push("\t")
+    std.text.push_u64(mut out, e.minute.to_u64())
+    .Some(out)
+}
+
+/// Canonical serialization: version line, next id, then timers ordered by id.
+priv fn timers_serialize(store: TimerStore) -> str {
+    let out = std.text.with_capacity(256)
+    out.push(TIMERS_FILE_VERSION)
+    out.push("\nn\t")
+    std.text.push_u64(mut out, store.next_id)
+    out.push("\n")
+    let sorted: Vec<TimerEntry> = Vec.with_capacity<TimerEntry>(store.timers.len())
+    for e in store.timers {
+        sorted.push(e.clone())
+    }
+    sorted.sort_by { a, b =>
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    }
+    for e in sorted {
+        match timers_entry_line(e) {
+            .Some(line) => {
+                if out.len() + line.len() + 1u64 <= TIMERS_MAX_FILE_BYTES {
+                    out.push(line)
+                    out.push("\n")
+                }
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn timers_parse_line(line: str, mut store: TimerStore) -> bool {
+    let parts: Vec<str> = std.text.split(line, "\t")
+    if parts.len() != 12u64 || parts[0] != "t" {
+        return false
+    }
+    let .Some(id) = timers_parse_u64(parts[1]) else { return false }
+    if id == 0 || id == std.u64.MAX || store.timers.len() >= TIMERS_MAX_ACTIVE {
+        return false
+    }
+    if timers_find_index(store, id) is .Some(_) {
+        return false
+    }
+    let kind: TimerKind = if parts[2] == "T" {
+        .Timer
+    } else if parts[2] == "A" {
+        .Alarm
+    } else {
+        return false
+    }
+    let .Some(label) = timers_percent_decode(parts[3]) else { return false }
+    let .Some(duration) = timers_parse_u64(parts[4]) else { return false }
+    let .Some(deadline) = timers_parse_u64(parts[5]) else { return false }
+    let .Some(remaining) = timers_parse_u64(parts[6]) else { return false }
+    if parts[7] != "0" && parts[7] != "1" {
+        return false
+    }
+    if parts[8] != "0" && parts[8] != "1" {
+        return false
+    }
+    let .Some(created) = timers_parse_u64(parts[9]) else { return false }
+    let .Some(hour) = timers_parse_u64(parts[10]) else { return false }
+    let .Some(minute) = timers_parse_u64(parts[11]) else { return false }
+    if hour > 23u64 || minute > 59u64 {
+        return false
+    }
+    let paused = parts[7] == "1"
+    let sound = parts[8] == "1"
+    if paused {
+        if remaining == 0 || deadline != 0 {
+            return false
+        }
+    } else if deadline == 0 || remaining != 0 || deadline > TIMERS_MAX_UNIX_MS {
+        return false
+    }
+    if created > TIMERS_MAX_UNIX_MS {
+        return false
+    }
+    if kind is .Timer && (duration == 0 || duration > TIMERS_MAX_DURATION_MS) {
+        return false
+    }
+    if kind is .Alarm && duration != 0 {
+        return false
+    }
+    let entry = TimerEntry {
+        id,
+        kind,
+        label,
+        duration_ms: duration,
+        deadline_ms: deadline,
+        remaining_ms: remaining,
+        paused,
+        sound,
+        created_ms: created,
+        hour: hour.to_u8(),
+        minute: minute.to_u8(),
+    }
+    store.timers.push(entry)
+    true
+}
+
+/// Parses the versioned timer file. Malformed records are skipped individually
+/// and reported (capped at TIMERS_MAX_PARSE_ERRORS); a wrong version or an
+/// oversized file yields an empty store with an error.
+priv fn timers_parse(text: str) -> TimersParse {
+    let store = timer_store_new()
+    let errors: Vec<str> = []
+    if text.len() > TIMERS_MAX_FILE_BYTES {
+        errors.push("timers file too large")
+        return TimersParse { store, errors }
+    }
+    if text.len() == 0 {
+        return TimersParse { store, errors }
+    }
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let version_seen = false
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let raw = lines[idx]
+        let line: view str = if raw.ends_with("\r") {
+            raw[0..raw.len() - 1u64]
+        } else {
+            raw
+        }
+        idx += 1
+        if line.len() == 0 {
+            continue
+        }
+        if line.len() > TIMERS_MAX_LINE_BYTES {
+            if errors.len() < TIMERS_MAX_PARSE_ERRORS {
+                errors.push("timers line too long")
+            }
+            continue
+        }
+        if !version_seen {
+            if line != TIMERS_FILE_VERSION {
+                errors.push("timers file version mismatch")
+                return TimersParse { store, errors }
+            }
+            version_seen = true
+            continue
+        }
+        if line.starts_with("n\t") {
+            match timers_parse_u64(line[2..line.len()]) {
+                .Some(n) => if n > 0 && n < std.u64.MAX {
+                    store.next_id = n
+                } else if errors.len() < TIMERS_MAX_PARSE_ERRORS {
+                    errors.push("bad next id")
+                },
+                .None => if errors.len() < TIMERS_MAX_PARSE_ERRORS {
+                    errors.push("bad next id")
+                },
+            }
+            continue
+        }
+        if line.starts_with("t\t") {
+            if !timers_parse_line(line, mut store) && errors.len() < TIMERS_MAX_PARSE_ERRORS {
+                errors.push("bad timer record")
+            }
+            continue
+        }
+        if errors.len() < TIMERS_MAX_PARSE_ERRORS {
+            errors.push("unknown timers record")
+        }
+    }
+    if !version_seen && errors.len() == 0 {
+        errors.push("timers file version mismatch")
+    }
+    // Keep next_id ahead of every loaded id.
+    for e in store.timers {
+        if store.next_id <= e.id {
+            store.next_id = e.id + 1
+        }
+    }
+    TimersParse { store, errors }
+}
+
+priv fn timers_store_path_from(
+    override: Option<str>,
+    local_app_data: Option<str>,
+    tmp_dir: Option<str>,
+    home: Option<str>,
+    windows: bool,
+) -> str {
+    match override {
+        .Some(p) => p.clone(),
+        .None => if windows {
+            match local_app_data {
+                .Some(d) => "$d/BloodToys/timers/state.dat",
+                .None => "BloodToys/timers/state.dat",
+            }
+        } else {
+            match tmp_dir {
+                .Some(t) => "$t/bloodtoys/timers/state.dat",
+                .None => match home {
+                    .Some(h) => "$h/.bloodtoys/timers/state.dat",
+                    .None => "bloodtoys/timers/state.dat",
+                },
+            }
+        },
+    }
+}
+
+priv fn default_timers_path() -> str needs { std.sys.Env } {
+    let override = std.sys.Env.var("BLOODTOYS_TIMERS_FILE")
+    let local = std.sys.Env.var("LOCALAPPDATA")
+    let tmp = std.sys.Env.var("TMPDIR")
+    let home = std.sys.Env.var("HOME")
+    timers_store_path_from(override, local, tmp, home, std.os.target() is .Windows)
+}
+
+priv fn timers_read_text(path: str) -> (TimersLoadStatus, str) needs { std.sys.Fs } {
+    let res: Option<(TimersLoadStatus, str)> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, TIMERS_MAX_FILE_BYTES)?
+        let text = std.text.from_utf8_slice(bytes.view_of())?
+        .Some((.Ok, text))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            .Some((.Missing, ""))
+        } else {
+            .None
+        },
+        std.Malformed { .. } => .None,
+    }
+    match res {
+        .Some((st, text)) => (st, text),
+        .None => (.Corrupt, ""),
+    }
+}
+
+priv fn timers_file_load(path: str) -> TimersFileLoad needs { std.sys.Fs } {
+    let (st, text) = timers_read_text(path)
+    if st is .Missing {
+        return TimersFileLoad { store: timer_store_new(), status: .Missing, can_save: true, errors: Vec.new<str>() }
+    }
+    if st is .Ok {
+        let parsed = timers_parse(text)
+        if parsed.errors.len() == 0 {
+            return TimersFileLoad { store: parsed.store, status: .Ok, can_save: true, errors: Vec.new<str>() }
+        }
+        let bak_path = std.text.concat(path, ".bak")
+        let (bst, btext) = timers_read_text(bak_path)
+        if bst is .Ok {
+            let bparsed = timers_parse(btext)
+            if bparsed.errors.len() == 0 {
+                return TimersFileLoad { store: bparsed.store, status: .RecoveredFromBackup, can_save: false, errors: parsed.errors }
+            }
+        }
+        return TimersFileLoad { store: parsed.store, status: .Corrupt, can_save: false, errors: parsed.errors }
+    }
+    let errs: Vec<str> = ["timers file could not be read"]
+    let bak_path = std.text.concat(path, ".bak")
+    let (bst, btext) = timers_read_text(bak_path)
+    if bst is .Ok {
+        let bparsed = timers_parse(btext)
+        if bparsed.errors.len() == 0 {
+            return TimersFileLoad { store: bparsed.store, status: .RecoveredFromBackup, can_save: false, errors: errs }
+        }
+    }
+    TimersFileLoad { store: timer_store_new(), status: .Corrupt, can_save: false, errors: errs }
+}
+
+priv fn timers_file_save(path: str, store: TimerStore) -> bool needs { std.sys.Fs } {
+    let text = timers_serialize(store)
+    if text.len() > TIMERS_MAX_FILE_BYTES {
+        return false
+    }
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        let (st, existing) = timers_read_text(path)
+        if st is .Ok {
+            let parsed = timers_parse(existing)
+            if parsed.errors.len() == 0 {
+                let bak = std.text.concat(path, ".bak")
+                let old_bytes = std.bytes.of_str(existing)
+                std.sys.Fs.write_atomic(bak, old_bytes)?
+            }
+        }
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Query parsing
+
+priv fn timers_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn timers_next_word(s: str, from: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let i = from
+    while i < n && timers_is_ws(s.byte(i)) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let start = i
+    while i < n && !timers_is_ws(s.byte(i)) {
+        i += 1
+    }
+    .Some((start, i))
+}
+
+priv fn timers_view_is(s: str, a: u64, b: u64, word: str) -> bool {
+    b - a == word.len() && std.text.eq_ignore_ascii_case(s[a..b], word)
+}
+
+priv fn timers_unit_ms(unit: str) -> Option<f64> {
+    if std.text.eq_ignore_ascii_case(unit, "ms") || std.text.eq_ignore_ascii_case(unit, "millisecond") || std.text.eq_ignore_ascii_case(unit, "milliseconds") {
+        return .Some(1.0)
+    }
+    if std.text.eq_ignore_ascii_case(unit, "s") || std.text.eq_ignore_ascii_case(unit, "sec") || std.text.eq_ignore_ascii_case(unit, "secs") || std.text.eq_ignore_ascii_case(unit, "second") || std.text.eq_ignore_ascii_case(unit, "seconds") {
+        return .Some(1000.0)
+    }
+    if std.text.eq_ignore_ascii_case(unit, "m") || std.text.eq_ignore_ascii_case(unit, "min") || std.text.eq_ignore_ascii_case(unit, "mins") || std.text.eq_ignore_ascii_case(unit, "minute") || std.text.eq_ignore_ascii_case(unit, "minutes") {
+        return .Some(60_000.0)
+    }
+    if std.text.eq_ignore_ascii_case(unit, "h") || std.text.eq_ignore_ascii_case(unit, "hr") || std.text.eq_ignore_ascii_case(unit, "hrs") || std.text.eq_ignore_ascii_case(unit, "hour") || std.text.eq_ignore_ascii_case(unit, "hours") {
+        return .Some(3_600_000.0)
+    }
+    if std.text.eq_ignore_ascii_case(unit, "d") || std.text.eq_ignore_ascii_case(unit, "day") || std.text.eq_ignore_ascii_case(unit, "days") {
+        return .Some(86_400_000.0)
+    }
+    if std.text.eq_ignore_ascii_case(unit, "w") || std.text.eq_ignore_ascii_case(unit, "wk") || std.text.eq_ignore_ascii_case(unit, "wks") || std.text.eq_ignore_ascii_case(unit, "week") || std.text.eq_ignore_ascii_case(unit, "weeks") {
+        return .Some(604_800_000.0)
+    }
+    .None
+}
+
+/// Parses one or more `<number><unit>` duration components from the start of
+/// `s[start..]`. Returns the total milliseconds and the byte offset where the
+/// label starts.
+priv fn timers_parse_duration_prefix(s: str, start: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let pos = start
+    let total: f64 = 0.0
+    let parsed = false
+    while true {
+        let before_ws = pos
+        while pos < n && timers_is_ws(s.byte(pos)) {
+            pos += 1
+        }
+        if pos >= n || !std.text.is_ascii_digit(s.byte(pos)) {
+            pos = before_ws
+            break
+        }
+        let num_start = pos
+        let int_part: f64 = 0.0
+        let digits: u64 = 0
+        while pos < n && std.text.is_ascii_digit(s.byte(pos)) {
+            int_part = int_part * 10.0 + (s.byte(pos) - 48u8).to_f64()
+            digits += 1
+            pos += 1
+        }
+        let frac_part: f64 = 0.0
+        let frac_scale: f64 = 1.0
+        let frac_digits: u64 = 0
+        if pos < n && (s.byte(pos) == 46u8 || s.byte(pos) == 44u8) {
+            pos += 1
+            while pos < n && std.text.is_ascii_digit(s.byte(pos)) {
+                frac_part = frac_part * 10.0 + (s.byte(pos) - 48u8).to_f64()
+                frac_scale = frac_scale * 10.0
+                frac_digits += 1
+                pos += 1
+            }
+        }
+        if digits == 0 && frac_digits == 0 {
+            if parsed {
+                pos = num_start
+                break
+            }
+            return .None
+        }
+        let value = int_part + frac_part / frac_scale
+        while pos < n && timers_is_ws(s.byte(pos)) {
+            pos += 1
+        }
+        let unit_start = pos
+        while pos < n {
+            let b = s.byte(pos)
+            if std.text.is_ascii_alpha(b) {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos == unit_start {
+            if parsed {
+                pos = num_start
+                break
+            }
+            return .None
+        }
+        let unit_text: view str = s[unit_start..pos]
+        match timers_unit_ms(unit_text) {
+            .Some(unit_ms) => {
+                let contrib = value * unit_ms
+                if !std.f64.is_finite(contrib) || contrib < 0.0 {
+                    return .None
+                }
+                total = total + contrib
+                if !std.f64.is_finite(total) || total > TIMERS_MAX_DURATION_MS.to_f64() {
+                    return .None
+                }
+                parsed = true
+            }
+            .None => {
+                if parsed {
+                    pos = num_start
+                    break
+                }
+                return .None
+            }
+        }
+    }
+    if !parsed {
+        return .None
+    }
+    let ms_f = std.f64.round(total)
+    if ms_f < 1.0 || ms_f > TIMERS_MAX_DURATION_MS.to_f64() {
+        return .None
+    }
+    let ms = ms_f.to_u64()
+    if ms == 0 || ms > TIMERS_MAX_DURATION_MS {
+        return .None
+    }
+    // Trim whitespace before the label.
+    while pos < n && timers_is_ws(s.byte(pos)) {
+        pos += 1
+    }
+    .Some((ms, pos))
+}
+
+/// Parses the label and optional `--sound` flag from the tail of a query.
+priv fn timers_parse_options(rest: view str, default_label: str) -> Option<(str, bool)> {
+    let text: view str = rest.trim_view()
+    if text.len() == 0 {
+        return .Some((default_label.clone(), false))
+    }
+    let out = std.text.with_capacity(120)
+    let sound = false
+    let first = true
+    let pos: u64 = 0
+    while timers_next_word(text, pos) is .Some((a, b)) {
+        pos = b
+        let tok: view str = text[a..b]
+        if std.text.eq_ignore_ascii_case(tok, "--sound") {
+            if sound {
+                return .None
+            }
+            sound = true
+            continue
+        }
+        if tok.starts_with("--") {
+            return .None
+        }
+        if !timers_label_valid(tok) {
+            return .None
+        }
+        if !first {
+            out.push(" ")
+        }
+        out.push(tok)
+        if out.len() > TIMERS_MAX_LABEL_BYTES {
+            return .None
+        }
+        first = false
+    }
+    if out.len() == 0 {
+        return .Some((default_label.clone(), sound))
+    }
+    let .Some(clean) = timers_label_clean(out) else { return .None }
+    .Some((clean, sound))
+}
+
+priv fn timers_parse_hhmm(token: str) -> Option<(u8, u8, bool, bool)> {
+    // Returns hour, minute, has_12h_suffix, is_pm.
+    let t: view str = token
+    let is_pm = false
+    let has_suffix = false
+    if t.len() > 2u64 {
+        let tail2: view str = t[t.len() - 2u64..t.len()]
+        if std.text.eq_ignore_ascii_case(tail2, "am") || std.text.eq_ignore_ascii_case(tail2, "pm") {
+            has_suffix = true
+            is_pm = std.text.eq_ignore_ascii_case(tail2, "pm")
+            t = t[0..t.len() - 2u64]
+        }
+    }
+    let colon: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == 58u8 {
+            colon = i
+            break
+        }
+        i += 1
+    }
+    if colon == 0 || colon > 2u64 || colon + 1 >= t.len() || t.len() - colon - 1u64 != 2u64 {
+        return .None
+    }
+    let hh = time_parse_u32_digits(t[0..colon])?
+    let mm = time_parse_u32_digits(t[colon + 1..t.len()])?
+    if mm > 59 {
+        return .None
+    }
+    if has_suffix {
+        if hh < 1 || hh > 12 {
+            return .None
+        }
+    } else if hh > 23 {
+        return .None
+    }
+    .Some((hh.to_u8(), mm.to_u8(), has_suffix, is_pm))
+}
+
+priv fn timers_parse_alarm(rest: view str) -> Option<(u8, u8, str, bool)> {
+    let text: view str = rest.trim_view()
+    let .Some((a, b)) = timers_next_word(text, 0) else { return .None }
+    let tok: view str = text[a..b]
+    let .Some((h0, m, has_suffix, is_pm)) = timers_parse_hhmm(tok) else { return .None }
+    let pos = b
+    let hour0 = h0
+    let suffix = has_suffix
+    let pm = is_pm
+    if !has_suffix {
+        if timers_next_word(text, pos) is .Some((c, d)) {
+            if std.text.eq_ignore_ascii_case(text[c..d], "am") {
+                suffix = true
+                pm = false
+                pos = d
+            } else if std.text.eq_ignore_ascii_case(text[c..d], "pm") {
+                suffix = true
+                pm = true
+                pos = d
+            }
+        }
+    }
+    if suffix {
+        if hour0 < 1u8 || hour0 > 12u8 {
+            return .None
+        }
+        let h1 = if pm {
+            if hour0 == 12u8 { 12u8 } else { hour0 + 12u8 }
+        } else if hour0 == 12u8 {
+            0u8
+        } else {
+            hour0
+        }
+        hour0 = h1
+    }
+    if hour0 > 23u8 {
+        return .None
+    }
+    let tail: view str = text[pos..text.len()]
+    let .Some((label, sound)) = timers_parse_options(tail, "Alarm") else { return .None }
+    .Some((hour0, m, label, sound))
+}
+
+// ---------------------------------------------------------------------------
+// Provider rows
+
+priv fn timers_candidate(id: str, title: str, subtitle: str, icon: IconRef, query: str, actions: Vec<CandidateAction>) -> Candidate {
+    let aliases: Vec<str> = [query.trim()]
+    Candidate {
+        provider: .Timers,
+        id: id.clone(),
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        aliases,
+        icon: icon.clone(),
+        category: "Timers",
+        actions: actions.clone(),
+        default_action: 0,
+    }
+}
+
+priv fn timers_single_action(cmd: TimerCommand, label: str, query: str, title: str, icon: IconRef, subtitle: str, id: str) -> Candidate {
+    let actions: Vec<CandidateAction> = [
+        CandidateAction { id: timer_command_id(cmd), label: label.clone(), shortcut: "Enter" },
+    ]
+    timers_candidate(id, title, subtitle, icon, query, actions)
+}
+
+priv fn timers_pad2_push(mut out: str, v: u8) {
+    if v < 10u8 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, v.to_u64())
+}
+
+priv fn timers_add_timer_row(query: str, rest: view str) -> Option<Candidate> {
+    let .Some((ms, pos)) = timers_parse_duration_prefix(rest, 0) else { return .None }
+    let tail: view str = rest[pos..rest.len()]
+    let .Some((label, sound)) = timers_parse_options(tail, "Timer") else { return .None }
+    let title = std.text.with_capacity(64)
+    title.push(timers_display_label(label))
+    title.push(" — ")
+    title.push(timers_format_duration(ms))
+    let subtitle = std.text.with_capacity(64)
+    subtitle.push("Ends in ")
+    subtitle.push(timers_format_duration(ms))
+    subtitle.push(" · Timer")
+    if sound {
+        subtitle.push(" · sound on")
+    }
+    let cmd = TimerCommand.AddTimer { duration_ms: ms, label, sound }
+    let id = timer_command_id(cmd)
+    .Some(timers_single_action(cmd, "Start timer", query, title, .Symbol { name: "timer" }, subtitle, id))
+}
+
+priv fn timers_add_alarm_row(query: str, rest: view str) -> Option<Candidate> {
+    let .Some((hour, minute, label, sound)) = timers_parse_alarm(rest) else { return .None }
+    let title = std.text.with_capacity(64)
+    title.push(timers_display_label(label))
+    title.push(" — ")
+    timers_pad2_push(mut title, hour)
+    title.push(":")
+    timers_pad2_push(mut title, minute)
+    let subtitle = std.text.with_capacity(64)
+    subtitle.push("Next at ")
+    timers_pad2_push(mut subtitle, hour)
+    subtitle.push(":")
+    timers_pad2_push(mut subtitle, minute)
+    if sound {
+        subtitle.push(" · sound on")
+    }
+    let cmd = TimerCommand.AddAlarm { hour, minute, label, sound }
+    let id = timer_command_id(cmd)
+    .Some(timers_single_action(cmd, "Set alarm", query, title, .Symbol { name: "alarm-clock" }, subtitle, id))
+}
+
+priv fn timers_list_rows(query: str, store: TimerStore, now_ms: u64, limit: u64) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if limit == 0 {
+        return out
+    }
+    for e in store.timers {
+        if out.len() >= limit {
+            break
+        }
+        let remaining = timers_format_remaining(timers_remaining_ms(e, now_ms))
+        let kind_word = if e.kind is .Timer { "Timer" } else { "Alarm" }
+        let icon_name = if e.kind is .Timer { "timer" } else { "alarm-clock" }
+        let title = std.text.with_capacity(72)
+        title.push(timers_display_label(e.label))
+        title.push(" · ")
+        if e.paused {
+            title.push("paused · ")
+        }
+        title.push(remaining)
+        let subtitle = std.text.with_capacity(48)
+        if e.paused {
+            subtitle.push(kind_word)
+            subtitle.push(" · paused")
+        } else if e.kind is .Timer {
+            subtitle.push("Timer · ")
+            subtitle.push(timers_format_duration(e.duration_ms))
+        } else {
+            subtitle.push("Alarm · ")
+            timers_pad2_push(mut subtitle, e.hour)
+            subtitle.push(":")
+            timers_pad2_push(mut subtitle, e.minute)
+        }
+        let toggle_label = if e.paused { "Resume timer" } else { "Pause timer" }
+        let toggle_cmd = if e.paused {
+            TimerCommand.Resume { id: e.id }
+        } else {
+            TimerCommand.Pause { id: e.id }
+        }
+        let actions: Vec<CandidateAction> = [
+            CandidateAction { id: timer_command_id(toggle_cmd), label: toggle_label.clone(), shortcut: "Enter" },
+            CandidateAction { id: timer_command_id(TimerCommand.Cancel { id: e.id }), label: "Cancel timer", shortcut: "" },
+        ]
+        let id = std.text.with_capacity(20)
+        id.push("timer:item:")
+        std.text.push_u64(mut id, e.id)
+        out.push(timers_candidate(id, title, subtitle, .Symbol { name: icon_name }, query, actions))
+    }
+    out
+}
+
+priv fn timers_selector_match(entry: TimerEntry, selector: str) -> bool {
+    let sel: view str = selector.trim_view()
+    if sel.len() == 0 {
+        return false
+    }
+    let digits: view str = if sel.starts_with("#") {
+        sel[1..sel.len()]
+    } else {
+        sel
+    }
+    let all_digits = digits.len() > 0
+    let i: u64 = 0
+    while i < digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            all_digits = false
+            break
+        }
+        i += 1
+    }
+    if all_digits {
+        match timers_parse_u64(digits) {
+            .Some(id) => return id == entry.id,
+            .None => return false,
+        }
+    }
+    std.text.eq_ignore_ascii_case(entry.label, sel)
+}
+
+priv fn timers_command_rows(query: str, store: TimerStore, now_ms: u64, action: str, selector: str, limit: u64) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if limit == 0 {
+        return out
+    }
+    let verb = if action == "pause" {
+        "Pause"
+    } else if action == "resume" {
+        "Resume"
+    } else {
+        "Cancel"
+    }
+    for e in store.timers {
+        if out.len() >= limit {
+            break
+        }
+        if !timers_selector_match(e, selector) {
+            continue
+        }
+        if action == "pause" && (e.paused || e.deadline_ms == 0 || e.deadline_ms <= now_ms) {
+            continue
+        }
+        if action == "resume" && !e.paused {
+            continue
+        }
+        let cmd = if action == "pause" {
+            TimerCommand.Pause { id: e.id }
+        } else if action == "resume" {
+            TimerCommand.Resume { id: e.id }
+        } else {
+            TimerCommand.Cancel { id: e.id }
+        }
+        let kind_word = if e.kind is .Timer { "Timer" } else { "Alarm" }
+        let icon_name = if e.kind is .Timer { "timer" } else { "alarm-clock" }
+        let title = std.text.with_capacity(64)
+        title.push(verb)
+        title.push(" ")
+        title.push(timers_display_label(e.label))
+        let subtitle = std.text.with_capacity(48)
+        subtitle.push(kind_word)
+        subtitle.push(" · ")
+        subtitle.push(timers_format_remaining(timers_remaining_ms(e, now_ms)))
+        subtitle.push(" left")
+        let action_label = if action == "pause" {
+            "Pause timer"
+        } else if action == "resume" {
+            "Resume timer"
+        } else {
+            "Cancel timer"
+        }
+        let id = std.text.with_capacity(16)
+        id.push("timer:cmd:")
+        std.text.push_u64(mut id, e.id)
+        out.push(timers_single_action(cmd, action_label, query, title, .Symbol { name: icon_name }, subtitle, id))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Provider
+
+priv struct TimersProvider {
+    store: TimerStore
+}
+
+/// Immutable snapshot provider: rebuild it with the current store after any
+/// timer mutation (add, pause, resume, cancel or advance), like HistoryProvider.
+priv fn timers_provider(store: TimerStore) -> TimersProvider {
+    TimersProvider { store: store.clone() }
+}
+
+impl Provider for TimersProvider {
+    fn id(p: TimersProvider) -> ProviderId {
+        .Timers
+    }
+    fn prefix(p: TimersProvider) -> Option<str> {
+        .None
+    }
+    fn is_global(p: TimersProvider) -> bool {
+        true
+    }
+    fn weight(p: TimersProvider) -> i64 {
+        TIMERS_WEIGHT
+    }
+    fn defaults(p: TimersProvider, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        none
+    }
+    fn search(p: TimersProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        timers_search(text, direct, ctx, p.store)
+    }
+}
+
+priv fn timers_search(text: str, direct: bool, ctx: Context, store: TimerStore) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if ctx.max_results == 0 {
+        return out
+    }
+    let s: view str = text.trim_view()
+    if s.len() == 0 || s.len() > TIMERS_MAX_INPUT_BYTES {
+        return out
+    }
+    if ctx.now_unix > TIMERS_MAX_UNIX_MS / 1000 {
+        return out
+    }
+    let now_ms = ctx.now_unix * 1000
+    let .Some((a, b)) = timers_next_word(s, 0) else { return out }
+    if timers_view_is(s, a, b, "timer") || timers_view_is(s, a, b, "timers") || timers_view_is(s, a, b, "alarm") || timers_view_is(s, a, b, "alarms") {
+        let is_timer_kind = timers_view_is(s, a, b, "timer") || timers_view_is(s, a, b, "timers")
+        let is_add_kind = timers_view_is(s, a, b, "timer") || timers_view_is(s, a, b, "alarm")
+        let .Some((c, d)) = timers_next_word(s, b) else { return out }
+        if timers_view_is(s, c, d, "list") {
+            if timers_next_word(s, d).is_some() {
+                return out
+            }
+            return timers_list_rows(s, store, now_ms, ctx.max_results)
+        }
+        if timers_view_is(s, c, d, "pause") || timers_view_is(s, c, d, "resume") || timers_view_is(s, c, d, "cancel") {
+            let action = if timers_view_is(s, c, d, "pause") {
+                "pause"
+            } else if timers_view_is(s, c, d, "resume") {
+                "resume"
+            } else {
+                "cancel"
+            }
+            let selector: view str = s[d..s.len()]
+            return timers_command_rows(s, store, now_ms, action, selector, ctx.max_results)
+        }
+        if !is_add_kind {
+            return out
+        }
+        let rest: view str = s[b..s.len()]
+        let found: Option<Candidate> = if is_timer_kind {
+            timers_add_timer_row(s, rest)
+        } else {
+            timers_add_alarm_row(s, rest)
+        }
+        match found {
+            .Some(row) => out.push(row),
+            .None => (),
+        }
+        return out
+    }
+    if timers_view_is(s, a, b, "pause") || timers_view_is(s, a, b, "resume") || timers_view_is(s, a, b, "cancel") {
+        let action = if timers_view_is(s, a, b, "pause") {
+            "pause"
+        } else if timers_view_is(s, a, b, "resume") {
+            "resume"
+        } else {
+            "cancel"
+        }
+        let .Some((c, d)) = timers_next_word(s, b) else { return out }
+        if !timers_view_is(s, c, d, "timer") && !timers_view_is(s, c, d, "timers") && !timers_view_is(s, c, d, "alarm") && !timers_view_is(s, c, d, "alarms") {
+            return out
+        }
+        let selector: view str = s[d..s.len()]
+        return timers_command_rows(s, store, now_ms, action, selector, ctx.max_results)
+    }
+    out
+}

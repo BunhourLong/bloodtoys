@@ -1,0 +1,1659 @@
+namespace bloodtoys
+
+// Values provider: offline generators and encoders for the launcher. Pure: no
+// IO, no clock, no Win32. Random outputs (UUIDs, passwords) draw from the
+// `ctx.entropy` slice, which the host fills from the system's secure random
+// source (`values_context_fill_entropy`, backed by `std.sys.Random`). Missing
+// entropy fails closed: no guessed or reused secrets are ever produced.
+// Hashes: MD5 and SHA-1 are labelled not for security (file comparison only).
+
+priv const VALUES_WEIGHT: i64 = 460
+priv const VALUES_MAX_INPUT_BYTES: u64 = 1024
+priv const VALUES_ENTROPY_BYTES: u64 = 1024
+priv const VALUES_PASSWORD_MIN: u64 = 4
+priv const VALUES_PASSWORD_MAX: u64 = 128
+priv const VALUES_LOREM_WORDS_MAX: u64 = 500
+priv const VALUES_LOREM_SENTENCES_MAX: u64 = 40
+priv const VALUES_LOREM_PARAGRAPHS_MAX: u64 = 10
+
+const VALUES_HEX_LOWER: str = "0123456789abcdef"
+const VALUES_HEX_UPPER: str = "0123456789ABCDEF"
+const VALUES_BASE_DIGITS: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// System entropy boundary. `EntropySource.System` uses `std.sys.Random.Live`,
+/// which is `BCryptGenRandom` on Windows and `getentropy` on POSIX; a platform
+/// CNG layer or a test fake can be provided instead. Hashes are non-security
+/// digests only (MD5/SHA-1 are labelled not for security).
+priv service EntropySource {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno }
+}
+
+priv layer EntropySource.System: EntropySource needs { std.sys.Random } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.sys.Random.bytes(n)?
+    }
+}
+
+priv fn values_context_fill_entropy(mut ctx: Context) needs { EntropySource } fails { std.os.Errno } {
+    ctx.entropy = EntropySource.bytes(VALUES_ENTROPY_BYTES)?
+}
+
+@derive(Copy)
+priv struct ValuesProvider {}
+
+impl Provider for ValuesProvider {
+    fn id(p: ValuesProvider) -> ProviderId {
+        .Values
+    }
+    fn prefix(p: ValuesProvider) -> Option<str> {
+        .None
+    }
+    fn is_global(p: ValuesProvider) -> bool {
+        true
+    }
+    fn weight(p: ValuesProvider) -> i64 {
+        VALUES_WEIGHT
+    }
+    fn defaults(p: ValuesProvider, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        none
+    }
+    fn search(p: ValuesProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        values_search(text, direct, ctx)
+    }
+}
+
+priv fn values_provider() -> ValuesProvider {
+    ValuesProvider {}
+}
+
+// ---------------------------------------------------------------------------
+// Shared text/byte helpers
+
+priv fn values_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Zero-allocation next whitespace-delimited word in `s` at or after `from`.
+priv fn values_next_word(s: str, from: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let i = from
+    while i < n && values_is_ws(s.byte(i)) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let start = i
+    while i < n && !values_is_ws(s.byte(i)) {
+        i += 1
+    }
+    .Some((start, i))
+}
+
+priv fn values_word_is(s: str, span: (u64, u64), word: str) -> bool {
+    let (a, b) = span
+    if b - a != word.len() {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(s[a..b], word)
+}
+
+priv fn values_view_is(s: str, a: u64, b: u64, word: str) -> bool {
+    if b - a != word.len() {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(s[a..b], word)
+}
+
+/// True when `s` contains `word` as a whole whitespace-delimited token
+/// (ASCII case-insensitive). No allocation.
+priv fn values_contains_word(s: str, word: str) -> bool {
+    let pos: u64 = 0
+    while values_next_word(s, pos) is .Some((a, b)) {
+        if values_view_is(s, a, b, word) {
+            return true
+        }
+        pos = b
+    }
+    false
+}
+
+priv fn values_hex_byte_len(n: u64) -> u64 {
+    if n < 16 {
+        1
+    } else if n < 256 {
+        2
+    } else if n < 4096 {
+        3
+    } else if n < 65536 {
+        4
+    } else if n < 1_048_576 {
+        5
+    } else if n < 16_777_216 {
+        6
+    } else {
+        7
+    }
+}
+
+priv fn values_push_hex_u32(mut out: str, v: u32) {
+    let n = v.to_u64()
+    let len = if n < 0x10000 {
+        4
+    } else {
+        values_hex_byte_len(n)
+    }
+    let k = len
+    while k > 0 {
+        k -= 1
+        let shift = k * 4
+        let d: u64 = (n >> shift) & 15
+        out.push(VALUES_HEX_UPPER[d..d + 1])
+    }
+}
+
+priv fn values_push_hex2(mut out: str, b: u8, upper: bool) {
+    let hi = (b >> 4) & 15u8
+    let lo = b & 15u8
+    if upper {
+        out.push(VALUES_HEX_UPPER[hi.to_u64()..hi.to_u64() + 1])
+        out.push(VALUES_HEX_UPPER[lo.to_u64()..lo.to_u64() + 1])
+    } else {
+        out.push(VALUES_HEX_LOWER[hi.to_u64()..hi.to_u64() + 1])
+        out.push(VALUES_HEX_LOWER[lo.to_u64()..lo.to_u64() + 1])
+    }
+}
+
+priv fn values_valid_scalar(cp: u32) -> bool {
+    cp != 0u32 && cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+}
+
+/// Appends the UTF-8 encoding of `cp` when it is a valid scalar.
+priv fn values_push_utf8(mut out: str, cp: u32) -> bool {
+    if !values_valid_scalar(cp) {
+        return false
+    }
+    std.text.push_scalar(mut out, cp)
+    true
+}
+
+priv fn values_push_utf8_bytes(mut b: std.bytes.Bytes, cp: u32) -> bool {
+    if !values_valid_scalar(cp) {
+        return false
+    }
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    true
+}
+
+priv fn values_utf8_bytes(cp: u32) -> Vec<u8> {
+    let tmp = std.text.with_capacity(4)
+    values_push_utf8(mut tmp, cp)
+    std.bytes.of_str(tmp)
+}
+
+priv fn values_candidate(id: str, title: str, subtitle: str, icon: IconRef, query: str) -> Candidate {
+    let aliases: Vec<str> = [query.trim()]
+    let actions: Vec<CandidateAction> = [
+        CandidateAction { id: "copy", label: "Copy", shortcut: "Enter" },
+    ]
+    Candidate {
+        provider: .Values,
+        id: id.clone(),
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        aliases,
+        icon: icon.clone(),
+        category: "Values",
+        actions,
+        default_action: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UUID v4 and v7
+
+priv fn values_uuid_v4(entropy: [u8]) -> Option<str> {
+    if entropy.len() < 16 {
+        return .None
+    }
+    let out = std.text.with_capacity(36)
+    let i: u64 = 0
+    while i < 16 {
+        let b: u8 = entropy[i]
+        let b2 = if i == 6 {
+            (b & 0x0Fu8) | 0x40u8
+        } else if i == 8 {
+            (b & 0x3Fu8) | 0x80u8
+        } else {
+            b
+        }
+        values_push_hex2(mut out, b2, false)
+        if i == 3 || i == 5 || i == 7 || i == 9 {
+            out.push("-")
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn values_uuid_v7(now_unix: u64, entropy: [u8]) -> Option<str> {
+    // 48-bit Unix millisecond timestamp: keep at least 10 entropy bytes and
+    // reject timestamps that cannot fit.
+    if entropy.len() < 10 || now_unix > 281_474_976_710 {
+        return .None
+    }
+    let ms = now_unix * 1000
+    let out = std.text.with_capacity(36)
+    let i: u64 = 0
+    while i < 16 {
+        let b: u8 = if i < 6 {
+            ((ms >> (8 * (5 - i))) & 0xFF).to_u8()
+        } else if i == 6 {
+            0x70u8 | (entropy[0] & 0x0Fu8)
+        } else if i == 7 {
+            entropy[1]
+        } else if i == 8 {
+            0x80u8 | (entropy[2] & 0x3Fu8)
+        } else {
+            entropy[i - 6]
+        }
+        values_push_hex2(mut out, b, false)
+        if i == 3 || i == 5 || i == 7 || i == 9 {
+            out.push("-")
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+priv fn values_uuid_search(s: str, ctx: Context) -> Option<Candidate> {
+    let .Some((a, b)) = values_next_word(s, 0) else { return .None }
+    let is_guid = values_view_is(s, a, b, "guid")
+    if !is_guid && !values_view_is(s, a, b, "uuid") {
+        return .None
+    }
+    let v4 = true
+    match values_next_word(s, b) {
+        .Some((c, d)) => {
+            if values_view_is(s, c, d, "v4") {
+                v4 = true
+            } else if values_view_is(s, c, d, "v7") {
+                v4 = false
+            } else {
+                return .None
+            }
+            if values_next_word(s, d).is_some() {
+                return .None
+            }
+        }
+        .None => (),
+    }
+    let entropy = ctx.entropy.view_of()
+    let query = s.trim()
+    if v4 {
+        let .Some(title) = values_uuid_v4(entropy) else { return .None }
+        return .Some(values_candidate("value:uuid4", title, "UUID v4 · random", .Symbol { name: "fingerprint" }, query))
+    }
+    let .Some(title) = values_uuid_v7(ctx.now_unix, entropy) else { return .None }
+    .Some(values_candidate("value:uuid7", title, "UUID v7 · time-ordered", .Symbol { name: "fingerprint" }, query))
+}
+
+// ---------------------------------------------------------------------------
+// Random password
+
+priv fn values_rand_below(entropy: [u8], pos: u64, bound: u64) -> Option<(u64, u64)> {
+    if bound == 0 || bound > 256 || pos >= entropy.len() {
+        return .None
+    }
+    let limit = 256 - (256 % bound)
+    let i = pos
+    let guard: u64 = 0
+    while i < entropy.len() && guard < 64 {
+        let b = entropy[i].to_u64()
+        if b < limit {
+            return .Some((b % bound, i + 1))
+        }
+        i += 1
+        guard += 1
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct PasswordSpec {
+    length: u64
+    letters: bool
+    digits: bool
+    symbols: bool
+}
+
+priv fn values_password_charset(spec: PasswordSpec) -> str {
+    let out = std.text.with_capacity(96)
+    if spec.letters {
+        out.push("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    }
+    if spec.digits {
+        out.push("0123456789")
+    }
+    if spec.symbols {
+        out.push("!@#$%^&*()-_=+[]{};:,.?/")
+    }
+    out
+}
+
+priv fn values_password_subtitle(spec: PasswordSpec) -> str {
+    let out = std.text.with_capacity(96)
+    std.text.push_u64(mut out, spec.length)
+    out.push(" characters · ")
+    let first = true
+    if spec.letters {
+        out.push("letters")
+        first = false
+    }
+    if spec.digits {
+        if !first {
+            out.push(", ")
+        }
+        out.push("digits")
+        first = false
+    }
+    if spec.symbols {
+        if !first {
+            out.push(", ")
+        }
+        out.push("symbols")
+    }
+    out.push(" · never saved to history")
+    out
+}
+
+priv fn values_password_parse(s: str) -> Option<PasswordSpec> {
+    let .Some((a, b)) = values_next_word(s, 0) else { return .None }
+    if !values_view_is(s, a, b, "password") {
+        return .None
+    }
+    let length: u64 = 16
+    let saw_length = false
+    let pos_letters = false
+    let pos_digits = false
+    let pos_symbols = false
+    let neg_letters = false
+    let neg_digits = false
+    let neg_symbols = false
+    let pos = b
+    while values_next_word(s, pos) is .Some((c, d)) {
+        if values_view_is(s, c, d, "no") || values_view_is(s, c, d, "without") {
+            let .Some((e, f)) = values_next_word(s, d) else { return .None }
+            if values_word_is(s, (e, f), "letters") || values_word_is(s, (e, f), "letter") || values_word_is(s, (e, f), "alpha") || values_word_is(s, (e, f), "alphas") {
+                neg_letters = true
+            } else if values_word_is(s, (e, f), "digits") || values_word_is(s, (e, f), "digit") || values_word_is(s, (e, f), "numbers") || values_word_is(s, (e, f), "number") || values_word_is(s, (e, f), "numeric") {
+                neg_digits = true
+            } else if values_word_is(s, (e, f), "symbols") || values_word_is(s, (e, f), "symbol") || values_word_is(s, (e, f), "signs") || values_word_is(s, (e, f), "sign") || values_word_is(s, (e, f), "special") || values_word_is(s, (e, f), "specials") {
+                neg_symbols = true
+            } else {
+                return .None
+            }
+            pos = f
+        } else if values_view_is(s, c, d, "letters") || values_view_is(s, c, d, "letter") || values_view_is(s, c, d, "alpha") || values_view_is(s, c, d, "alphas") {
+            pos_letters = true
+            pos = d
+        } else if values_view_is(s, c, d, "digits") || values_view_is(s, c, d, "digit") || values_view_is(s, c, d, "numbers") || values_view_is(s, c, d, "number") || values_view_is(s, c, d, "numeric") {
+            pos_digits = true
+            pos = d
+        } else if values_view_is(s, c, d, "symbols") || values_view_is(s, c, d, "symbol") || values_view_is(s, c, d, "signs") || values_view_is(s, c, d, "sign") || values_view_is(s, c, d, "special") || values_view_is(s, c, d, "specials") {
+            pos_symbols = true
+            pos = d
+        } else {
+            // Length token: plain digits only, at most one.
+            if saw_length {
+                return .None
+            }
+            let v: u64 = 0
+            let k = c
+            if k >= d {
+                return .None
+            }
+            while k < d {
+                let ch = s.byte(k)
+                if !std.text.is_ascii_digit(ch) {
+                    return .None
+                }
+                v = v * 10 + (ch - 48u8).to_u64()
+                if v > VALUES_PASSWORD_MAX {
+                    return .None
+                }
+                k += 1
+            }
+            length = v
+            saw_length = true
+            pos = d
+        }
+    }
+    let any_positive = pos_letters || pos_digits || pos_symbols
+    let base_letters = if any_positive { pos_letters } else { true }
+    let base_digits = if any_positive { pos_digits } else { true }
+    let base_symbols = if any_positive { pos_symbols } else { true }
+    let letters = base_letters && !neg_letters
+    let digits = base_digits && !neg_digits
+    let symbols = base_symbols && !neg_symbols
+    if length < VALUES_PASSWORD_MIN || length > VALUES_PASSWORD_MAX {
+        return .None
+    }
+    if !letters && !digits && !symbols {
+        return .None
+    }
+    let classes = (if letters { 1u64 } else { 0u64 }) + (if digits { 1u64 } else { 0u64 }) + (if symbols { 1u64 } else { 0u64 })
+    if length < classes {
+        return .None
+    }
+    .Some(PasswordSpec { length, letters, digits, symbols })
+}
+
+priv fn values_password_generate(spec: PasswordSpec, entropy: [u8]) -> Option<str> {
+    let alphabet = values_password_charset(spec)
+    let chars: Vec<u8> = Vec.with_capacity<u8>(spec.length)
+    let pos: u64 = 0
+
+    // One character from each selected class, then the rest from the combined
+    // alphabet; finally a Fisher-Yates shuffle so class positions are uniform.
+    let letter_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let digit_chars = "0123456789"
+    let symbol_chars = "!@#$%^&*()-_=+[]{};:,.?/"
+    if spec.letters {
+        let .Some((idx, p)) = values_rand_below(entropy, pos, letter_chars.len()) else { return .None }
+        pos = p
+        chars.push(letter_chars.byte(idx))
+    }
+    if spec.digits {
+        let .Some((idx, p)) = values_rand_below(entropy, pos, digit_chars.len()) else { return .None }
+        pos = p
+        chars.push(digit_chars.byte(idx))
+    }
+    if spec.symbols {
+        let .Some((idx, p)) = values_rand_below(entropy, pos, symbol_chars.len()) else { return .None }
+        pos = p
+        chars.push(symbol_chars.byte(idx))
+    }
+    let alen = alphabet.len()
+    while chars.len() < spec.length {
+        let .Some((idx, p)) = values_rand_below(entropy, pos, alen) else { return .None }
+        pos = p
+        chars.push(alphabet.byte(idx))
+    }
+    let n = chars.len()
+    let i = n
+    while i > 1 {
+        i -= 1
+        let .Some((j, p)) = values_rand_below(entropy, pos, i + 1) else { return .None }
+        pos = p
+        let tmp = chars[i]
+        chars[i] = chars[j]
+        chars[j] = tmp
+    }
+    let bytes = std.bytes.Bytes.with_capacity(n)
+    let k: u64 = 0
+    while k < n {
+        bytes.push_byte(chars[k])
+        k += 1
+    }
+    let out = try {
+        .Some(bytes.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    out
+}
+
+priv fn values_password_search(s: str, ctx: Context) -> Option<Candidate> {
+    let .Some(spec) = values_password_parse(s) else { return .None }
+    let .Some(title) = values_password_generate(spec, ctx.entropy.view_of()) else { return .None }
+    let subtitle = values_password_subtitle(spec)
+    .Some(values_candidate("value:password", title, subtitle, .Symbol { name: "key" }, s.trim()))
+}
+
+// ---------------------------------------------------------------------------
+// Hashes
+
+priv fn values_hash_alg(alg: str) -> Option<(str, str)> {
+    if std.text.eq_ignore_ascii_case(alg, "md5") {
+        return .Some(("md5", "MD5 · not for security"))
+    }
+    if std.text.eq_ignore_ascii_case(alg, "sha1") || std.text.eq_ignore_ascii_case(alg, "sha-1") {
+        return .Some(("sha1", "SHA-1 · not for security"))
+    }
+    if std.text.eq_ignore_ascii_case(alg, "sha256") || std.text.eq_ignore_ascii_case(alg, "sha-256") {
+        return .Some(("sha256", "SHA-256 · 256-bit"))
+    }
+    if std.text.eq_ignore_ascii_case(alg, "sha512") || std.text.eq_ignore_ascii_case(alg, "sha-512") {
+        return .Some(("sha512", "SHA-512 · 512-bit"))
+    }
+    .None
+}
+
+priv fn values_hash_search(s: str) -> Option<Candidate> {
+    let .Some((a, b)) = values_next_word(s, 0) else { return .None }
+    let alg_start: u64 = a
+    let alg_end: u64 = b
+    let text_start: u64 = b
+    if values_view_is(s, a, b, "hash") {
+        let .Some((c, d)) = values_next_word(s, b) else { return .None }
+        alg_start = c
+        alg_end = d
+        text_start = d
+    }
+    let alg_view: view str = s[alg_start..alg_end]
+    let .Some((alg_key, subtitle)) = values_hash_alg(alg_view) else { return .None }
+    let .Some((t0, _t1)) = values_next_word(s, text_start) else { return .None }
+    let trimmed_end = s.trim_view().len()
+    // Preserve interior spacing exactly from the first text byte to the trimmed end.
+    let text: view str = s[t0..trimmed_end]
+    let data = std.bytes.of_str(text)
+    let title = if alg_key == "md5" {
+        let digest = std.crypto.md5(data.view_of())
+        std.enc.hex_str(digest)
+    } else if alg_key == "sha1" {
+        let digest = std.crypto.sha1(data.view_of())
+        std.enc.hex_str(digest)
+    } else if alg_key == "sha256" {
+        let digest = std.crypto.sha256(data.view_of())
+        std.enc.hex_str(digest)
+    } else {
+        let digest = std.crypto.sha512(data.view_of())
+        std.enc.hex_str(digest)
+    }
+    let mut_id = std.text.with_capacity(16)
+    mut_id.push("value:hash:")
+    mut_id.push(alg_key)
+    .Some(values_candidate(mut_id, title, subtitle, .Symbol { name: "hash" }, s.trim()))
+}
+
+// ---------------------------------------------------------------------------
+// Base64
+
+priv fn values_base64_search(s: str) -> Option<Candidate> {
+    let .Some((a, b)) = values_next_word(s, 0) else { return .None }
+    if !values_view_is(s, a, b, "base64") && !values_view_is(s, a, b, "b64") {
+        return .None
+    }
+    let .Some((c, d)) = values_next_word(s, b) else { return .None }
+    let is_encode = values_view_is(s, c, d, "encode")
+    let is_decode = values_view_is(s, c, d, "decode")
+    if !is_encode && !is_decode {
+        return .None
+    }
+    let .Some((t0, _t1)) = values_next_word(s, d) else { return .None }
+    let trimmed_end = s.trim_view().len()
+    if values_next_word(s, t0).is_none() {
+        return .None
+    }
+    let text: view str = s[t0..trimmed_end]
+    // Reject trailing whitespace-separated junk after the payload only for
+    // decode? Payload text may contain spaces for encode/decode (percent-free
+    // base64 has no spaces), so base64 decode must be a single token.
+    if is_decode {
+        let .Some((x, y)) = values_next_word(s, t0) else { return .None }
+        if y != trimmed_end || x != t0 {
+            return .None
+        }
+    }
+    if is_encode {
+        let bytes = std.bytes.of_str(text)
+        let title = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+        return .Some(values_candidate("value:base64", title, "Base64 · encoded", .Symbol { name: "binary" }, s.trim()))
+    }
+    let encoded = std.bytes.of_str(text)
+    let decoded_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(encoded.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(decoded) = decoded_opt else { return .None }
+    let has_nul = false
+    let i: u64 = 0
+    while i < decoded.len() {
+        if decoded[i] == 0u8 {
+            has_nul = true
+        }
+        i += 1
+    }
+    if !has_nul {
+        let decoded_str: Option<str> = try {
+            .Some(std.text.from_utf8_slice(decoded.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match decoded_str {
+            .Some(t) => {
+                if t.len() > 0 {
+                    return .Some(values_candidate("value:base64", t, "Base64 · decoded", .Symbol { name: "binary" }, s.trim()))
+                }
+            }
+            .None => (),
+        }
+    }
+    let hex = std.enc.hex_str(decoded.view_of())
+    let title = std.text.with_capacity(2 + hex.len())
+    title.push("0x")
+    title.push(hex)
+    .Some(values_candidate("value:base64", title, "Base64 · decoded bytes (hex)", .Symbol { name: "binary" }, s.trim()))
+}
+
+// ---------------------------------------------------------------------------
+// URL and HTML encode/decode
+
+priv fn values_url_search(s: str) -> Option<Candidate> {
+    let .Some((a, b)) = values_next_word(s, 0) else { return .None }
+    if !values_view_is(s, a, b, "url") {
+        return .None
+    }
+    let .Some((c, d)) = values_next_word(s, b) else { return .None }
+    let is_encode = values_view_is(s, c, d, "encode")
+    let is_decode = values_view_is(s, c, d, "decode")
+    if !is_encode && !is_decode {
+        return .None
+    }
+    let .Some((t0, _t1)) = values_next_word(s, d) else { return .None }
+    let trimmed_end = s.trim_view().len()
+    let text: view str = s[t0..trimmed_end]
+    if is_encode {
+        let out = std.text.with_capacity(text.len() * 3)
+        std.url.encode_component(mut out, text)
+        return .Some(values_candidate("value:url", out, "URL · percent-encoded", .Symbol { name: "link" }, s.trim()))
+    }
+    let out = std.text.with_capacity(text.len())
+    let ok = try {
+        std.url.decode_component(text, mut out)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        if out.byte(i) == 0u8 {
+            return .None
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        return .None
+    }
+    .Some(values_candidate("value:url", out, "URL · percent-decoded", .Symbol { name: "link" }, s.trim()))
+}
+
+priv fn values_html_named_cp(name: str) -> Option<u32> {
+    if name == "amp" {
+        return .Some(38)
+    }
+    if name == "lt" {
+        return .Some(60)
+    }
+    if name == "gt" {
+        return .Some(62)
+    }
+    if name == "quot" {
+        return .Some(34)
+    }
+    if name == "apos" {
+        return .Some(39)
+    }
+    if name == "nbsp" {
+        return .Some(160)
+    }
+    if name == "copy" {
+        return .Some(169)
+    }
+    if name == "reg" {
+        return .Some(174)
+    }
+    if name == "trade" {
+        return .Some(8482)
+    }
+    if name == "euro" {
+        return .Some(8364)
+    }
+    if name == "pound" {
+        return .Some(163)
+    }
+    if name == "yen" {
+        return .Some(165)
+    }
+    if name == "cent" {
+        return .Some(162)
+    }
+    if name == "deg" {
+        return .Some(176)
+    }
+    if name == "plusmn" {
+        return .Some(177)
+    }
+    if name == "times" {
+        return .Some(215)
+    }
+    if name == "divide" {
+        return .Some(247)
+    }
+    if name == "middot" {
+        return .Some(183)
+    }
+    if name == "mdash" {
+        return .Some(8212)
+    }
+    if name == "ndash" {
+        return .Some(8211)
+    }
+    if name == "hellip" {
+        return .Some(8230)
+    }
+    if name == "laquo" {
+        return .Some(171)
+    }
+    if name == "raquo" {
+        return .Some(187)
+    }
+    if name == "lsquo" {
+        return .Some(8216)
+    }
+    if name == "rsquo" {
+        return .Some(8217)
+    }
+    if name == "ldquo" {
+        return .Some(8220)
+    }
+    if name == "rdquo" {
+        return .Some(8221)
+    }
+    if name == "bull" {
+        return .Some(8226)
+    }
+    if name == "larr" {
+        return .Some(8592)
+    }
+    if name == "uarr" {
+        return .Some(8593)
+    }
+    if name == "rarr" {
+        return .Some(8594)
+    }
+    if name == "darr" {
+        return .Some(8595)
+    }
+    if name == "hearts" {
+        return .Some(9829)
+    }
+    if name == "snowman" {
+        return .Some(9731)
+    }
+    .None
+}
+
+priv fn values_html_encode(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let res = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.with_capacity(0),
+    }
+    res
+}
+
+priv fn values_hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 97u8 + 10u8).to_u32())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 65u8 + 10u8).to_u32())
+    }
+    .None
+}
+
+priv fn values_html_decode(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b != 38u8 {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        // Find a nearby semicolon; otherwise keep '&' literal.
+        let semi: u64 = 0
+        let j = i + 1
+        while j < n && j - i <= 12 {
+            if text.byte(j) == 59u8 {
+                semi = j
+                break
+            }
+            j += 1
+        }
+        if semi == 0 {
+            out.push_byte(38u8)
+            i += 1
+            continue
+        }
+        let inner: view str = text[i + 1..semi]
+        if inner.len() == 0 {
+            out.push_byte(38u8)
+            i += 1
+            continue
+        }
+        if inner.starts_with("#") {
+            let body: view str = inner[1..inner.len()]
+            let cp: u32 = 0
+            if body.starts_with("x") || body.starts_with("X") {
+                let hex: view str = body[1..body.len()]
+                if hex.len() == 0 || hex.len() > 6 {
+                    return .None
+                }
+                let k: u64 = 0
+                let val: u32 = 0
+                while k < hex.len() {
+                    let .Some(d) = values_hex_digit(hex.byte(k)) else { return .None }
+                    val = val * 16 + d
+                    k += 1
+                }
+                cp = val
+            } else {
+                if body.len() == 0 || body.len() > 7 {
+                    return .None
+                }
+                let k: u64 = 0
+                let val: u32 = 0
+                while k < body.len() {
+                    let ch = body.byte(k)
+                    if !std.text.is_ascii_digit(ch) {
+                        return .None
+                    }
+                    if val > 0x10FFFFu32 / 10u32 {
+                        return .None
+                    }
+                    val = val * 10 + (ch - 48u8).to_u32()
+                    k += 1
+                }
+                cp = val
+            }
+            if !values_push_utf8_bytes(mut out, cp) {
+                return .None
+            }
+        } else {
+            match values_html_named_cp(inner) {
+                .Some(cp) => {
+                    if !values_push_utf8_bytes(mut out, cp) {
+                        return .None
+                    }
+                }
+                .None => {
+                    out.push_byte(38u8)
+                    out.push_str(inner)
+                    out.push_byte(59u8)
+                }
+            }
+        }
+        i = semi + 1
+    }
+    if out.len() == 0 {
+        return .None
+    }
+    let res: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    res
+}
+
+priv fn values_html_search(s: str) -> Option<Candidate> {
+    let .Some((a, b)) = values_next_word(s, 0) else { return .None }
+    if !values_view_is(s, a, b, "html") {
+        return .None
+    }
+    let .Some((c, d)) = values_next_word(s, b) else { return .None }
+    let is_encode = values_view_is(s, c, d, "encode")
+    let is_decode = values_view_is(s, c, d, "decode")
+    if !is_encode && !is_decode {
+        return .None
+    }
+    let .Some((t0, _t1)) = values_next_word(s, d) else { return .None }
+    let trimmed_end = s.trim_view().len()
+    let text: view str = s[t0..trimmed_end]
+    if is_encode {
+        let title = values_html_encode(text)
+        return .Some(values_candidate("value:html", title, "HTML · encoded", .Symbol { name: "code" }, s.trim()))
+    }
+    let .Some(title) = values_html_decode(text) else { return .None }
+    .Some(values_candidate("value:html", title, "HTML · decoded", .Symbol { name: "code" }, s.trim()))
+}
+
+// ---------------------------------------------------------------------------
+// Number bases
+
+priv fn values_parse_base_word(w: str) -> Option<u64> {
+    if std.text.eq_ignore_ascii_case(w, "dec") || std.text.eq_ignore_ascii_case(w, "decimal") {
+        return .Some(10)
+    }
+    if std.text.eq_ignore_ascii_case(w, "hex") || std.text.eq_ignore_ascii_case(w, "hexadecimal") {
+        return .Some(16)
+    }
+    if std.text.eq_ignore_ascii_case(w, "bin") || std.text.eq_ignore_ascii_case(w, "binary") {
+        return .Some(2)
+    }
+    if std.text.eq_ignore_ascii_case(w, "oct") || std.text.eq_ignore_ascii_case(w, "octal") {
+        return .Some(8)
+    }
+    // base36 / base<N>
+    if w.len() > 4 && std.text.eq_ignore_ascii_case(w[0..4], "base") {
+        let n: u64 = 0
+        let k: u64 = 4
+        if k >= w.len() {
+            return .None
+        }
+        while k < w.len() {
+            let ch = w.byte(k)
+            if !std.text.is_ascii_digit(ch) {
+                return .None
+            }
+            n = n * 10 + (ch - 48u8).to_u64()
+            if n > 36 {
+                return .None
+            }
+            k += 1
+        }
+        if n >= 2 {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn values_parse_base_number(w: str) -> Option<(bool, u64)> {
+    let n = w.len()
+    if n == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    let b0 = w.byte(0)
+    if b0 == 45u8 {
+        neg = true
+        i = 1
+    } else if b0 == 43u8 {
+        i = 1
+    }
+    if i >= n {
+        return .None
+    }
+    let base: u64 = 10
+    if w.byte(i) == 48u8 && i + 1 < n {
+        let p = w.byte(i + 1)
+        if p == 120u8 || p == 88u8 {
+            base = 16
+            i += 2
+        } else if p == 98u8 || p == 66u8 {
+            base = 2
+            i += 2
+        } else if p == 111u8 || p == 79u8 {
+            base = 8
+            i += 2
+        }
+    }
+    if i >= n {
+        return .None
+    }
+    let acc: u64 = 0
+    while i < n {
+        let b = w.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 122u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else if b >= 65u8 && b <= 90u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if d >= base {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / base {
+            return .None
+        }
+        acc = acc * base + d
+        i += 1
+    }
+    .Some((neg, acc))
+}
+
+priv fn values_format_base(neg: bool, v: u64, base: u64) -> str {
+    let digits = std.text.with_capacity(66)
+    let x = v
+    if x == 0 {
+        digits.push("0")
+    } else {
+        let tmp = std.text.with_capacity(66)
+        let n = x
+        while n > 0 {
+            let d = n % base
+            // push digits reversed then copy; safe for all bases 2..36
+            tmp.push(VALUES_BASE_DIGITS[d..d + 1])
+            n = n / base
+        }
+        let k = tmp.len()
+        while k > 0 {
+            k -= 1
+            digits.push(tmp[k..k + 1])
+        }
+    }
+    let out = std.text.with_capacity(8 + digits.len())
+    if neg {
+        out.push("-")
+    }
+    if base == 2 {
+        out.push("0b")
+        out.push(digits)
+    } else if base == 8 {
+        out.push("0o")
+        out.push(digits)
+    } else if base == 16 {
+        out.push("0x")
+        out.push(digits)
+    } else if base == 10 {
+        out.push(digits)
+    } else {
+        out.push(digits)
+        out.push(" (base ")
+        std.text.push_u64(mut out, base)
+        out.push(")")
+    }
+    out
+}
+
+priv fn values_base_search(s: str) -> Option<Candidate> {
+    let pos: u64 = 0
+    let .Some((a0, b0)) = values_next_word(s, pos) else { return .None }
+    if values_view_is(s, a0, b0, "convert") {
+        pos = b0
+    }
+    let .Some((a, b)) = values_next_word(s, pos) else { return .None }
+    let num: view str = s[a..b]
+    let .Some((c, d)) = values_next_word(s, b) else { return .None }
+    if !values_view_is(s, c, d, "to") && !values_view_is(s, c, d, "in") && !values_view_is(s, c, d, "as") {
+        return .None
+    }
+    let .Some((e, f)) = values_next_word(s, d) else { return .None }
+    let target_base: u64 = 0
+    let after: u64 = 0
+    if values_view_is(s, e, f, "base") {
+        let .Some((g, h)) = values_next_word(s, f) else { return .None }
+        let n: u64 = 0
+        let k = g
+        if k >= h {
+            return .None
+        }
+        while k < h {
+            let ch = s.byte(k)
+            if !std.text.is_ascii_digit(ch) {
+                return .None
+            }
+            n = n * 10 + (ch - 48u8).to_u64()
+            if n > 36 {
+                return .None
+            }
+            k += 1
+        }
+        if n < 2 {
+            return .None
+        }
+        target_base = n
+        after = h
+    } else {
+        let .Some(tb) = values_parse_base_word(s[e..f]) else { return .None }
+        target_base = tb
+        after = f
+    }
+    if values_next_word(s, after).is_some() {
+        return .None
+    }
+    let .Some((neg, value)) = values_parse_base_number(num) else { return .None }
+    let title = values_format_base(neg, value, target_base)
+    let hex = values_format_base(neg, value, 16)
+    let bin = values_format_base(neg, value, 2)
+    let oct = values_format_base(neg, value, 8)
+    let dec = values_format_base(neg, value, 10)
+    let subtitle = std.text.with_capacity(96)
+    subtitle.push(num)
+    subtitle.push(" = ")
+    subtitle.push(title)
+    subtitle.push(" · hex ")
+    subtitle.push(hex)
+    subtitle.push(" · bin ")
+    subtitle.push(bin)
+    subtitle.push(" · oct ")
+    subtitle.push(oct)
+    subtitle.push(" · dec ")
+    subtitle.push(dec)
+    .Some(values_candidate("value:base", title, subtitle, .Symbol { name: "binary" }, s.trim()))
+}
+
+// ---------------------------------------------------------------------------
+// Character by name / codepoint
+
+priv struct CharDef {
+    cp: u32
+    name: str
+    html: str
+}
+
+/// cp_hex|NAME|HTML|alias|alias|... one character per line.
+priv const VALUES_CHAR_TABLE: str = "00A0|NO-BREAK SPACE|&nbsp;|nbsp|non-breaking space|non breaking space|no-break space\n0009|CHARACTER TABULATION|&#9;|tab|character tabulation|ht\n000A|LINE FEED|&#10;|newline|line feed|lf\n000D|CARRIAGE RETURN|&#13;|cr|carriage return\n0020|SPACE||space|sp\n00A9|COPYRIGHT SIGN|&copy;|copyright|copyright sign|copy\n00AE|REGISTERED SIGN|&reg;|registered|registered sign|reg\n2122|TRADE MARK SIGN|&trade;|trademark|trade mark|tm\n20AC|EURO SIGN|&euro;|euro|euro sign|€\n00A3|POUND SIGN|&pound;|pound|pound sign|£\n00A5|YEN SIGN|&yen;|yen|yen sign|¥\n00A2|CENT SIGN|&cent;|cent|cent sign|¢\n0024|DOLLAR SIGN||dollar|dollar sign|$\n00B0|DEGREE SIGN|&deg;|degree|degree sign|°\n00B1|PLUS-MINUS SIGN|&plusmn;|plus minus|plus-minus|plusminus|±\n00D7|MULTIPLICATION SIGN|&times;|times|multiply|multiplication sign|×\n00F7|DIVISION SIGN|&divide;|divide|division|division sign|÷\n2260|NOT EQUAL TO|&ne;|not equal|not equal to|!=\n2264|LESS-THAN OR EQUAL TO|&le;|less than or equal|less than or equal to|<=\n2265|GREATER-THAN OR EQUAL TO|&ge;|greater than or equal|greater than or equal to|>=\n221E|INFINITY|&infin;|infinity|infin|∞\n03C0|GREEK SMALL LETTER PI|&pi;|pi|π\n03A9|GREEK CAPITAL LETTER OMEGA|&Omega;|omega|ohm|Ω\n00B5|MICRO SIGN|&micro;|micro|micro sign|µ\n00B7|MIDDLE DOT|&middot;|middle dot|middot|interpunct|·\n2014|EM DASH|&mdash;|em dash|emdash|—\n2013|EN DASH|&ndash;|en dash|endash|–\n2026|HORIZONTAL ELLIPSIS|&hellip;|ellipsis|horizontal ellipsis|…\n2022|BULLET|&bull;|bullet|•\n00A7|SECTION SIGN|&sect;|section|section sign|§\n00B6|PILCROW SIGN|&para;|pilcrow|pilcrow sign|paragraph sign|¶\n2190|LEFTWARDS ARROW|&larr;|left arrow|leftwards arrow|←\n2191|UPWARDS ARROW|&uarr;|up arrow|upwards arrow|↑\n2192|RIGHTWARDS ARROW|&rarr;|right arrow|rightwards arrow|→\n2193|DOWNWARDS ARROW|&darr;|down arrow|downwards arrow|↓\n2713|CHECK MARK|&check;|check|check mark|tick|✓\n2717|BALLOT X|&cross;|cross|x mark|cross mark|✗\n2605|BLACK STAR|&star;|star|black star|★\n2606|WHITE STAR|&star;|white star|☆\n2665|BLACK HEART SUIT|&hearts;|heart|hearts|heart suit|black heart suit|♥\n2666|BLACK DIAMOND SUIT|&diams;|diamond|diamonds|diamond suit|♦\n2663|BLACK CLUB SUIT|&clubs;|club|clubs|club suit|♣\n2660|BLACK SPADE SUIT|&spades;|spade|spades|spade suit|♠\n266A|EIGHTH NOTE|&sung;|note|music note|eighth note|♪\n2603|SNOWMAN||snowman|snow man|☃\n2620|SKULL AND CROSSBONES||skull|skull and crossbones|☠\n263A|WHITE SMILING FACE||smiley|smile|smiling face|☺\n2764|HEAVY BLACK HEART||red heart|heavy black heart|❤\n25B6|BLACK RIGHT-POINTING TRIANGLE||play|play button|▶\n23F8|DOUBLE VERTICAL BAR||pause|pause button|⏸"
+
+priv fn values_char_line_end(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n && s.byte(i) != 10u8 {
+        i += 1
+    }
+    i
+}
+
+priv fn values_char_pipe(s: str, from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i < to {
+        if s.byte(i) == 124u8 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn values_char_cp_hex(s: str, a: u64, b: u64) -> Option<u32> {
+    if a >= b || b - a > 6u64 {
+        return .None
+    }
+    let v: u32 = 0
+    let i = a
+    while i < b {
+        let .Some(d) = values_hex_digit(s.byte(i)) else { return .None }
+        v = v * 16 + d
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn values_char_lookup_name(raw: str) -> Option<CharDef> {
+    let n = VALUES_CHAR_TABLE.len()
+    let start: u64 = 0
+    while start < n {
+        let end = values_char_line_end(VALUES_CHAR_TABLE, start)
+        let p1 = values_char_pipe(VALUES_CHAR_TABLE, start, end)?
+        let p2 = values_char_pipe(VALUES_CHAR_TABLE, p1 + 1, end)?
+        let p3 = values_char_pipe(VALUES_CHAR_TABLE, p2 + 1, end)?
+        let mut_pos = p3 + 1
+        while mut_pos <= end {
+            let next = match values_char_pipe(VALUES_CHAR_TABLE, mut_pos, end) {
+                .Some(p) => p,
+                .None => end,
+            }
+            let alias: view str = VALUES_CHAR_TABLE[mut_pos..next]
+            if alias.len() == raw.len() && std.text.eq_ignore_ascii_case(alias, raw) {
+                let cp = values_char_cp_hex(VALUES_CHAR_TABLE, start, p1)?
+                let name: view str = VALUES_CHAR_TABLE[p1 + 1..p2]
+                let html: view str = VALUES_CHAR_TABLE[p2 + 1..p3]
+                return .Some(CharDef { cp, name: name.to_owned(), html: html.to_owned() })
+            }
+            if next == end {
+                break
+            }
+            mut_pos = next + 1
+        }
+        start = end + 1
+    }
+    .None
+}
+
+priv fn values_char_lookup_cp(cp: u32) -> Option<CharDef> {
+    let n = VALUES_CHAR_TABLE.len()
+    let start: u64 = 0
+    while start < n {
+        let end = values_char_line_end(VALUES_CHAR_TABLE, start)
+        let p1 = values_char_pipe(VALUES_CHAR_TABLE, start, end)?
+        let p2 = values_char_pipe(VALUES_CHAR_TABLE, p1 + 1, end)?
+        let p3 = values_char_pipe(VALUES_CHAR_TABLE, p2 + 1, end)?
+        let line_cp = values_char_cp_hex(VALUES_CHAR_TABLE, start, p1)?
+        if line_cp == cp {
+            let name: view str = VALUES_CHAR_TABLE[p1 + 1..p2]
+            let html: view str = VALUES_CHAR_TABLE[p2 + 1..p3]
+            return .Some(CharDef { cp, name: name.to_owned(), html: html.to_owned() })
+        }
+        start = end + 1
+    }
+    .None
+}
+
+priv fn values_is_unicode_space(cp: u32) -> bool {
+    if cp <= 0x20u32 || (cp >= 0x7Fu32 && cp <= 0xA0u32) {
+        return true
+    }
+    if cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 {
+        return true
+    }
+    false
+}
+
+priv fn values_char_search(s: str) -> Option<Candidate> {
+    let .Some((a, b)) = values_next_word(s, 0) else { return .None }
+    if !values_view_is(s, a, b, "char") && !values_view_is(s, a, b, "character") {
+        return .None
+    }
+    let .Some((c, d)) = values_next_word(s, b) else { return .None }
+    let trimmed_end = s.trim_view().len()
+    if values_next_word(s, d).is_some() {
+        // Multi-word names are matched whole against the alias table.
+        let rest: view str = s[c..trimmed_end]
+        let .Some(def) = values_char_lookup_name(rest) else { return .None }
+        return values_char_build(def, s.trim())
+    }
+    let first: view str = s[c..d]
+    let cp_opt: Option<u32> = .None
+    if first.starts_with("u+") || first.starts_with("U+") || first.starts_with("0x") || first.starts_with("0X") {
+        let digits: view str = first[2..first.len()]
+        if digits.len() == 0 || digits.len() > 6 {
+            return .None
+        }
+        let val: u32 = 0
+        let k: u64 = 0
+        while k < digits.len() {
+            let .Some(h) = values_hex_digit(digits.byte(k)) else { return .None }
+            val = val * 16 + h
+            k += 1
+        }
+        cp_opt = .Some(val)
+    } else if std.text.is_ascii_digit(first.byte(0)) {
+        let k: u64 = 0
+        let val: u32 = 0
+        while k < first.len() {
+            let ch = first.byte(k)
+            if !std.text.is_ascii_digit(ch) {
+                return .None
+            }
+            if val > 0x10FFFFu32 / 10u32 {
+                return .None
+            }
+            val = val * 10 + (ch - 48u8).to_u32()
+            k += 1
+        }
+        cp_opt = .Some(val)
+    }
+    match cp_opt {
+        .Some(cp) => {
+            if !values_valid_scalar(cp) {
+                return .None
+            }
+            let def = match values_char_lookup_cp(cp) {
+                .Some(d) => d,
+                .None => CharDef { cp, name: "", html: "" },
+            }
+            values_char_build(def, s.trim())
+        }
+        .None => {
+            let r: view str = s[c..trimmed_end]
+            let .Some(def) = values_char_lookup_name(r) else { return .None }
+            values_char_build(def, s.trim())
+        }
+    }
+}
+
+priv fn values_char_build(def: CharDef, query: str) -> Option<Candidate> {
+    if !values_valid_scalar(def.cp) {
+        return .None
+    }
+    let title = std.text.with_capacity(48)
+    if values_is_unicode_space(def.cp) || def.cp < 0x20u32 || (def.cp >= 0x7Fu32 && def.cp <= 0x9Fu32) {
+        title.push("U+")
+        values_push_hex_u32(mut title, def.cp)
+        if def.name.len() > 0 {
+            title.push(" ")
+            title.push(def.name)
+        }
+    } else {
+        if !values_push_utf8(mut title, def.cp) {
+            return .None
+        }
+    }
+    let subtitle = std.text.with_capacity(96)
+    subtitle.push("U+")
+    values_push_hex_u32(mut subtitle, def.cp)
+    if def.name.len() > 0 {
+        subtitle.push(" ")
+        subtitle.push(def.name)
+    }
+    subtitle.push(" · UTF-8")
+    let utf8 = values_utf8_bytes(def.cp)
+    let i: u64 = 0
+    while i < utf8.len() {
+        subtitle.push(" ")
+        values_push_hex2(mut subtitle, utf8[i], true)
+        i += 1
+    }
+    if def.html.len() > 0 {
+        subtitle.push(" · HTML ")
+        subtitle.push(def.html)
+    }
+    .Some(values_candidate("value:char", title, subtitle, .Symbol { name: "type" }, query))
+}
+
+// ---------------------------------------------------------------------------
+// Lorem ipsum
+
+priv fn values_lorem_corpus() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(69)
+    out.push("lorem")
+    out.push("ipsum")
+    out.push("dolor")
+    out.push("sit")
+    out.push("amet")
+    out.push("consectetur")
+    out.push("adipiscing")
+    out.push("elit")
+    out.push("sed")
+    out.push("do")
+    out.push("eiusmod")
+    out.push("tempor")
+    out.push("incididunt")
+    out.push("ut")
+    out.push("labore")
+    out.push("et")
+    out.push("dolore")
+    out.push("magna")
+    out.push("aliqua")
+    out.push("ut")
+    out.push("enim")
+    out.push("ad")
+    out.push("minim")
+    out.push("veniam")
+    out.push("quis")
+    out.push("nostrud")
+    out.push("exercitation")
+    out.push("ullamco")
+    out.push("laboris")
+    out.push("nisi")
+    out.push("ut")
+    out.push("aliquip")
+    out.push("ex")
+    out.push("ea")
+    out.push("commodo")
+    out.push("consequat")
+    out.push("duis")
+    out.push("aute")
+    out.push("irure")
+    out.push("dolor")
+    out.push("in")
+    out.push("reprehenderit")
+    out.push("in")
+    out.push("voluptate")
+    out.push("velit")
+    out.push("esse")
+    out.push("cillum")
+    out.push("dolore")
+    out.push("eu")
+    out.push("fugiat")
+    out.push("nulla")
+    out.push("pariatur")
+    out.push("excepteur")
+    out.push("sint")
+    out.push("occaecat")
+    out.push("cupidatat")
+    out.push("non")
+    out.push("proident")
+    out.push("sunt")
+    out.push("in")
+    out.push("culpa")
+    out.push("qui")
+    out.push("officia")
+    out.push("deserunt")
+    out.push("mollit")
+    out.push("anim")
+    out.push("id")
+    out.push("est")
+    out.push("laborum")
+    out
+}
+
+priv fn values_lorem_push_word(mut out: str, corpus: [str], index: u64, first: bool) {
+    if !first {
+        out.push(" ")
+    }
+    let w = corpus[index % corpus.len()]
+    if first {
+        // Capitalize the first byte of a sentence or paragraph start.
+        let b = w.byte(0)
+        if b >= 97u8 && b <= 122u8 {
+            std.text.push_byte(mut out, b - 32u8)
+            let tail: view str = w[1..w.len()]
+            out.push(tail)
+            return
+        }
+    }
+    out.push(w)
+}
+
+priv fn values_lorem_sentence(corpus: [str], index: u64, words: u64) -> (str, u64) {
+    let out = std.text.with_capacity(words * 8)
+    let idx = index
+    let k: u64 = 0
+    while k < words {
+        values_lorem_push_word(mut out, corpus, idx, k == 0)
+        idx += 1
+        k += 1
+    }
+    out.push(".")
+    (out, idx)
+}
+
+priv fn values_lorem_search(s: str) -> Option<Candidate> {
+    let .Some((a, b)) = values_next_word(s, 0) else { return .None }
+    if !values_view_is(s, a, b, "lorem") {
+        return .None
+    }
+    let mode: u64 = 0 // 0 words, 1 sentences, 2 paragraphs
+    let count: u64 = 30
+    let saw_count = false
+    let saw_type = false
+    let pos = b
+    while values_next_word(s, pos) is .Some((c, d)) {
+        if values_view_is(s, c, d, "words") || values_view_is(s, c, d, "word") || values_view_is(s, c, d, "w") {
+            if saw_type {
+                return .None
+            }
+            mode = 0
+            saw_type = true
+            pos = d
+        } else if values_view_is(s, c, d, "sentences") || values_view_is(s, c, d, "sentence") || values_view_is(s, c, d, "s") {
+            if saw_type {
+                return .None
+            }
+            mode = 1
+            saw_type = true
+            pos = d
+        } else if values_view_is(s, c, d, "paragraphs") || values_view_is(s, c, d, "paragraph") || values_view_is(s, c, d, "p") {
+            if saw_type {
+                return .None
+            }
+            mode = 2
+            saw_type = true
+            pos = d
+        } else {
+            if saw_count {
+                return .None
+            }
+            let v: u64 = 0
+            let k = c
+            if k >= d {
+                return .None
+            }
+            while k < d {
+                let ch = s.byte(k)
+                if !std.text.is_ascii_digit(ch) {
+                    return .None
+                }
+                v = v * 10 + (ch - 48u8).to_u64()
+                if v > 100_000 {
+                    return .None
+                }
+                k += 1
+            }
+            count = v
+            saw_count = true
+            pos = d
+        }
+    }
+    if saw_type && !saw_count {
+        return .None
+    }
+    if mode == 0 {
+        if count < 1 || count > VALUES_LOREM_WORDS_MAX {
+            return .None
+        }
+    } else if mode == 1 {
+        if count < 1 || count > VALUES_LOREM_SENTENCES_MAX {
+            return .None
+        }
+    } else {
+        if count < 1 || count > VALUES_LOREM_PARAGRAPHS_MAX {
+            return .None
+        }
+    }
+    let corpus = values_lorem_corpus()
+    let title = std.text.with_capacity(count * 64)
+    let subtitle = std.text.with_capacity(48)
+    subtitle.push("Lorem ipsum · ")
+    std.text.push_u64(mut subtitle, count)
+    if mode == 0 {
+        let (sentence, _) = values_lorem_sentence(corpus, 0, count)
+        title.push(sentence)
+        subtitle.push(if count == 1 { " word" } else { " words" })
+    } else if mode == 1 {
+        let lengths: Vec<u64> = [12, 10, 14, 9, 11]
+        let idx: u64 = 0
+        let k: u64 = 0
+        while k < count {
+            if k > 0 {
+                title.push(" ")
+            }
+            let (sentence, next) = values_lorem_sentence(corpus, idx, lengths[k % lengths.len()])
+            title.push(sentence)
+            idx = next
+            k += 1
+        }
+        subtitle.push(if count == 1 { " sentence" } else { " sentences" })
+    } else {
+        let lengths: Vec<u64> = [12, 10, 14, 9]
+        let idx: u64 = 0
+        let p: u64 = 0
+        while p < count {
+            if p > 0 {
+                title.push("\n\n")
+            }
+            let si: u64 = 0
+            while si < 4 {
+                if si > 0 {
+                    title.push(" ")
+                }
+                let (sentence, next) = values_lorem_sentence(corpus, idx, lengths[si])
+                title.push(sentence)
+                idx = next
+                si += 1
+            }
+            p += 1
+        }
+        subtitle.push(if count == 1 { " paragraph" } else { " paragraphs" })
+    }
+    .Some(values_candidate("value:lorem", title, subtitle, .Symbol { name: "align-left" }, s.trim()))
+}
+
+// ---------------------------------------------------------------------------
+// Provider entry point
+
+/// Values results for one query. Unknown inputs return empty with no
+/// allocation on the keystroke path.
+priv fn values_search(text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if ctx.max_results == 0 {
+        return out
+    }
+    let s: view str = text.trim_view()
+    if s.len() == 0 || s.len() > VALUES_MAX_INPUT_BYTES {
+        return out
+    }
+    let .Some((a, b)) = values_next_word(s, 0) else { return out }
+    let found: Option<Candidate> = .None
+    if values_view_is(s, a, b, "uuid") || values_view_is(s, a, b, "guid") {
+        found = values_uuid_search(s, ctx)
+    } else if values_view_is(s, a, b, "password") {
+        found = values_password_search(s, ctx)
+    } else if values_view_is(s, a, b, "md5") || values_view_is(s, a, b, "sha1") || values_view_is(s, a, b, "sha-1") || values_view_is(s, a, b, "sha256") || values_view_is(s, a, b, "sha-256") || values_view_is(s, a, b, "sha512") || values_view_is(s, a, b, "sha-512") || values_view_is(s, a, b, "hash") {
+        found = values_hash_search(s)
+    } else if values_view_is(s, a, b, "base64") || values_view_is(s, a, b, "b64") {
+        found = values_base64_search(s)
+    } else if values_view_is(s, a, b, "url") {
+        found = values_url_search(s)
+    } else if values_view_is(s, a, b, "html") {
+        found = values_html_search(s)
+    } else if values_view_is(s, a, b, "char") || values_view_is(s, a, b, "character") {
+        found = values_char_search(s)
+    } else if values_view_is(s, a, b, "lorem") {
+        found = values_lorem_search(s)
+    } else if values_view_is(s, a, b, "convert") {
+        found = values_base_search(s)
+    } else {
+        let b0 = s.byte(0)
+        if (std.text.is_ascii_digit(b0) || b0 == 45u8 || b0 == 43u8) && (values_contains_word(s, "to") || values_contains_word(s, "in") || values_contains_word(s, "as")) {
+            found = values_base_search(s)
+        }
+    }
+    match found {
+        .Some(c) => out.push(c),
+        .None => (),
+    }
+    out
+}

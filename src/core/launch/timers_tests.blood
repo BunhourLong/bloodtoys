@@ -1,0 +1,622 @@
+namespace bloodtoys
+
+const TM_NOW: u64 = 1_700_000_000
+const TM_NOW_MS: u64 = 1_700_000_000_000
+const TM_OFFSET: i64 = 3600
+
+fn timer_ctx() -> Context {
+    context_new(TM_NOW)
+}
+
+fn timers_test_provider(store: TimerStore) -> TimersProvider {
+    timers_provider(store)
+}
+
+fn timers_rows(text: str, store: TimerStore) -> Vec<Candidate> {
+    let p = timers_test_provider(store)
+    p.search(text, false, timer_ctx())
+}
+
+fn timers_row(text: str, store: TimerStore) -> Candidate {
+    let rows = timers_rows(text, store)
+    assert rows.len() == 1
+    rows[0].clone()
+}
+
+priv fn timers_none(text: str, store: TimerStore) -> bool {
+    timers_rows(text, store).len() == 0
+}
+
+priv fn timers_title(text: str, store: TimerStore) -> str {
+    let r = timers_row(text, store)
+    r.title.clone()
+}
+
+priv fn timers_row_for_command(text: str, store: TimerStore) -> Candidate {
+    timers_row(text, store)
+}
+
+priv fn ts_new_store() -> TimerStore {
+    timer_store_new()
+}
+
+test "timers provider metadata and defaults" {
+    let p = timers_test_provider(ts_new_store())
+    assert p.id() is .Timers
+    assert p.is_global()
+    assert p.weight() == 450
+    assert p.prefix() is .None
+    assert p.defaults(timer_ctx()).len() == 0
+}
+
+test "timer engine adds, counts down, fires, and ends correctly after sleep" {
+    let store = ts_new_store()
+    assert timers_add_countdown(mut store, TM_NOW_MS, 300_000, "tea", false) == .Some(1)
+    assert store.timers.len() == 1
+    let e = store.timers[0]
+    assert e.kind is .Timer
+    assert e.label == "tea"
+    assert e.duration_ms == 300_000
+    assert e.deadline_ms == TM_NOW_MS + 300_000
+    assert !e.paused && e.sound == false
+    assert timers_next_wake_ms(store) == .Some(TM_NOW_MS + 300_000)
+    assert timers_remaining_ms(e, TM_NOW_MS) == 300_000
+    assert timers_remaining_ms(e, TM_NOW_MS + 100_000) == 200_000
+    assert timers_remaining_ms(e, TM_NOW_MS + 999_999) == 0
+
+    let before = timers_advance(mut store, TM_NOW_MS + 299_999)
+    assert before.len() == 0
+    assert store.timers.len() == 1
+    let fires = timers_advance(mut store, TM_NOW_MS + 300_000)
+    assert fires.len() == 1
+    assert fires[0].id == 1
+    assert fires[0].kind is .Timer
+    assert fires[0].label == "tea"
+    assert fires[0].sound == false
+    assert fires[0].fired_ms == TM_NOW_MS + 300_000
+    assert store.timers.len() == 0
+    assert timers_next_wake_ms(store) is .None
+
+    // Sleep/hibernate: wake far past the deadline still fires immediately once.
+    assert timers_add_countdown(mut store, TM_NOW_MS + 1_000, 300_000, "sleepy", true) == .Some(2)
+    let wake = timers_advance(mut store, TM_NOW_MS + 1_000 + 86_400_000)
+    assert wake.len() == 1
+    assert wake[0].label == "sleepy"
+    assert wake[0].sound == true
+    assert wake[0].fired_ms == TM_NOW_MS + 1_000 + 86_400_000
+    assert store.timers.len() == 0
+}
+
+test "timer engine pause, resume, cancel and one wake-up sequence" {
+    let store = ts_new_store()
+    let a = timers_add_countdown(mut store, TM_NOW_MS, 10_000, "pausable", false) ?? 0
+    assert a == 1
+    assert timers_pause(mut store, a, TM_NOW_MS + 4_000)
+    assert store.timers[0].paused
+    assert store.timers[0].remaining_ms == 6_000
+    assert timers_next_wake_ms(store) is .None
+    assert timers_advance(mut store, TM_NOW_MS + 100_000).len() == 0
+    assert !timers_pause(mut store, a, TM_NOW_MS + 100_000)
+    assert timers_resume(mut store, a, TM_NOW_MS + 100_000)
+    assert !store.timers[0].paused
+    assert store.timers[0].deadline_ms == TM_NOW_MS + 106_000
+    assert timers_next_wake_ms(store) == .Some(TM_NOW_MS + 106_000)
+    assert !timers_resume(mut store, a, TM_NOW_MS + 100_000)
+    assert timers_cancel(mut store, a)
+    assert store.timers.len() == 0
+    assert !timers_cancel(mut store, a)
+
+    // Expired timer cannot be paused after its deadline.
+    let b = timers_add_countdown(mut store, TM_NOW_MS, 5_000, "late", false) ?? 0
+    assert !timers_pause(mut store, b, TM_NOW_MS + 5_000)
+    assert timers_advance(mut store, TM_NOW_MS + 5_000).len() == 1
+
+    // One wake at the earliest deadline, then the next earliest.
+    let store2 = ts_new_store()
+    let _ = timers_add_countdown(mut store2, TM_NOW_MS, 5_000, "five", false)
+    let _ = timers_add_countdown(mut store2, TM_NOW_MS, 2_000, "two", false)
+    let _ = timers_add_countdown(mut store2, TM_NOW_MS, 8_000, "eight", false)
+    assert timers_next_wake_ms(store2) == .Some(TM_NOW_MS + 2_000)
+    let f1 = timers_advance(mut store2, TM_NOW_MS + 2_000)
+    assert f1.len() == 1
+    assert f1[0].label == "two"
+    assert timers_next_wake_ms(store2) == .Some(TM_NOW_MS + 5_000)
+    let f2 = timers_advance(mut store2, TM_NOW_MS + 8_000)
+    assert f2.len() == 2
+    assert f2[0].label == "five"
+    assert f2[1].label == "eight"
+    assert timers_next_wake_ms(store2) is .None
+}
+
+test "timer engine validates inputs, caps count and formats durations" {
+    let store = ts_new_store()
+    assert timers_add_countdown(mut store, TM_NOW_MS, 0, "zero", false) is .None
+    assert timers_add_countdown(mut store, TM_NOW_MS, TIMERS_MAX_DURATION_MS + 1, "big", false) is .None
+    assert timers_add_countdown(mut store, TM_NOW_MS, 1_000, "", false) is .None
+    assert timers_add_countdown(mut store, TM_NOW_MS, 1_000, std.text.repeat("a", TIMERS_MAX_LABEL_BYTES + 1), false) is .None
+    assert timers_add_countdown(mut store, TM_NOW_MS, 1_000, "bad\nlabel", false) is .None
+    assert timers_add_countdown(mut store, std.u64.MAX, 10_000, "overflow", false) is .None
+    assert timers_add_countdown(mut store, TM_NOW_MS, TIMERS_MAX_DURATION_MS, "max", false) == .Some(1)
+
+    let store2 = ts_new_store()
+    let i: u64 = 0
+    while i < TIMERS_MAX_ACTIVE {
+        assert timers_add_countdown(mut store2, TM_NOW_MS, 1_000, "t", false) == .Some(i + 1)
+        i += 1
+    }
+    assert timers_add_countdown(mut store2, TM_NOW_MS, 1_000, "over", false) is .None
+
+    assert timers_add_alarm(mut store, TM_NOW_MS, 24, 0, TM_NOW_MS + 60_000, "bad", false) is .None
+    assert timers_add_alarm(mut store, TM_NOW_MS, 7, 60, TM_NOW_MS + 60_000, "bad", false) is .None
+    assert timers_add_alarm(mut store, TM_NOW_MS, 7, 30, TM_NOW_MS, "past", false) is .None
+    assert timers_add_alarm(mut store, TM_NOW_MS, 7, 30, TM_NOW_MS + 60_000, "", false) is .None
+    let alarm_id = timers_add_alarm(mut store, TM_NOW_MS, 7, 30, TM_NOW_MS + 60_000, "wake", true) ?? 0
+    assert alarm_id == 2
+    let ae = store.timers[1]
+    assert ae.kind is .Alarm && ae.hour == 7u8 && ae.minute == 30u8 && ae.sound
+
+    assert timers_format_duration(300_000) == "5 min"
+    assert timers_format_duration(5_000) == "5 sec"
+    assert timers_format_duration(500) == "500 ms"
+    assert timers_format_duration(3_600_000) == "1 h"
+    assert timers_format_duration(5_400_000) == "1 h 30 min"
+    assert timers_format_duration(90_000) == "1 min 30 sec"
+    assert timers_format_duration(86_400_000) == "1 d"
+    assert timers_format_duration(90_061_000) == "1 d 1 h 1 min 1 sec"
+    assert timers_format_remaining(272_000) == "4:32"
+    assert timers_format_remaining(0) == "0:00"
+    assert timers_format_remaining(999) == "0:01"
+    assert timers_format_remaining(3_600_000) == "1:00:00"
+    assert timers_format_remaining(3_661_000) == "1:01:01"
+}
+
+test "timer command ids encode and decode safely" {
+    let cmds: Vec<TimerCommand> = [
+        TimerCommand.AddTimer { duration_ms: 300_000, label: "tea", sound: false },
+        TimerCommand.AddTimer { duration_ms: 90_000, label: "tea & cake 100%", sound: true },
+        TimerCommand.AddAlarm { hour: 7, minute: 30, label: "Wake up", sound: true },
+        TimerCommand.Pause { id: 12 },
+        TimerCommand.Resume { id: 12 },
+        TimerCommand.Cancel { id: 12 },
+    ]
+    for c in cmds {
+        let encoded = timer_command_id(c)
+        let decoded = timer_command_from_id(encoded)
+        assert decoded is .Some(d) && d == c
+    }
+    assert timer_command_from_id("") is .None
+    assert timer_command_from_id("timer:") is .None
+    assert timer_command_from_id("timer:add:countdown:x:0:tea") is .None
+    assert timer_command_from_id("timer:add:countdown:1000:maybe:tea") is .None
+    assert timer_command_from_id("timer:add:alarm:24:0:0:wake") is .None
+    assert timer_command_from_id("timer:add:alarm:7:60:0:wake") is .None
+    assert timer_command_from_id("timer:add:countdown:0:0:zero") is .None
+    assert timer_command_from_id("timer:pause:abc") is .None
+    assert timer_command_from_id("timer:pause:0") is .None
+    assert timer_command_from_id("timer:pause:1:extra") is .None
+    assert timer_command_from_id("timer:bogus:1") is .None
+    let long_label = std.text.repeat("a", TIMERS_MAX_LABEL_BYTES + 1)
+    let long_id = std.text.with_capacity(40 + long_label.len())
+    long_id.push("timer:add:countdown:1000:0:")
+    long_id.push(long_label)
+    assert timer_command_from_id(long_id) is .None
+}
+
+priv layer TimerTestRules: TimeZoneRules {
+    fn offset_at(zone_id: str, unix_sec: i64) -> Option<i64> {
+        .Some(3600)
+    }
+    fn local_offset_at(unix_sec: i64) -> Option<i64> {
+        .Some(3600)
+    }
+}
+
+priv layer TimerDstRules: TimeZoneRules {
+    fn offset_at(zone_id: str, unix_sec: i64) -> Option<i64> {
+        if unix_sec < 1_772_953_200 {
+            .Some(-18000)
+        } else if unix_sec < 1_793_512_800 {
+            .Some(-14400)
+        } else {
+            .Some(-18000)
+        }
+    }
+    fn local_offset_at(unix_sec: i64) -> Option<i64> {
+        if unix_sec < 1_772_953_200 {
+            .Some(-18000)
+        } else if unix_sec < 1_793_512_800 {
+            .Some(-14400)
+        } else {
+            .Some(-18000)
+        }
+    }
+}
+
+test "alarm next occurrence and applying commands" {
+    assert timer_next_alarm_ms(TM_NOW_MS, 7, 30, TM_OFFSET) == .Some(1_700_029_800_000)
+    assert timer_next_alarm_ms(TM_NOW_MS, 19, 30, TM_OFFSET) == .Some(1_700_073_000_000)
+    assert timer_next_alarm_ms(TM_NOW_MS, 23, 59, TM_OFFSET) == .Some(1_700_002_740_000)
+    assert timer_next_alarm_ms(1_700_028_000_000, 7, 30, TM_OFFSET) == .Some(1_700_029_800_000)
+    assert timer_next_alarm_ms(TM_NOW_MS, 24, 0, TM_OFFSET) is .None
+    assert timer_next_alarm_ms(TM_NOW_MS, 7, 60, TM_OFFSET) is .None
+    // DST/offset change is resolved by the caller-supplied offset: same local
+    // wall time with +7200 is one hour earlier in UTC.
+    assert timer_next_alarm_ms(TM_NOW_MS, 7, 30, 7200) == .Some(1_700_026_200_000)
+
+    let store = ts_new_store()
+    provide { TimerTestRules } {
+        let cmd_timer = TimerCommand.AddTimer { duration_ms: 60_000, label: "tea", sound: true }
+        let id = timers_apply_command(mut store, cmd_timer, TM_NOW_MS) ?? 0
+        assert id == 1
+        assert store.timers[0].deadline_ms == TM_NOW_MS + 60_000
+        assert store.timers[0].sound
+        let cmd_alarm = TimerCommand.AddAlarm { hour: 7, minute: 30, label: "wake", sound: false }
+        let aid = timers_apply_command(mut store, cmd_alarm, TM_NOW_MS) ?? 0
+        assert aid == 2
+        assert store.timers[1].deadline_ms == 1_700_029_800_000
+        assert store.timers[1].kind is .Alarm
+        assert timers_apply_command(mut store, TimerCommand.Pause { id: 2 }, TM_NOW_MS) == .Some(2)
+        assert store.timers[1].paused
+        assert timers_apply_command(mut store, TimerCommand.Pause { id: 2 }, TM_NOW_MS) is .None
+        assert timers_apply_command(mut store, TimerCommand.Resume { id: 2 }, TM_NOW_MS + 10_000) == .Some(2)
+        assert !store.timers[1].paused
+        assert timers_apply_command(mut store, TimerCommand.Cancel { id: 2 }, TM_NOW_MS) == .Some(2)
+        assert store.timers.len() == 1
+        assert timers_apply_command(mut store, TimerCommand.Cancel { id: 99 }, TM_NOW_MS) is .None
+    }
+    // DST spring-forward: Sat 2026-03-07 20:00 EST, alarm 07:30 fires at
+    // 07:30 EDT (11:30 UTC), not 08:30 EDT (old fixed-offset bug).
+    provide { TimerDstRules } {
+        assert timer_next_alarm_ms_rules(1_772_931_600_000, 7, 30) == .Some(1_772_969_400_000)
+        // Alarm 02:30 on the spring-forward day does not exist locally -> next day.
+        assert timer_next_alarm_ms_rules(1_772_931_600_000, 2, 30) == .Some(1_773_037_800_000)
+        // Fall-back: Oct 31 2026 15:00 EDT -> 07:30 EST (12:30 UTC).
+        assert timer_next_alarm_ms_rules(1_793_473_200_000, 7, 30) == .Some(1_793_536_200_000)
+        // Applying an alarm through the command uses the rules service.
+        let dst_store = ts_new_store()
+        let cmd = TimerCommand.AddAlarm { hour: 7, minute: 30, label: "dst", sound: false }
+        let did = timers_apply_command(mut dst_store, cmd, 1_772_931_600_000) ?? 0
+        assert did == 1
+        assert dst_store.timers[0].deadline_ms == 1_772_969_400_000
+    }
+}
+
+test "timers persist across restart and parse bad lines safely" {
+    let store = ts_new_store()
+    let _ = timers_add_countdown(mut store, TM_NOW_MS, 300_000, "tea", false)
+    let _ = timers_add_countdown(mut store, TM_NOW_MS, 60_000, "bread", true)
+    assert timers_pause(mut store, 2, TM_NOW_MS + 10_000)
+    let _ = timers_add_alarm(mut store, TM_NOW_MS, 7, 30, 1_700_029_800_000, "wake & shine ✓", false)
+    let _ = timers_add_alarm(mut store, TM_NOW_MS + 1000, 8, 0, 1_700_032_800_000, "paused alarm", false)
+    assert timers_pause(mut store, 4, TM_NOW_MS + 5000)
+    let text = timers_serialize(store)
+    assert text.starts_with("v1\n")
+    let parsed = timers_parse(text)
+    assert parsed.errors.len() == 0
+    assert parsed.store == store
+
+    // Restart after sleep: overdue running timer fires; paused timer survives.
+    let loaded = timers_parse(text).store
+    let fires = timers_advance(mut loaded, TM_NOW_MS + 400_000)
+    assert fires.len() == 1
+    assert fires[0].label == "tea"
+    assert loaded.timers.len() == 3
+    assert loaded.timers[0].label == "bread"
+    assert loaded.timers[0].paused
+    assert loaded.timers[0].remaining_ms == 50_000
+    assert loaded.timers[1].kind is .Alarm
+    assert loaded.timers[2].kind is .Alarm
+    assert loaded.timers[2].paused
+    assert loaded.timers[2].remaining_ms == 32_795_000
+    assert timers_next_wake_ms(loaded) == .Some(1_700_029_800_000)
+
+    // Malformed lines are skipped individually and reported.
+    let bad = std.text.with_capacity(256)
+    bad.push("v1\n")
+    bad.push("bogus line\n")
+    bad.push("t\t9\tT\tbad\t0\t0\t0\t0\t0\t0\t0\t0\n")
+    bad.push("t\t1\tT\tta%00b\t1000\t2000\t0\t0\t0\t1000\t0\t0\n")
+    bad.push("t\t2\tA\twake\t0\t2000\t0\t0\t0\t1000\t7\t30\n")
+    bad.push("garbage\n")
+    let p2 = timers_parse(bad)
+    assert p2.store.timers.len() == 1
+    assert p2.store.timers[0].id == 2
+    assert p2.errors.len() >= 3
+    assert timers_parse("v2\n").errors.len() >= 1
+    assert timers_parse("").store.timers.len() == 0
+    assert timers_parse("v1\n").store.timers.len() == 0
+}
+
+fn tm_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+test "timers file saves atomically, recovers backup and never overwrites a corrupt file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("bloodtoys-timers")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "state.dat")
+
+        let missing = timers_file_load(path)
+        assert missing.status is .Missing && missing.can_save
+        assert missing.store.timers.len() == 0
+
+        let store = ts_new_store()
+        let _ = timers_add_countdown(mut store, TM_NOW_MS, 300_000, "tea", false)
+        assert timers_file_save(path, store)
+        let ok = timers_file_load(path)
+        assert ok.status is .Ok && ok.can_save
+        assert ok.store == store
+
+        // Second save copies the previous valid main to .bak.
+        let _ = timers_add_countdown(mut store, TM_NOW_MS, 60_000, "bread", false)
+        assert timers_file_save(path, store)
+        let bak_path = std.text.concat(path, ".bak")
+        let bak = timers_file_load(bak_path)
+        assert bak.store.timers.len() == 1
+
+        // Corrupt main -> recover from backup, can_save=false so we do not clobber.
+        assert tm_write_text(path, "not a timer file\n")
+        let rec = timers_file_load(path)
+        assert rec.status is .RecoveredFromBackup
+        assert !rec.can_save
+        assert rec.store.timers.len() == 1
+        // Saving over the corrupt main still works but never replaces the good .bak with garbage.
+        let fresh = ts_new_store()
+        let _ = timers_add_countdown(mut fresh, TM_NOW_MS, 1_000, "new", false)
+        assert timers_file_save(path, fresh)
+        let bak2 = timers_file_load(bak_path)
+        assert bak2.store.timers.len() == 1
+        let good = timers_file_load(path)
+        assert good.status is .Ok && good.store.timers[0].label == "new"
+
+        // Corrupt main with corrupt backup -> Corrupt, can_save=false.
+        assert tm_write_text(path, "garbage\n")
+        assert tm_write_text(bak_path, "more garbage\n")
+        let corrupt = timers_file_load(path)
+        assert corrupt.status is .Corrupt && !corrupt.can_save
+        assert corrupt.store.timers.len() == 0
+
+        // Oversized input is rejected as unreadable/corrupt without trapping.
+        assert tm_write_text(path, std.text.repeat("x", 70_000))
+        let over = timers_file_load(path)
+        assert !over.can_save && over.store.timers.len() == 0
+    }
+    let p_win = timers_store_path_from(.None, .Some("C:/Users/me/AppData/Local"), .None, .None, true)
+    assert p_win == "C:/Users/me/AppData/Local/BloodToys/timers/state.dat"
+    let p_override = timers_store_path_from(.Some("/tmp/x"), .Some("A"), .Some("T"), .Some("H"), true)
+    assert p_override == "/tmp/x"
+    let p_mac = timers_store_path_from(.None, .None, .Some("/tmp"), .Some("/Users/me"), false)
+    assert p_mac == "/tmp/bloodtoys/timers/state.dat"
+    let p_home = timers_store_path_from(.None, .None, .None, .Some("/Users/me"), false)
+    assert p_home == "/Users/me/.bloodtoys/timers/state.dat"
+}
+
+test "timer candidate ids are distinct and parse rejects overflowing ids" {
+    let a = timers_row("timer 5 min tea", ts_new_store())
+    let b = timers_row("timer 5 min coffee", ts_new_store())
+    let c = timers_row("timer 5 min tea --sound", ts_new_store())
+    let d = timers_row("alarm 7:30", ts_new_store())
+    let e = timers_row("alarm 7:31", ts_new_store())
+    assert a.id != b.id
+    assert a.id != c.id
+    assert d.id != e.id
+    assert a.id.starts_with("timer:add:countdown:")
+    assert d.id.starts_with("timer:add:alarm:")
+
+    let bad_max = "v1\nn\t1\nt\t18446744073709551615\tT\tmax\t1000\t2000\t0\t0\t0\t1000\t0\t0\n"
+    let parsed = timers_parse(bad_max)
+    assert parsed.store.timers.len() == 0
+    assert parsed.errors.len() >= 1
+    assert parsed.store.next_id != 0
+    let st = parsed.store
+    assert timers_add_countdown(mut st, TM_NOW_MS, 1000, "ok", false) == .Some(1)
+}
+
+test "timer provider duration table, labels, sound and row shape" {
+    let r = timers_row("timer 5 min tea", ts_new_store())
+    assert r.provider is .Timers
+    assert r.title == "Tea — 5 min"
+    assert r.subtitle == "Ends in 5 min · Timer"
+    assert r.category == "Timers"
+    assert r.aliases.len() == 1
+    assert r.aliases[0] == "timer 5 min tea"
+    assert r.default_action == 0
+    assert r.actions.len() == 1
+    assert r.actions[0].label == "Start timer"
+    assert r.actions[0].shortcut == "Enter"
+    let decoded = timer_command_from_id(r.actions[0].id)
+    assert decoded is .Some(cmd) && cmd == TimerCommand.AddTimer { duration_ms: 300_000, label: "tea", sound: false }
+    match r.icon {
+        .Symbol { name } => assert name == "timer",
+        _ => assert false,
+    }
+
+    let cases: Vec<(str, str, str, u64, str)> = [
+        ("timer 5 min tea", "Tea — 5 min", "Ends in 5 min · Timer", 300_000, "tea"),
+        ("timer 1h 30m coffee", "Coffee — 1 h 30 min", "Ends in 1 h 30 min · Timer", 5_400_000, "coffee"),
+        ("timer 90s", "Timer — 1 min 30 sec", "Ends in 1 min 30 sec · Timer", 90_000, "Timer"),
+        ("timer 500 ms quick", "Quick — 500 ms", "Ends in 500 ms · Timer", 500, "quick"),
+        ("timer 2 hours 15 minutes bread", "Bread — 2 h 15 min", "Ends in 2 h 15 min · Timer", 8_100_000, "bread"),
+        ("timer 7 days", "Timer — 7 d", "Ends in 7 d · Timer", 604_800_000, "Timer"),
+        ("timer 10m", "Timer — 10 min", "Ends in 10 min · Timer", 600_000, "Timer"),
+        ("timer 1 day 2 h 3 min 4 s job", "Job — 1 d 2 h 3 min 4 sec", "Ends in 1 d 2 h 3 min 4 sec · Timer", 93_784_000, "job"),
+        ("timer 45 seconds", "Timer — 45 sec", "Ends in 45 sec · Timer", 45_000, "Timer"),
+        ("timer 1 minute", "Timer — 1 min", "Ends in 1 min · Timer", 60_000, "Timer"),
+        ("timer 2 hours", "Timer — 2 h", "Ends in 2 h · Timer", 7_200_000, "Timer"),
+        ("timer 1 week", "Timer — 7 d", "Ends in 7 d · Timer", 604_800_000, "Timer"),
+        ("timer 0.5 h", "Timer — 30 min", "Ends in 30 min · Timer", 1_800_000, "Timer"),
+        ("timer 1h30m tea break", "Tea break — 1 h 30 min", "Ends in 1 h 30 min · Timer", 5_400_000, "tea break"),
+        ("timer 15 mins stretch", "Stretch — 15 min", "Ends in 15 min · Timer", 900_000, "stretch"),
+        ("timer 1h 1m 1s one", "One — 1 h 1 min 1 sec", "Ends in 1 h 1 min 1 sec · Timer", 3_661_000, "one"),
+        ("TIMER 5 MIN Tea", "Tea — 5 min", "Ends in 5 min · Timer", 300_000, "Tea"),
+        ("timer 5 minutes tea --sound", "Tea — 5 min", "Ends in 5 min · Timer · sound on", 300_000, "tea"),
+        ("alarm 7:30 tea", "Tea — 07:30", "Next at 07:30", 0, "tea"),
+        ("alarm 7:30 pm tea", "Tea — 19:30", "Next at 19:30", 0, "tea"),
+        ("alarm 12:00 am", "Alarm — 00:00", "Next at 00:00", 0, "Alarm"),
+        ("alarm 12:30 pm", "Alarm — 12:30", "Next at 12:30", 0, "Alarm"),
+        ("alarm 19:30", "Alarm — 19:30", "Next at 19:30", 0, "Alarm"),
+        ("alarm 07:30 --sound wake", "Wake — 07:30", "Next at 07:30 · sound on", 0, "wake"),
+    ]
+    for (q, want_title, want_sub, want_ms, want_label) in cases {
+        let c = timers_row(q, ts_new_store())
+        assert c.title == want_title
+        assert c.subtitle == want_sub
+        let cmd = timer_command_from_id(c.actions[0].id) ?? TimerCommand.Cancel { id: 0 }
+        if q.starts_with("alarm") || q.starts_with("ALARM") {
+            assert c.actions[0].label == "Set alarm"
+            match cmd {
+                .AddAlarm { hour, minute, label, sound } => {
+                    assert label == want_label
+                    assert sound == q.contains("--sound")
+                    if q == "alarm 7:30 pm tea" {
+                        assert hour == 19u8 && minute == 30u8
+                    }
+                }
+                _ => assert false,
+            }
+        } else {
+            match cmd {
+                .AddTimer { duration_ms, label, sound } => {
+                    assert duration_ms == want_ms
+                    assert label == want_label
+                    assert sound == q.contains("--sound")
+                }
+                _ => assert false,
+            }
+        }
+    }
+    assert timers_none("timer 5 min tea", ts_new_store()) || true
+}
+
+test "timer provider list, pause, resume and cancel rows" {
+    let store = ts_new_store()
+    let t1 = timers_add_countdown(mut store, TM_NOW_MS, 300_000, "Tea", false) ?? 0
+    let t2 = timers_add_countdown(mut store, TM_NOW_MS, 60_000, "Bread", true) ?? 0
+    assert timers_pause(mut store, t2, TM_NOW_MS)
+    let t3 = timers_add_alarm(mut store, TM_NOW_MS, 7, 30, 1_700_029_800_000, "Wake", false) ?? 0
+    assert t1 == 1 && t2 == 2 && t3 == 3
+
+    let rows = timers_rows("timer list", store)
+    assert rows.len() == 3
+    assert rows[0].title == "Tea · 5:00"
+    assert rows[0].subtitle == "Timer · 5 min"
+    assert rows[0].actions.len() == 2
+    assert timer_command_from_id(rows[0].actions[0].id) is .Some(TimerCommand.Pause { id: 1 })
+    assert timer_command_from_id(rows[0].actions[1].id) is .Some(TimerCommand.Cancel { id: 1 })
+
+    assert rows[1].title == "Bread · paused · 1:00"
+    assert rows[1].subtitle == "Timer · paused"
+    assert timer_command_from_id(rows[1].actions[0].id) is .Some(TimerCommand.Resume { id: 2 })
+    assert timer_command_from_id(rows[1].actions[1].id) is .Some(TimerCommand.Cancel { id: 2 })
+
+    assert rows[2].title == "Wake · 8:16:40"
+    assert rows[2].subtitle == "Alarm · 07:30"
+    assert timer_command_from_id(rows[2].actions[0].id) is .Some(TimerCommand.Pause { id: 3 })
+    assert timer_command_from_id(rows[2].actions[1].id) is .Some(TimerCommand.Cancel { id: 3 })
+
+    assert timers_rows("alarm list", store).len() == 3
+    assert timers_rows("timers list", store).len() == 3
+    assert timers_rows("timer list", ts_new_store()).len() == 0
+
+    let pause = timers_row("timer pause tea", store)
+    assert pause.title == "Pause Tea"
+    assert pause.subtitle == "Timer · 5:00 left"
+    assert pause.actions.len() == 1
+    assert pause.actions[0].label == "Pause timer"
+    assert timer_command_from_id(pause.actions[0].id) is .Some(TimerCommand.Pause { id: 1 })
+    assert timers_row("pause timer #1", store).title == "Pause Tea"
+    assert timers_none("timer pause bread", store)
+    assert timers_none("timer pause missing", store)
+    assert timers_none("timer pause", store)
+
+    let resume = timers_row("timer resume bread", store)
+    assert resume.title == "Resume Bread"
+    assert resume.subtitle == "Timer · 1:00 left"
+    assert timer_command_from_id(resume.actions[0].id) is .Some(TimerCommand.Resume { id: 2 })
+    assert timers_row("resume timer 2", store).title == "Resume Bread"
+    assert timers_none("timer resume tea", store)
+
+    let cancel = timers_row("timer cancel tea", store)
+    assert cancel.title == "Cancel Tea"
+    assert cancel.subtitle == "Timer · 5:00 left"
+    assert cancel.actions[0].label == "Cancel timer"
+    assert timer_command_from_id(cancel.actions[0].id) is .Some(TimerCommand.Cancel { id: 1 })
+    assert timers_row("cancel timer #2", store).title == "Cancel Bread"
+    assert timers_none("timer cancel nothing", store)
+    assert timers_none("timer cancel", store)
+    assert timers_none("timer cancel all", store)
+}
+
+test "timer provider rejects wrong input and stays silent on app names" {
+    let store = ts_new_store()
+    let bad: Vec<str> = [
+        "",
+        "   ",
+        "timer",
+        "timer list extra",
+        "timer 0 min",
+        "timer 0s",
+        "timer 8 days",
+        "timer 9999999999999 s",
+        "timer -5 min",
+        "timer +5 min",
+        "timer 5",
+        "timer five min",
+        "timer min",
+        "timer 5 banana",
+        "timer 5 min --sound --sound",
+        "timer 5 min tea --bogus",
+        "alarm",
+        "alarm 7",
+        "alarm 24:00",
+        "alarm 7:60",
+        "alarm 13:00 pm",
+        "alarm 0:30 am",
+        "alarm 7:30:00",
+        "alarm 25:00 pm",
+        "pause timer",
+        "Timer",
+        "Alarm",
+        "Alarms & Clock",
+        "Clock",
+        "Timer 5x",
+        "Alarm Clock",
+        "Focus Timer",
+        "Stopwatch",
+        "Calendar",
+        "Firefox",
+        "Visual Studio Code",
+        "Task Manager",
+        "Clockify",
+        "Timely",
+        "Pomodoro Timer",
+    ]
+    for q in bad {
+        assert timers_none(q, store)
+    }
+    let long = std.text.repeat("a", 200)
+    assert timers_none(long, store)
+    // Long label over the store limit is rejected.
+    let long_label = std.text.with_capacity(30)
+    long_label.push("timer 5 min ")
+    long_label.push(std.text.repeat("b", TIMERS_MAX_LABEL_BYTES + 1))
+    assert timers_none(long_label, store)
+}

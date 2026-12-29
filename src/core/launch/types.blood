@@ -13,6 +13,10 @@ priv enum ProviderId {
     History
     Files
     Commands
+    Units
+    Time
+    Values
+    Timers
 }
 
 priv fn provider_id_str(p: ProviderId) -> str {
@@ -26,6 +30,10 @@ priv fn provider_id_str(p: ProviderId) -> str {
         .History => "history",
         .Files => "files",
         .Commands => "commands",
+        .Units => "units",
+        .Time => "time",
+        .Values => "values",
+        .Timers => "timers",
     }
 }
 
@@ -56,6 +64,18 @@ priv fn parse_provider_id(name: str) -> Option<ProviderId> {
     }
     if name == "commands" {
         return .Some(.Commands)
+    }
+    if name == "units" {
+        return .Some(.Units)
+    }
+    if name == "time" {
+        return .Some(.Time)
+    }
+    if name == "values" {
+        return .Some(.Values)
+    }
+    if name == "timers" {
+        return .Some(.Timers)
     }
     .None
 }

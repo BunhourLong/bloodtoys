@@ -1,0 +1,649 @@
+namespace bloodtoys
+
+// Units provider: offline unit conversion for the launcher. Pure: no IO, no
+// clock, no Win32. Understands `10 km in mi`, `72 f to c`, `1.5 gb in mib`
+// (comma or point decimals) across length, area, volume, mass, temperature,
+// speed, time, data (1000 and 1024), energy, power, pressure, angle and fuel
+// use. Currencies are deliberately absent: rates need the internet.
+
+priv const UNITS_WEIGHT: i64 = 480
+priv const UNITS_MAX_INPUT_BYTES: u64 = 128
+
+@derive(Copy, Eq, Show)
+priv enum UnitCategory {
+    Length
+    Area
+    Volume
+    Mass
+    Temperature
+    Speed
+    Time
+    Data
+    Energy
+    Power
+    Pressure
+    Angle
+    Fuel
+}
+
+@derive(Copy, Eq, Show)
+priv enum UnitId {
+    Millimeter
+    Centimeter
+    Meter
+    Kilometer
+    Inch
+    Foot
+    Yard
+    Mile
+    NauticalMile
+    Micrometer
+    Nanometer
+    SquareMillimeter
+    SquareCentimeter
+    SquareMeter
+    SquareKilometer
+    SquareInch
+    SquareFoot
+    SquareYard
+    SquareMile
+    Hectare
+    Acre
+    Milliliter
+    Centiliter
+    Deciliter
+    Liter
+    CubicMeter
+    CubicCentimeter
+    CubicInch
+    CubicFoot
+    GallonUs
+    GallonUk
+    QuartUs
+    PintUs
+    CupUs
+    FluidOunceUs
+    TablespoonUs
+    TeaspoonUs
+    Milligram
+    Gram
+    Kilogram
+    MetricTon
+    Pound
+    Ounce
+    Stone
+    ShortTon
+    LongTon
+    Celsius
+    Fahrenheit
+    Kelvin
+    MeterPerSecond
+    KilometerPerHour
+    MilePerHour
+    FootPerSecond
+    Knot
+    Mach
+    Nanosecond
+    Microsecond
+    Millisecond
+    Second
+    Minute
+    Hour
+    Day
+    Week
+    Byte
+    Kilobyte
+    Megabyte
+    Gigabyte
+    Terabyte
+    Petabyte
+    Kibibyte
+    Mebibyte
+    Gibibyte
+    Tebibyte
+    Pebibyte
+    Bit
+    Kilobit
+    Megabit
+    Gigabit
+    Terabit
+    Kibibit
+    Mebibit
+    Gibibit
+    Tebibit
+    Joule
+    Kilojoule
+    Megajoule
+    Gigajoule
+    Calorie
+    Kilocalorie
+    WattHour
+    KilowattHour
+    MegawattHour
+    Btu
+    Electronvolt
+    Watt
+    Kilowatt
+    Megawatt
+    Gigawatt
+    Horsepower
+    MetricHorsepower
+    Pascal
+    Kilopascal
+    Megapascal
+    Gigapascal
+    Bar
+    Millibar
+    Psi
+    Atmosphere
+    Torr
+    MillimeterMercury
+    Degree
+    Radian
+    Gradian
+    Turn
+    LiterPer100Km
+    MilesPerGallonUs
+    MilesPerGallonUk
+    KilometerPerLiter
+}
+
+priv struct UnitDef {
+    id: UnitId
+    cat: UnitCategory
+    factor: f64
+    symbol: str
+    names: str
+}
+
+priv fn units_add(
+    mut out: Vec<UnitDef>,
+    id: UnitId,
+    cat: UnitCategory,
+    factor: f64,
+    symbol: str,
+    names: str,
+) {
+    out.push(UnitDef { id, cat, factor, symbol: symbol.clone(), names: names.clone() })
+}
+
+priv fn units_table() -> Vec<UnitDef> {
+    let out: Vec<UnitDef> = Vec.with_capacity<UnitDef>(120)
+    // Length (base: meter)
+    units_add(mut out, .Millimeter, .Length, 0.001, "mm", "mm|millimeter|millimeters|millimetre|millimetres")
+    units_add(mut out, .Centimeter, .Length, 0.01, "cm", "cm|centimeter|centimeters|centimetre|centimetres")
+    units_add(mut out, .Meter, .Length, 1.0, "m", "m|meter|meters|metre|metres")
+    units_add(mut out, .Kilometer, .Length, 1000.0, "km", "km|kilometer|kilometers|kilometre|kilometres")
+    units_add(mut out, .Inch, .Length, 0.0254, "in", "in|inch|inches")
+    units_add(mut out, .Foot, .Length, 0.3048, "ft", "ft|foot|feet")
+    units_add(mut out, .Yard, .Length, 0.9144, "yd", "yd|yard|yards")
+    units_add(mut out, .Mile, .Length, 1609.344, "mi", "mi|mile|miles")
+    units_add(mut out, .NauticalMile, .Length, 1852.0, "nmi", "nmi|nauticalmile|nauticalmiles|nautical mile|nautical miles")
+    units_add(mut out, .Micrometer, .Length, 0.000001, "µm", "um|µm|micrometer|micrometers|micron|microns")
+    units_add(mut out, .Nanometer, .Length, 1e-9, "nm", "nm|nanometer|nanometers|nanometre|nanometres")
+    // Area (base: square meter)
+    units_add(mut out, .SquareMillimeter, .Area, 0.000001, "mm²", "mm2|sqmm|sq mm|mm²|squaremillimeter|squaremillimeters")
+    units_add(mut out, .SquareCentimeter, .Area, 0.0001, "cm²", "cm2|sqcm|sq cm|cm²|squarecentimeter|squarecentimeters")
+    units_add(mut out, .SquareMeter, .Area, 1.0, "m²", "m2|sqm|sq m|m²|squaremeter|squaremeters|squaremetre|squaremetres")
+    units_add(mut out, .SquareKilometer, .Area, 1000000.0, "km²", "km2|sqkm|sq km|km²|squarekilometer|squarekilometers")
+    units_add(mut out, .SquareInch, .Area, 0.00064516, "in²", "in2|sqin|sq in|in²|squareinch|squareinches")
+    units_add(mut out, .SquareFoot, .Area, 0.09290304, "ft²", "ft2|sqft|sq ft|ft²|squarefoot|squarefeet")
+    units_add(mut out, .SquareYard, .Area, 0.83612736, "yd²", "yd2|sqyd|sq yd|yd²|squareyard|squareyards")
+    units_add(mut out, .SquareMile, .Area, 2589988.110336, "mi²", "mi2|sqmi|sq mi|mi²|squaremile|squaremiles")
+    units_add(mut out, .Hectare, .Area, 10000.0, "ha", "ha|hectare|hectares")
+    units_add(mut out, .Acre, .Area, 4046.8564224, "acre", "acre|acres")
+    // Volume (base: liter)
+    units_add(mut out, .Milliliter, .Volume, 0.001, "ml", "ml|milliliter|milliliters|millilitre|millilitres")
+    units_add(mut out, .Centiliter, .Volume, 0.01, "cl", "cl|centiliter|centiliters|centilitre|centilitres")
+    units_add(mut out, .Deciliter, .Volume, 0.1, "dl", "dl|deciliter|deciliters|decilitre|decilitres")
+    units_add(mut out, .Liter, .Volume, 1.0, "l", "l|liter|liters|litre|litres")
+    units_add(mut out, .CubicMeter, .Volume, 1000.0, "m³", "m3|m³|cubicmeter|cubicmeters|cubicmetre|cubicmetres")
+    units_add(mut out, .CubicCentimeter, .Volume, 0.001, "cm³", "cm3|cc|cm³|cubiccentimeter|cubiccentimeters")
+    units_add(mut out, .CubicInch, .Volume, 0.016387064, "in³", "in3|cuin|in³|cubicinch|cubicinches")
+    units_add(mut out, .CubicFoot, .Volume, 28.316846592, "ft³", "ft3|cuft|ft³|cubicfoot|cubicfeet")
+    units_add(mut out, .GallonUs, .Volume, 3.785411784, "gal (US)", "gal|gallon|gallons|usgal|us gal|gallonus")
+    units_add(mut out, .GallonUk, .Volume, 4.54609, "gal (UK)", "impgal|ukgal|uk gal|imperialgallon|imperialgallon")
+    units_add(mut out, .QuartUs, .Volume, 0.946352946, "qt (US)", "qt|quart|quarts|usqt")
+    units_add(mut out, .PintUs, .Volume, 0.473176473, "pt (US)", "pt|pint|pints|uspt")
+    units_add(mut out, .CupUs, .Volume, 0.2365882365, "cup (US)", "cup|cups|uscup")
+    units_add(mut out, .FluidOunceUs, .Volume, 0.0295735295625, "fl oz (US)", "floz|fl oz|fluidounce|fluidounces|usfloz")
+    units_add(mut out, .TablespoonUs, .Volume, 0.01478676478125, "tbsp (US)", "tbsp|tablespoon|tablespoons|ustbsp")
+    units_add(mut out, .TeaspoonUs, .Volume, 0.00492892159375, "tsp (US)", "tsp|teaspoon|teaspoons|ustsp")
+    // Mass (base: kilogram)
+    units_add(mut out, .Milligram, .Mass, 0.000001, "mg", "mg|milligram|milligrams")
+    units_add(mut out, .Gram, .Mass, 0.001, "g", "g|gram|grams|gramme|grammes")
+    units_add(mut out, .Kilogram, .Mass, 1.0, "kg", "kg|kilogram|kilograms|kilogramme|kilogrammes")
+    units_add(mut out, .MetricTon, .Mass, 1000.0, "t", "t|tonne|tonnes|metricton|metrictons")
+    units_add(mut out, .Pound, .Mass, 0.45359237, "lb", "lb|lbs|pound|pounds")
+    units_add(mut out, .Ounce, .Mass, 0.028349523125, "oz", "oz|ounce|ounces")
+    units_add(mut out, .Stone, .Mass, 6.35029318, "st", "st|stone|stones")
+    units_add(mut out, .ShortTon, .Mass, 907.18474, "ton (US)", "ton|tons|shortton|shorttons|uston")
+    units_add(mut out, .LongTon, .Mass, 1016.0469088, "ton (UK)", "longton|longtons|ukton|imperialton")
+    // Temperature (special formulas; factor unused)
+    units_add(mut out, .Celsius, .Temperature, 1.0, "°C", "c|°c|celsius|centigrade|degc")
+    units_add(mut out, .Fahrenheit, .Temperature, 1.0, "°F", "f|°f|fahrenheit|degf")
+    units_add(mut out, .Kelvin, .Temperature, 1.0, "K", "k|kelvin|kelvins")
+    // Speed (base: meter/second)
+    units_add(mut out, .MeterPerSecond, .Speed, 1.0, "m/s", "m/s|mps|meterspersecond|metrespersecond")
+    units_add(mut out, .KilometerPerHour, .Speed, 0.2777777777777778, "km/h", "km/h|kmh|kph|kilometersperhour|kilometresperhour")
+    units_add(mut out, .MilePerHour, .Speed, 0.44704, "mph", "mph|mi/h|milesperhour")
+    units_add(mut out, .FootPerSecond, .Speed, 0.3048, "ft/s", "ft/s|fps|feetpersecond")
+    units_add(mut out, .Knot, .Speed, 0.5144444444444445, "kn", "kn|kt|knot|knots")
+    units_add(mut out, .Mach, .Speed, 340.29, "mach", "mach")
+    // Time (base: second)
+    units_add(mut out, .Nanosecond, .Time, 1e-9, "ns", "ns|nanosecond|nanoseconds")
+    units_add(mut out, .Microsecond, .Time, 0.000001, "µs", "us|µs|microsecond|microseconds")
+    units_add(mut out, .Millisecond, .Time, 0.001, "ms", "ms|millisecond|milliseconds")
+    units_add(mut out, .Second, .Time, 1.0, "s", "s|sec|secs|second|seconds")
+    units_add(mut out, .Minute, .Time, 60.0, "min", "min|mins|minute|minutes")
+    units_add(mut out, .Hour, .Time, 3600.0, "h", "h|hr|hrs|hour|hours")
+    units_add(mut out, .Day, .Time, 86400.0, "d", "d|day|days")
+    units_add(mut out, .Week, .Time, 604800.0, "week", "wk|wks|week|weeks")
+    // Data (base: byte; decimal 1000 and binary 1024)
+    units_add(mut out, .Byte, .Data, 1.0, "B", "b|byte|bytes")
+    units_add(mut out, .Kilobyte, .Data, 1000.0, "KB", "kb|kilobyte|kilobytes")
+    units_add(mut out, .Megabyte, .Data, 1000000.0, "MB", "mb|megabyte|megabytes")
+    units_add(mut out, .Gigabyte, .Data, 1000000000.0, "GB", "gb|gigabyte|gigabytes")
+    units_add(mut out, .Terabyte, .Data, 1000000000000.0, "TB", "tb|terabyte|terabytes")
+    units_add(mut out, .Petabyte, .Data, 1000000000000000.0, "PB", "pb|petabyte|petabytes")
+    units_add(mut out, .Kibibyte, .Data, 1024.0, "KiB", "kib|kibibyte|kibibytes")
+    units_add(mut out, .Mebibyte, .Data, 1048576.0, "MiB", "mib|mebibyte|mebibytes")
+    units_add(mut out, .Gibibyte, .Data, 1073741824.0, "GiB", "gib|gibibyte|gibibytes")
+    units_add(mut out, .Tebibyte, .Data, 1099511627776.0, "TiB", "tib|tebibyte|tebibytes")
+    units_add(mut out, .Pebibyte, .Data, 1125899906842624.0, "PiB", "pib|pebibyte|pebibytes")
+    units_add(mut out, .Bit, .Data, 0.125, "bit", "bit|bits")
+    units_add(mut out, .Kilobit, .Data, 125.0, "kbit", "kbit|kbits|kilobit|kilobits")
+    units_add(mut out, .Megabit, .Data, 125000.0, "Mbit", "mbit|mbits|megabit|megabits")
+    units_add(mut out, .Gigabit, .Data, 125000000.0, "Gbit", "gbit|gbits|gigabit|gigabits")
+    units_add(mut out, .Terabit, .Data, 125000000000.0, "Tbit", "tbit|tbits|terabit|terabits")
+    units_add(mut out, .Kibibit, .Data, 128.0, "Kibit", "kibit|kibibit|kibibits")
+    units_add(mut out, .Mebibit, .Data, 131072.0, "Mibit", "mibit|mebibit|mebibits")
+    units_add(mut out, .Gibibit, .Data, 134217728.0, "Gibit", "gibit|gibibit|gibibits")
+    units_add(mut out, .Tebibit, .Data, 137438953472.0, "Tibit", "tibit|tebibit|tebibits")
+    // Energy (base: joule)
+    units_add(mut out, .Joule, .Energy, 1.0, "J", "j|joule|joules")
+    units_add(mut out, .Kilojoule, .Energy, 1000.0, "kJ", "kj|kilojoule|kilojoules")
+    units_add(mut out, .Megajoule, .Energy, 1000000.0, "MJ", "mj|megajoule|megajoules")
+    units_add(mut out, .Gigajoule, .Energy, 1000000000.0, "GJ", "gj|gigajoule|gigajoules")
+    units_add(mut out, .Calorie, .Energy, 4.184, "cal", "cal|calorie|calories")
+    units_add(mut out, .Kilocalorie, .Energy, 4184.0, "kcal", "kcal|kilocalorie|kilocalories")
+    units_add(mut out, .WattHour, .Energy, 3600.0, "Wh", "wh|watthour|watthours")
+    units_add(mut out, .KilowattHour, .Energy, 3600000.0, "kWh", "kwh|kilowatthour|kilowatthours")
+    units_add(mut out, .MegawattHour, .Energy, 3600000000.0, "MWh", "mwh|megawatthour|megawatthours")
+    units_add(mut out, .Btu, .Energy, 1055.05585262, "BTU", "btu|btus")
+    units_add(mut out, .Electronvolt, .Energy, 1.602176634e-19, "eV", "ev|electronvolt|electronvolts")
+    // Power (base: watt)
+    units_add(mut out, .Watt, .Power, 1.0, "W", "w|watt|watts")
+    units_add(mut out, .Kilowatt, .Power, 1000.0, "kW", "kw|kilowatt|kilowatts")
+    units_add(mut out, .Megawatt, .Power, 1000000.0, "MW", "mw|megawatt|megawatts")
+    units_add(mut out, .Gigawatt, .Power, 1000000000.0, "GW", "gw|gigawatt|gigawatts")
+    units_add(mut out, .Horsepower, .Power, 745.6998715822702, "hp", "hp|horsepower")
+    units_add(mut out, .MetricHorsepower, .Power, 735.49875, "PS", "ps|metrichorsepower")
+    // Pressure (base: pascal)
+    units_add(mut out, .Pascal, .Pressure, 1.0, "Pa", "pa|pascal|pascals")
+    units_add(mut out, .Kilopascal, .Pressure, 1000.0, "kPa", "kpa|kilopascal|kilopascals")
+    units_add(mut out, .Megapascal, .Pressure, 1000000.0, "MPa", "mpa|megapascal|megapascals")
+    units_add(mut out, .Gigapascal, .Pressure, 1000000000.0, "GPa", "gpa|gigapascal|gigapascals")
+    units_add(mut out, .Bar, .Pressure, 100000.0, "bar", "bar|bars")
+    units_add(mut out, .Millibar, .Pressure, 100.0, "mbar", "mbar|millibar|millibars")
+    units_add(mut out, .Psi, .Pressure, 6894.757293168361, "psi", "psi|poundsper squareinch|pounds per square inch")
+    units_add(mut out, .Atmosphere, .Pressure, 101325.0, "atm", "atm|atmosphere|atmospheres")
+    units_add(mut out, .Torr, .Pressure, 133.32236842105263, "torr", "torr|torrs")
+    units_add(mut out, .MillimeterMercury, .Pressure, 133.322387415, "mmHg", "mmhg|millimeterofmercury|millimetresofmercury")
+    // Angle (base: radian)
+    units_add(mut out, .Degree, .Angle, 0.017453292519943295, "deg", "deg|degree|degrees|°")
+    units_add(mut out, .Radian, .Angle, 1.0, "rad", "rad|radian|radians")
+    units_add(mut out, .Gradian, .Angle, 0.015707963267948967, "grad", "grad|gradian|gradians|gon")
+    units_add(mut out, .Turn, .Angle, 6.283185307179586, "turn", "turn|turns|rev|revolution|revolutions")
+    // Fuel use (special reciprocal formulas; factor unused)
+    units_add(mut out, .LiterPer100Km, .Fuel, 1.0, "L/100km", "l/100km|l/100 km|lp100km")
+    units_add(mut out, .MilesPerGallonUs, .Fuel, 1.0, "mpg (US)", "mpg|mpgus|mpg us|mpg (us)")
+    units_add(mut out, .MilesPerGallonUk, .Fuel, 1.0, "mpg (UK)", "mpguk|mpg uk|mpg (uk)|imp mpg")
+    units_add(mut out, .KilometerPerLiter, .Fuel, 1.0, "km/L", "km/l|km/liter|km/litre|kml")
+    out
+}
+
+priv fn units_name_matches(token: str, names: str) -> bool {
+    for name in names.split("|") {
+        if std.text.eq_ignore_ascii_case(token, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn units_lookup(raw: str) -> Option<UnitDef> {
+    let tok = if raw.starts_with("°") {
+        raw[2u64..raw.len()]
+    } else {
+        raw
+    }
+    for u in units_table() {
+        if units_name_matches(tok, u.names) {
+            return .Some(u.clone())
+        }
+    }
+    .None
+}
+
+priv fn units_to_base(u: UnitDef, v: f64) -> Option<f64> {
+    if u.cat is .Temperature {
+        if u.id is .Celsius {
+            return .Some(v)
+        }
+        if u.id is .Fahrenheit {
+            return .Some((v - 32.0) * 5.0 / 9.0)
+        }
+        if u.id is .Kelvin {
+            return .Some(v - 273.15)
+        }
+        return .None
+    }
+    if u.cat is .Fuel {
+        if u.id is .LiterPer100Km {
+            return .Some(v)
+        }
+        if v <= 0.0 {
+            return .None
+        }
+        if u.id is .MilesPerGallonUs {
+            return .Some(235.21458333333334 / v)
+        }
+        if u.id is .MilesPerGallonUk {
+            return .Some(100.0 * 4.54609 / 1.609344 / v)
+        }
+        if u.id is .KilometerPerLiter {
+            return .Some(100.0 / v)
+        }
+        return .None
+    }
+    let base = v * u.factor
+    if std.f64.is_finite(base) {
+        .Some(base)
+    } else {
+        .None
+    }
+}
+
+priv fn units_from_base(u: UnitDef, base: f64) -> Option<f64> {
+    if u.cat is .Temperature {
+        if u.id is .Celsius {
+            return .Some(base)
+        }
+        if u.id is .Fahrenheit {
+            return .Some(base * 9.0 / 5.0 + 32.0)
+        }
+        if u.id is .Kelvin {
+            return .Some(base + 273.15)
+        }
+        return .None
+    }
+    if u.cat is .Fuel {
+        if u.id is .LiterPer100Km {
+            return .Some(base)
+        }
+        if base <= 0.0 {
+            return .None
+        }
+        if u.id is .MilesPerGallonUs {
+            return .Some(235.21458333333334 / base)
+        }
+        if u.id is .MilesPerGallonUk {
+            return .Some(100.0 * 4.54609 / 1.609344 / base)
+        }
+        if u.id is .KilometerPerLiter {
+            return .Some(100.0 / base)
+        }
+        return .None
+    }
+    let out = base / u.factor
+    if std.f64.is_finite(out) {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+priv struct UnitsConversion {
+    pub from_value: f64
+    pub value: f64
+    pub from: UnitDef
+    pub to: UnitDef
+}
+
+/// Parses the numeric prefix of a token, returning its value and byte length.
+/// Accepts an optional sign and one `.` or `,` decimal separator.
+priv fn units_number_prefix(s: str) -> Option<(f64, u64)> {
+    let n = s.len()
+    if n == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    if s.byte(0) == 43u8 || s.byte(0) == 45u8 {
+        neg = s.byte(0) == 45u8
+        i = 1
+    }
+    let val: f64 = 0.0
+    let frac_scale: f64 = 1.0
+    let seen_sep = false
+    let digits: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if std.text.is_ascii_digit(b) {
+            val = val * 10.0 + (b - 48u8).to_f64()
+            if seen_sep {
+                frac_scale = frac_scale * 10.0
+            }
+            digits += 1
+            i += 1
+        } else if (b == 46u8 || b == 44u8) && !seen_sep {
+            seen_sep = true
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 || !std.f64.is_finite(val) || !std.f64.is_finite(frac_scale) {
+        return .None
+    }
+    let v = if neg { 0.0 - val / frac_scale } else { val / frac_scale }
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    .Some((v, i))
+}
+
+/// Parses a full unit conversion query. Returns None when the query is not a
+/// well-formed conversion (unknown units, mismatched categories, overflow).
+priv fn units_parse(text: str) -> Option<UnitsConversion> {
+    let trimmed: view str = text.trim_view()
+    if trimmed.len() == 0 || trimmed.len() > UNITS_MAX_INPUT_BYTES {
+        return .None
+    }
+    let b0 = trimmed.byte(0)
+    if !(std.text.is_ascii_digit(b0) || b0 == 43u8 || b0 == 45u8 || b0 == 46u8 || b0 == 44u8) {
+        return .None
+    }
+    let words = std.text.words_views(trimmed)
+    if words.len() == 4u64 {
+        let .Some((v, used)) = units_number_prefix(words[0]) else { return .None }
+        if used != words[0].len() {
+            return .None
+        }
+        if !std.text.eq_ignore_ascii_case(words[2], "in") && !std.text.eq_ignore_ascii_case(words[2], "to") {
+            return .None
+        }
+        let .Some(from) = units_lookup(words[1]) else { return .None }
+        let .Some(to) = units_lookup(words[3]) else { return .None }
+        if from.cat != to.cat {
+            return .None
+        }
+        let .Some(base) = units_to_base(from, v) else { return .None }
+        let .Some(out) = units_from_base(to, base) else { return .None }
+        if !std.f64.is_finite(out) {
+            return .None
+        }
+        return .Some(UnitsConversion { from_value: v, value: out, from, to })
+    }
+    if words.len() == 3u64 {
+        let .Some((v, used)) = units_number_prefix(words[0]) else { return .None }
+        if used == 0 || used >= words[0].len() {
+            return .None
+        }
+        let unit_text: view str = words[0][used..words[0].len()]
+        if !std.text.eq_ignore_ascii_case(words[1], "in") && !std.text.eq_ignore_ascii_case(words[1], "to") {
+            return .None
+        }
+        let .Some(from) = units_lookup(unit_text) else { return .None }
+        let .Some(to) = units_lookup(words[2]) else { return .None }
+        if from.cat != to.cat {
+            return .None
+        }
+        let .Some(base) = units_to_base(from, v) else { return .None }
+        let .Some(out) = units_from_base(to, base) else { return .None }
+        if !std.f64.is_finite(out) {
+            return .None
+        }
+        return .Some(UnitsConversion { from_value: v, value: out, from, to })
+    }
+    .None
+}
+
+priv fn units_format_number(v: f64, comma: bool) -> str {
+    if !std.f64.is_finite(v) {
+        return "0"
+    }
+    let a = std.f64.abs(v)
+    let dot = if a >= 1e15 || (a > 0.0 && a < 1e-10) {
+        calc_format_scientific(v)
+    } else {
+        calc_format_plain(v, false)
+    }
+    if comma {
+        std.text.replace(dot, ".", ",")
+    } else {
+        dot
+    }
+}
+
+priv fn units_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// True when `s` contains an ASCII case-insensitive ` in ` or ` to ` word.
+priv fn units_has_separator(s: str) -> bool {
+    let n = s.len()
+    if n < 4 {
+        return false
+    }
+    let i: u64 = 1
+    while i + 3 <= n {
+        if units_is_ws(s.byte(i - 1)) && units_is_ws(s.byte(i + 2)) {
+            let a = s.byte(i)
+            let b = s.byte(i + 1)
+            if (a == 105u8 || a == 73u8) && (b == 110u8 || b == 78u8) {
+                return true
+            }
+            if (a == 116u8 || a == 84u8) && (b == 111u8 || b == 79u8) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Result rows for one query text. A non-matching query returns empty without
+/// allocating on the caller's hot path (the parser gates on a numeric start
+/// and an in/to token before touching any table).
+priv fn units_search(text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if ctx.max_results == 0 {
+        return out
+    }
+    // Fast miss gate: units queries start with a number and contain " in " or
+    // " to " (or attached unit forms such as "10km in mi").
+    let trimmed: view str = text.trim_view()
+    if trimmed.len() == 0 || trimmed.len() > UNITS_MAX_INPUT_BYTES {
+        return out
+    }
+    let b0 = trimmed.byte(0)
+    if !(std.text.is_ascii_digit(b0) || b0 == 43u8 || b0 == 45u8 || b0 == 46u8 || b0 == 44u8) {
+        return out
+    }
+    if !units_has_separator(trimmed) {
+        return out
+    }
+    let .Some(c) = units_parse(trimmed) else { return out }
+    let dot_value = units_format_number(c.value, false)
+    let comma_value = units_format_number(c.value, true)
+    let title_num = if ctx.decimal_comma { comma_value.clone() } else { dot_value.clone() }
+    let title = std.text.with_capacity(title_num.len() + 1 + c.to.symbol.len())
+    title.push(title_num)
+    title.push(" ")
+    title.push(c.to.symbol)
+
+    let from_num = units_format_number(c.from_value, false)
+    let subtitle = std.text.with_capacity(96)
+    subtitle.push(from_num)
+    subtitle.push(" ")
+    subtitle.push(c.from.symbol)
+    subtitle.push(" = ")
+    subtitle.push(dot_value)
+    subtitle.push(" ")
+    subtitle.push(c.to.symbol)
+    subtitle.push(" · comma ")
+    subtitle.push(comma_value)
+    subtitle.push(" ")
+    subtitle.push(c.to.symbol)
+
+    let id = std.text.with_capacity(5 + trimmed.len())
+    id.push("unit:")
+    id.push(trimmed)
+    let aliases: Vec<str> = [trimmed.to_owned()]
+    let actions: Vec<CandidateAction> = [
+        CandidateAction { id: "copy", label: "Copy", shortcut: "Enter" },
+    ]
+    out.push(Candidate {
+        provider: .Units,
+        id,
+        title,
+        subtitle,
+        aliases,
+        icon: .Symbol { name: "ruler" },
+        category: "Units",
+        actions,
+        default_action: 0,
+    })
+    out
+}
+
+@derive(Copy)
+priv struct UnitProvider {}
+
+impl Provider for UnitProvider {
+    fn id(p: UnitProvider) -> ProviderId {
+        .Units
+    }
+    fn prefix(p: UnitProvider) -> Option<str> {
+        .None
+    }
+    fn is_global(p: UnitProvider) -> bool {
+        true
+    }
+    fn weight(p: UnitProvider) -> i64 {
+        UNITS_WEIGHT
+    }
+    fn defaults(p: UnitProvider, ctx: Context) -> Vec<Candidate> {
+        let none: Vec<Candidate> = []
+        none
+    }
+    fn search(p: UnitProvider, text: str, direct: bool, ctx: Context) -> Vec<Candidate> {
+        units_search(text, direct, ctx)
+    }
+}
+
+priv fn unit_provider() -> UnitProvider {
+    UnitProvider {}
+}

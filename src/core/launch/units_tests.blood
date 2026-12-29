@@ -1,0 +1,227 @@
+namespace bloodtoys
+
+fn units_ctx() -> Context {
+    context_new(1_700_000_000)
+}
+
+fn units_row(text: str) -> Candidate {
+    let rows = units_search(text, false, units_ctx())
+    assert rows.len() == 1
+    rows[0].clone()
+}
+
+fn units_title(text: str, comma: bool) -> str {
+    let ctx = units_ctx()
+    ctx.decimal_comma = comma
+    let rows = units_search(text, false, ctx)
+    assert rows.len() == 1
+    rows[0].title.clone()
+}
+
+priv fn units_none(text: str) -> bool {
+    let ctx = context_new(0)
+    units_search(text, false, ctx).len() == 0
+}
+
+test "units provider metadata and defaults" {
+    let p = UnitProvider {}
+    assert p.id() is .Units
+    assert p.is_global()
+    assert p.weight() == 480
+    assert p.prefix() is .None
+    assert p.defaults(units_ctx()).len() == 0
+}
+
+test "units table: length, area and volume conversions" {
+    let cases: Vec<(str, str)> = [
+        ("10 km in mi", "6.2137119224 mi"),
+        ("1 mi to km", "1.609344 km"),
+        ("12 in to cm", "30.48 cm"),
+        ("5 ft to m", "1.524 m"),
+        ("100 yd to m", "91.44 m"),
+        ("1 nmi to km", "1.852 km"),
+        ("2.5 cm to mm", "25 mm"),
+        ("1 m to km", "0.001 km"),
+        ("1 m2 to cm2", "10000 cm²"),
+        ("1 ha to m2", "10000 m²"),
+        ("1 acre to m2", "4046.8564224 m²"),
+        ("1 km2 to ha", "100 ha"),
+        ("1 ft2 to in2", "144 in²"),
+        ("1 l to ml", "1000 ml"),
+        ("1 m3 to l", "1000 l"),
+        ("1 ft3 to l", "28.316846592 l"),
+        ("2 gal to l", "7.570823568 l"),
+        ("1 impgal to l", "4.54609 l"),
+        ("1 qt to l", "0.946352946 l"),
+        ("1 cup to ml", "236.5882365 ml"),
+        ("1 tbsp to ml", "14.7867647812 ml"),
+        ("1 tsp to ml", "4.9289215938 ml"),
+        ("1 in3 to cm3", "16.387064 cm³"),
+        ("1 m3 to cm3", "1000000 cm³"),
+    ]
+    for (query, want) in cases {
+        assert units_title(query, false) == want
+    }
+}
+
+test "units table: mass, temperature, speed and time conversions" {
+    let cases: Vec<(str, str)> = [
+        ("1 kg to lb", "2.2046226218 lb"),
+        ("16 oz to lb", "1 lb"),
+        ("1 stone to kg", "6.35029318 kg"),
+        ("1 t to kg", "1000 kg"),
+        ("1 mg to g", "0.001 g"),
+        ("1 lb to oz", "16 oz"),
+        ("72 f to c", "22.2222222222 °C"),
+        ("0 c to f", "32 °F"),
+        ("100 c to k", "373.15 K"),
+        ("-40 c to f", "-40 °F"),
+        ("32 f to k", "273.15 K"),
+        ("0 k to c", "-273.15 °C"),
+        ("100 km/h to mph", "62.1371192237 mph"),
+        ("60 mph to km/h", "96.56064 km/h"),
+        ("10 m/s to km/h", "36 km/h"),
+        ("1 kn to km/h", "1.852 km/h"),
+        ("1.5 h in min", "90 min"),
+        ("90 min to h", "1.5 h"),
+        ("1 day to h", "24 h"),
+        ("2 weeks to days", "14 d"),
+        ("500 ms to s", "0.5 s"),
+        ("1 h to s", "3600 s"),
+    ]
+    for (query, want) in cases {
+        assert units_title(query, false) == want
+    }
+}
+
+test "units table: data, energy, power, pressure, angle and fuel conversions" {
+    let cases: Vec<(str, str)> = [
+        ("1.5 gb in mib", "1430.5114746094 MiB"),
+        ("1 gib to mb", "1073.741824 MB"),
+        ("1 tb to gib", "931.3225746155 GiB"),
+        ("1024 bytes to kib", "1 KiB"),
+        ("1 kb to b", "1000 B"),
+        ("1 kib to b", "1024 B"),
+        ("1 pb to tib", "909.4947017729 TiB"),
+        ("1 mbit to kb", "125 KB"),
+        ("1 kcal to kj", "4.184 kJ"),
+        ("1 kwh to kj", "3600 kJ"),
+        ("1 btu to j", "1055.05585262 J"),
+        ("1 ev to j", "1.602176634e-19 J"),
+        ("1 hp to w", "745.6998715823 W"),
+        ("1 kw to hp", "1.3410220896 hp"),
+        ("1 ps to w", "735.49875 W"),
+        ("1 atm to psi", "14.6959487755 psi"),
+        ("1 bar to kpa", "100 kPa"),
+        ("760 torr to atm", "1 atm"),
+        ("180 deg to rad", "3.1415926536 rad"),
+        ("1 turn to deg", "360 deg"),
+        ("8 l/100km to mpg", "29.4018229167 mpg (US)"),
+        ("30 mpg to l/100km", "7.8404861111 L/100km"),
+        ("100 km/l to l/100km", "1 L/100km"),
+        ("10 km/l to mpg", "23.5214583333 mpg (US)"),
+    ]
+    for (query, want) in cases {
+        assert units_title(query, false) == want
+    }
+}
+
+test "units comma and point input/output show both ways" {
+    let dot = units_row("10 km in mi")
+    assert dot.title == "6.2137119224 mi"
+    assert dot.subtitle == "10 km = 6.2137119224 mi · comma 6,2137119224 mi"
+    assert dot.aliases.len() == 1
+    assert dot.aliases[0] == "10 km in mi"
+    assert dot.provider is .Units
+    assert dot.category == "Units"
+    assert dot.default_action == 0
+    assert dot.actions.len() == 1
+    assert dot.actions[0].id == "copy"
+    assert dot.actions[0].label == "Copy"
+    match dot.icon {
+        .Symbol { name } => assert name == "ruler",
+        _ => assert false,
+    }
+
+    let comma = units_title("10 km in mi", true)
+    assert comma == "6,2137119224 mi"
+
+    let input_comma = units_title("1,5 km to mi", false)
+    assert input_comma == "0.9320567884 mi"
+    let input_comma_ctx = units_title("1,5 km to mi", true)
+    assert input_comma_ctx == "0,9320567884 mi"
+    let input_point = units_title("1.5 km to mi", true)
+    assert input_point == "0,9320567884 mi"
+    assert units_title("1,5 km to mi", false) == input_comma
+
+    let deg = units_title("72 F TO C", false)
+    assert deg == "22.2222222222 °C"
+    let deg_spaced = units_title("  72 f   to   c  ", false)
+    assert deg_spaced == "22.2222222222 °C"
+    let attached = units_title("10km in mi", false)
+    assert attached == "6.2137119224 mi"
+    let attached_neg = units_title("-40c to f", false)
+    assert attached_neg == "-40 °F"
+    let tabbed = units_title("10 km\tin\tmi", false)
+    assert tabbed == "6.2137119224 mi"
+}
+
+test "units rejects wrong input, unknown units and overflow" {
+    let bad: Vec<str> = [
+        "",
+        "   ",
+        "10",
+        "10 km",
+        "10 km to",
+        "to mi",
+        "km in mi",
+        "10 km in",
+        "10 km kg",
+        "10 zz to mi",
+        "10 km in zz",
+        "10 km to kg",
+        "10 km to mi extra",
+        "10 km in mi in ft",
+        "10 km in mi to ft",
+        "10,5.2 km to mi",
+        "10..5 km to mi",
+        "1e3 km to m",
+        "abc km to mi",
+        "10 米 to m",
+        "10 km in 米",
+        "10 km to m/s",
+        "10 c to kg",
+        "0 mpg to l/100km",
+        "0 km/l to l/100km",
+        "0 l/100km to mpg",
+    ]
+    for q in bad {
+        assert units_none(q)
+    }
+
+    let huge = std.text.repeat("9", 300)
+    let huge_q = std.text.with_capacity(huge.len() + 10)
+    huge_q.push(huge)
+    huge_q.push(" km to m")
+    assert units_none(huge_q)
+
+    let long = std.text.repeat(" ", 140)
+    assert units_none(long)
+
+    let numeric = "1"
+    let repeated = std.text.repeat(numeric, 309)
+    let overflow_q = std.text.with_capacity(repeated.len() + 9)
+    overflow_q.push(repeated)
+    overflow_q.push(" km in m")
+    assert units_none(overflow_q)
+}
+
+test "units handles signs, zero and very small or large finite values" {
+    assert units_title("0 km to m", false) == "0 m"
+    assert units_title("-10 km to m", false) == "-10000 m"
+    assert units_title("+10 km to m", false) == "10000 m"
+    assert units_title("0.5 gb to mb", false) == "500 MB"
+    assert units_title("1 nm to m", false) == "0.000000001 m"
+    let big = units_title("1000000000000 km to mm", false)
+    assert big == "1e+18 mm"
+}
