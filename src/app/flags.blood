@@ -35,7 +35,7 @@ pub enum AppParseError {
 
 /// Usage line covering both legacy and app flags (used by app-mode parse errors).
 pub fn app_usage_line() -> str {
-    "usage: BloodToys [--version] [--selftest] [--panel-demo] [--show] [--hotkey-check] [--config-check] [--print-config] [--config FILE] [--report FILE]"
+    "usage: BloodToys [--version] [--selftest] [--panel-demo] [--show] [--hotkey-check] [--config-check] [--print-config] [--config FILE] [--report FILE] | BloodToys tool ID COMMAND [--json] | BloodToys --tool ID"
 }
 
 pub fn parse_error_text(e: AppParseError) -> str {
@@ -142,10 +142,6 @@ pub fn strip_config_flag(args: [str]) -> Result<Vec<str>, AppParseError> {
     .Ok(out)
 }
 
-pub fn ParsedApp.run_config(p: ParsedApp, hotkey: Combo) -> PanelRunConfig {
-    PanelRunConfig { start_visible: p.start_visible, use_hotkey: p.use_hotkey, exit_on_hide: p.exit_on_hide, hotkey: hotkey }
-}
-
 fn emit_text(text: str, report: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let _ = try {
         std.sys.Stdio.write_out(text)?
@@ -212,9 +208,44 @@ pub fn run_print_config(path: str, report: Option<str>) -> u8 needs { FsAtomic, 
 }
 
 /// Entry point for all CLI invocations (called by `main`).
-pub fn run_app(args: [str]) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Hotkeys, Notice, FsAtomic
+priv fn run_launch_from_config(path: str, load: ConfigLoad, p: ParsedApp) -> u8 needs {
+    std.sys.Env, std.sys.Fs, FsAtomic, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Notice, ToolPipe, ToolProcess, WinPipeApi, WinChildApi, RestoreJournal, RestoreUndo, ResidentTools, ToastOverlay, FullscreenProbe, Memory, CHeap
 } {
+    let entries = tool_registry()
+    let configs = match tools_config_resolve(entries.view_of(), load.config.source, .Some(load.config.hotkey)) {
+        .Ok(c) => c,
+        .Err(e) => {
+            let backup = config_load_file("$path.bak")
+            match tools_config_resolve(entries.view_of(), backup.config.source, .Some(backup.config.hotkey)) {
+                .Ok(c) => {
+                    log("bloodtoys start: tools backup: ${config_error_text(e)}")
+                    c
+                }
+                .Err(_) => {
+                    log("bloodtoys start: ${config_error_text(e)}")
+                    tools_config_defaults(entries.view_of(), .Some(load.config.hotkey))
+                }
+            }
+        }
+    }
+    run_launch_tool(entries, configs, p)
+}
+
+pub fn run_app(args: [str]) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Hotkeys, Notice, FsAtomic, ToolPipe, ToolProcess, WinPipeApi, WinChildApi, RestoreJournal, RestoreUndo, ResidentTools, ToastOverlay, FullscreenProbe, Memory, CHeap
+} {
+    if args.len() > 0u64 {
+        if args[0] == "tool" {
+            let outcome = run_tool_cli(args[1..args.len()])
+            if outcome.launch_show {
+                return run_launcher_show()
+            }
+            return outcome.exit_code
+        }
+        if args[0] == "--tool" {
+            return run_child_tool_entry(args[1..args.len()])
+        }
+    }
     let windows = std.os.target() is .Windows
     let selection = match parse_app_args(args, windows) {
         .Ok(sel) => sel,
@@ -261,19 +292,19 @@ pub fn run_app(args: [str]) -> u8 needs {
                 let path = default_config_path(p.config_path)
                 let load = config_load_file(path)
                 log(config_startup_log_line(load, path))
-                run_panel(p.run_config(load.config.hotkey))
+                run_launch_from_config(path, load, p)
             }
             .Show => {
                 let path = default_config_path(p.config_path)
                 let load = config_load_file(path)
                 log(config_startup_log_line(load, path))
-                run_panel(p.run_config(load.config.hotkey))
+                run_launch_from_config(path, load, p)
             }
             .Run => {
                 let path = default_config_path(p.config_path)
                 let load = config_load_file(path)
                 log(config_startup_log_line(load, path))
-                run_panel(p.run_config(load.config.hotkey))
+                run_launch_from_config(path, load, p)
             }
             .Legacy => dispatch(args),
         },

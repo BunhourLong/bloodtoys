@@ -1,0 +1,272 @@
+namespace bloodtoys
+
+fn rest_entry(id: str, kind: str, target: str, prev: str, applied: str) -> RestoreEntry {
+    RestoreEntry { id: id.clone(), kind: kind.clone(), target: target.clone(), previous: prev.clone(), applied: applied.clone() }
+}
+
+test "restore journal records before change, keeps the original previous value and clears by id" {
+    let log = restore_journal_new("zones")
+    assert restore_journal_is_empty(log)
+    let log2 = restore_journal_record(log, rest_entry("win-1", "window.topmost", "hwnd:42", "false", "true"))
+    assert log2.entries.len() == 1u64
+    assert log2.entries[0].previous == "false"
+    // Re-recording the same change keeps original previous and moves applied.
+    let log3 = restore_journal_record(log2, rest_entry("win-1", "window.topmost", "hwnd:42", "true", "false"))
+    assert log3.entries.len() == 1u64
+    assert log3.entries[0].previous == "false"
+    assert log3.entries[0].applied == "false"
+    let log4 = restore_journal_record(log3, rest_entry("theme-1", "system.theme", "apps", "dark", "light"))
+    assert log4.entries.len() == 2u64
+    assert restore_journal_valid(log4)
+    let cleared = log4.clone()
+    assert restore_journal_clear(mut cleared, "win-1")
+    assert cleared.entries.len() == 1u64
+    assert cleared.entries[0].id == "theme-1"
+    let miss = log4.clone()
+    assert !restore_journal_clear(mut miss, "nope")
+    let too_long = restore_journal_new("zones")
+    let long = std.text.with_capacity(RESTORE_FIELD_MAX_BYTES + 1u64)
+    let i: u64 = 0u64
+    while i < RESTORE_FIELD_MAX_BYTES + 1u64 {
+        long.push("x")
+        i += 1u64
+    }
+    let with_long = restore_journal_record(too_long, rest_entry("x", "k", "t", long, ""))
+    assert !restore_journal_valid(with_long)
+}
+
+test "restore journal renders and parses TOML with escaped values" {
+    let log = restore_journal_new("zones")
+    let log1 = restore_journal_record(log, rest_entry("a\"b", "window.topmost", "hwnd:1\nline", "old\\val", "new\tval"))
+    let log2 = restore_journal_record(log1, rest_entry("c", "system.theme", "未命名", "", "dark"))
+    let text = restore_journal_render(log2)
+    assert text.starts_with("# BloodToys restore journal\n")
+    assert text.contains("[[changes]]")
+    let back = match restore_journal_parse("zones", text) {
+        .Ok(j) => j,
+        .Err(e) => {
+            assert e == ""
+            restore_journal_new("zones")
+        }
+    }
+    assert back.tool_id == "zones"
+    assert back.entries.len() == 2u64
+    assert back.entries[0].id == "a\"b"
+    assert back.entries[0].target == "hwnd:1\nline"
+    assert back.entries[0].previous == "old\\val"
+    assert back.entries[0].applied == "new\tval"
+    assert back.entries[1].target == "未命名"
+    // Empty journal renders valid TOML and parses to empty.
+    let empty = restore_journal_render(restore_journal_new("zones"))
+    let empty_back = match restore_journal_parse("zones", empty) {
+        .Ok(j) => j,
+        .Err(_) => { assert false; restore_journal_new("zones") },
+    }
+    assert restore_journal_is_empty(empty_back)
+}
+
+test "restore journal parser rejects malformed, hostile and duplicate inputs" {
+    match restore_journal_parse("zones", "changes = 3\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("array"),
+    }
+    match restore_journal_parse("zones", "changes = [1]\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("tables"),
+    }
+    match restore_journal_parse("zones", "[[changes]]\nid = 3\nkind = \"k\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("string"),
+    }
+    match restore_journal_parse("zones", "[[changes]]\nid = \"x\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("missing"),
+    }
+    let dup = "[[changes]]\nid = \"x\"\nkind = \"k\"\ntarget = \"\"\nprevious = \"\"\n\n[[changes]]\nid = \"x\"\nkind = \"k\"\ntarget = \"\"\nprevious = \"\"\n"
+    match restore_journal_parse("zones", dup) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.contains("duplicate"),
+    }
+    match restore_journal_parse("zones", "[[changes]\n") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.len() > 0u64,
+    }
+    // Unknown fields are ignored for forward compatibility.
+    let extra = "[[changes]]\nid = \"x\"\nkind = \"k\"\ntarget = \"\"\nprevious = \"\"\nfuture = true\n"
+    assert restore_journal_parse("zones", extra) is .Ok(_)
+    // Too many entries are refused.
+    let many = ""
+    let i: u64 = 0u64
+    while i < RESTORE_MAX_ENTRIES + 1u64 {
+        many.push("[[changes]]\nid = \"x")
+        std.text.push_u64(mut many, i)
+        many.push("\"\nkind = \"k\"\ntarget = \"\"\nprevious = \"\"\n\n")
+        i += 1u64
+    }
+    assert restore_journal_parse("zones", many) is .Err(_)
+}
+
+fn rest_env_one(k: str, v: str) -> std.sys.EnvMap {
+    let m = std.sys.EnvMap.empty()
+    let out: std.sys.EnvMap = try {
+        std.sys.EnvMap.set(move m, k, v)?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty(),
+    }
+    out
+}
+
+test "restore path selection follows the documented state layout" {
+    assert restore_path_from(.Some("r"), .Some("lad"), .Some("tmp"), "zones", true) == "r/zones.toml"
+    assert restore_path_from(.None, .Some("C:/Users/a/AppData/Local"), .Some("tmp"), "zones", true) == "C:/Users/a/AppData/Local/BloodToys/restore/zones.toml"
+    assert restore_path_from(.None, .None, .Some("tmp"), "zones", false) == "tmp/bloodtoys/restore/zones.toml"
+    assert restore_path_from(.None, .None, .None, "zones", true) == "BloodToys/restore/zones.toml"
+    let m = rest_env_one("BLOODTOYS_RESTORE_DIR", "dev/restore")
+    provide { std.sys.Env.Fixed(move m) } {
+        assert default_restore_path("zones") == "dev/restore/zones.toml"
+    }
+}
+
+test "restore service writes atomically with backup, clears after undo and refuses invalid files" {
+    let env = rest_env_one("BLOODTOYS_RESTORE_DIR", "restore-state")
+    provide { std.sys.Env.Fixed(move env) } {
+        provide { std.sys.MemFs } {
+            provide { LiveFsAtomic } {
+                provide { LiveRestoreJournal } {
+                    let path = RestoreJournal.path("zones")
+                    assert path == "restore-state/zones.toml"
+                    let missing = RestoreJournal.load("zones")
+                    assert missing.status is .Missing
+                    assert missing.can_save
+                    match RestoreJournal.record("zones", rest_entry("win-1", "window.topmost", "hwnd:42", "false", "true")) {
+                        .Ok(()) => (),
+                        .Err(_) => assert false,
+                    }
+                    let loaded = RestoreJournal.load("zones")
+                    assert loaded.status is .Ok
+                    assert loaded.journal.entries.len() == 1u64
+                    assert loaded.journal.entries[0].previous == "false"
+                    let first_text = std.sys.Fs.read_text(path)?
+                    match RestoreJournal.record("zones", rest_entry("win-2", "window.opacity", "hwnd:7", "100", "80")) {
+                        .Ok(()) => (),
+                        .Err(_) => assert false,
+                    }
+                    // Backup holds the previous valid journal.
+                    let bak = std.sys.Fs.read_text("${path}.bak")?
+                    assert bak == first_text
+                    // Clear one entry; file stays with the other.
+                    match RestoreJournal.clear("zones", "win-1") {
+                        .Ok(()) => (),
+                        .Err(_) => assert false,
+                    }
+                    let after = RestoreJournal.load("zones")
+                    assert after.status is .Ok
+                    assert after.journal.entries.len() == 1u64
+                    assert after.journal.entries[0].id == "win-2"
+                    // Clearing the last entry removes the file.
+                    match RestoreJournal.clear("zones", "win-2") {
+                        .Ok(()) => (),
+                        .Err(_) => assert false,
+                    }
+                    assert std.sys.Fs.exists(path)? == false
+                    // Clearing a missing journal is safe.
+                    assert RestoreJournal.clear("zones", "nope") is .Ok(())
+                    // Invalid file: load reports invalid and record/clear refuse without touching it.
+                    std.sys.write_text(path, "changes = \"broken\"\n")?
+                    let bad = RestoreJournal.load("zones")
+                    assert bad.status is .Invalid
+                    assert !bad.can_save
+                    assert bad.error.len() > 0u64
+                    assert RestoreJournal.record("zones", rest_entry("x", "k", "t", "", "")) is .Err(_)
+                    assert RestoreJournal.clear("zones", "x") is .Err(_)
+                    assert std.sys.Fs.read_text(path)? == "changes = \"broken\"\n"
+                    // Invalid tool ids never escape the restore directory.
+                    assert RestoreJournal.path("../escape") == ""
+                    assert RestoreJournal.record("../escape", rest_entry("x", "k", "t", "", "")) is .Err(_)
+                }
+            }
+        }
+    }
+}
+
+test "restore replay undoes entries in order, clears each success and keeps failures" {
+    let env = rest_env_one("BLOODTOYS_RESTORE_DIR", "replay-state")
+    provide { std.sys.Env.Fixed(move env) } {
+        provide { std.sys.MemFs } {
+            provide { LiveFsAtomic } {
+                provide { LiveRestoreJournal } {
+                    let _ = RestoreJournal.record("zones", rest_entry("win-1", "window.topmost", "hwnd:1", "false", "true"))
+                    let _ = RestoreJournal.record("zones", rest_entry("win-2", "window.topmost", "hwnd:2", "false", "true"))
+                    let _ = RestoreJournal.record("zones", rest_entry("win-3", "system.theme", "apps", "dark", "light"))
+                    // win-2 fails to undo: its entry stays, the others clear.
+                    provide { FakeRestoreUndo("win-2") } {
+                        let rep = restore_replay_tool("zones")
+                        assert rep.replayed == 2u64
+                        assert rep.failed == 1u64
+                        assert rep.errors.len() == 1u64
+                        assert rep.errors[0].contains("win-2")
+                    }
+                    let remaining = RestoreJournal.load("zones")
+                    assert remaining.status is .Ok
+                    assert remaining.journal.entries.len() == 1u64
+                    assert remaining.journal.entries[0].id == "win-2"
+                    // Next start retries the failed one; success removes the file.
+                    provide { FakeRestoreUndo("") } {
+                        let rep2 = restore_replay_all(["zones"])
+                        assert rep2.replayed == 1u64
+                        assert rep2.failed == 0u64
+                    }
+                    let gone = RestoreJournal.load("zones")
+                    assert gone.status is .Missing
+                }
+            }
+        }
+    }
+}
+
+test "restore save failure leaves the original journal and no temp files" {
+    let env = rest_env_one("BLOODTOYS_RESTORE_DIR", "fail-state")
+    provide { std.sys.Env.Fixed(move env) } {
+        provide { std.sys.MemFs } {
+            provide { LiveFsAtomic } {
+                provide { LiveRestoreJournal } {
+                    let _ = RestoreJournal.record("zones", rest_entry("a", "k", "t", "p", "q"))
+                }
+            }
+            let path = "fail-state/zones.toml"
+            let before = std.sys.Fs.read_text(path)?
+            provide { FakeFsAtomic(path) } {
+                provide { LiveRestoreJournal } {
+                    match RestoreJournal.record("zones", rest_entry("b", "k", "t", "p", "q")) {
+                        .Ok(_) => assert false,
+                        .Err(e) => assert e.contains("replace"),
+                    }
+                    assert std.sys.Fs.read_text(path)? == before
+                    assert std.sys.Fs.exists("${path}.tmp")? == false
+                }
+            }
+        }
+    }
+}
+
+test "restore replay reports invalid journal without deleting it" {
+    let env = rest_env_one("BLOODTOYS_RESTORE_DIR", "bad-state")
+    provide { std.sys.Env.Fixed(move env) } {
+        provide { std.sys.MemFs } {
+            provide { LiveFsAtomic } {
+                provide { LiveRestoreJournal } {
+                    std.sys.Fs.make_dir_all("bad-state")?
+                    std.sys.write_text("bad-state/zones.toml", "changes = 1\n")?
+                    provide { FakeRestoreUndo("") } {
+                        let rep = restore_replay_tool("zones")
+                        assert rep.replayed == 0u64
+                        assert rep.failed == 1u64
+                        assert rep.errors.len() == 1u64
+                        assert rep.errors[0].contains("invalid journal")
+                    }
+                    assert std.sys.Fs.read_text("bad-state/zones.toml")? == "changes = 1\n"
+                }
+            }
+        }
+    }
+}

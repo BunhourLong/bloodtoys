@@ -1,0 +1,164 @@
+namespace bloodtoys
+
+fn toast_show_ids(effects: [ToastEffect]) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for e in effects {
+        match e {
+            .Show { id, .. } => ids.push(id),
+            .Hide { .. } => (),
+        }
+    }
+    ids
+}
+
+fn toast_hide_ids(effects: [ToastEffect]) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for e in effects {
+        match e {
+            .Hide { id } => ids.push(id),
+            .Show { .. } => (),
+        }
+    }
+    ids
+}
+
+test "toast shows at most one at a time and queues the rest in order" {
+    let s = ToastState {}
+    assert toast_visible(s) is .None
+    assert toast_next_deadline_ms(s) is .None
+    let e1 = toast_request(mut s, "sample", "first message", .Info, 3000u64, 100u64)
+    assert e1.len() == 1u64
+    assert toast_show_ids(e1.view_of()).len() == 1u64
+    assert toast_show_ids(e1.view_of())[0] == 1u64
+    let e2 = toast_request(mut s, "sample", "second message", .Error, 3000u64, 200u64)
+    assert e2.len() == 0u64
+    assert toast_queued_count(s) == 1u64
+    let e3 = toast_request(mut s, "launch", "third", .Warning, 3000u64, 300u64)
+    assert e3.len() == 0u64
+    assert toast_queued_count(s) == 2u64
+    let cur = toast_visible(s)
+    let .Some(c) = cur else { assert false; return }
+    assert c.id == 1u64
+    assert c.message == "first message"
+    assert c.kind is .Info
+    assert toast_next_deadline_ms(s) is .Some(3100u64)
+    // Requeued items keep insertion order.
+    let t1 = toast_tick(mut s, 3100u64)
+    assert toast_show_ids(t1.view_of()).len() == 1u64
+    assert toast_show_ids(t1.view_of())[0] == 2u64
+    assert toast_hide_ids(t1.view_of()).len() == 1u64
+    assert toast_hide_ids(t1.view_of())[0] == 1u64
+    let c2 = toast_visible(s)
+    let .Some(cur2) = c2 else { return }
+    assert cur2.id == 2u64
+    assert cur2.kind is .Error
+}
+
+test "toast expiry hides only at the deadline and idle has no timer" {
+    let s = ToastState {}
+    let _ = toast_request(mut s, "a", "msg", .Info, 1000u64, 500u64)
+    assert toast_tick(mut s, 1499u64).len() == 0u64
+    assert toast_visible(s) is .Some(_)
+    let out = toast_tick(mut s, 1500u64)
+    assert toast_hide_ids(out.view_of()).len() == 1u64
+    assert toast_hide_ids(out.view_of())[0] == 1u64
+    assert toast_visible(s) is .None
+    assert toast_next_deadline_ms(s) is .None
+    // Duration zero uses the default lifetime rather than showing forever.
+    let d = ToastState {}
+    let _ = toast_request(mut d, "a", "msg", .Info, 0u64, 10u64)
+    match toast_next_deadline_ms(d) {
+        .Some(v) => assert v == 10u64 + TOAST_DEFAULT_MS,
+        .None => assert false,
+    }
+}
+
+test "toast dismiss removes the visible toast or a queued one and advances" {
+    let s = ToastState {}
+    let _ = toast_request(mut s, "a", "one", .Info, 1000u64, 0u64)
+    let _ = toast_request(mut s, "a", "two", .Info, 1000u64, 0u64)
+    let _ = toast_request(mut s, "a", "three", .Info, 1000u64, 0u64)
+    // Dismiss a queued toast: no effect, queue shrinks.
+    let q = toast_dismiss(mut s, 3u64, 10u64)
+    assert q.len() == 0u64
+    assert toast_queued_count(s) == 1u64
+    // Dismiss the visible toast: hide it and show the next.
+    let e = toast_dismiss(mut s, 1u64, 20u64)
+    assert toast_hide_ids(e.view_of()).len() == 1u64
+    assert toast_show_ids(e.view_of()).len() == 1u64
+    assert toast_show_ids(e.view_of())[0] == 2u64
+    let cur = toast_visible(s)
+    let .Some(c) = cur else { return }
+    assert c.id == 2u64
+    // Dismissing an unknown id changes nothing.
+    let none = toast_dismiss(mut s, 99u64, 30u64)
+    assert none.len() == 0u64
+}
+
+test "toast never draws over a full-screen app and holds messages until it ends" {
+    let s = ToastState {}
+    let _ = toast_set_fullscreen(mut s, true, 0u64)
+    let e = toast_request(mut s, "sample", "held message", .Warning, 2000u64, 100u64)
+    assert e.len() == 0u64
+    assert toast_visible(s) is .None
+    assert toast_queued_count(s) == 1u64
+    assert toast_next_deadline_ms(s) is .None
+    // Repeated full-screen state does nothing.
+    let same = toast_set_fullscreen(mut s, true, 110u64)
+    assert same.len() == 0u64
+    // Leaving full-screen shows the held toast and starts its deadline now.
+    let leave = toast_set_fullscreen(mut s, false, 200u64)
+    assert toast_show_ids(leave.view_of()).len() == 1u64
+    let cur = toast_visible(s)
+    let .Some(c) = cur else { assert false; return }
+    assert c.id == 1u64
+    assert toast_next_deadline_ms(s) is .Some(2200u64)
+    // Entering full-screen while a toast is visible hides it immediately and
+    // restores it to the front of the queue.
+    let _ = toast_request(mut s, "sample", "queued", .Info, 2000u64, 300u64)
+    let enter = toast_set_fullscreen(mut s, true, 400u64)
+    assert toast_hide_ids(enter.view_of()).len() == 1u64
+    assert toast_hide_ids(enter.view_of())[0] == 1u64
+    assert toast_visible(s) is .None
+    assert toast_queued_count(s) == 2u64
+    let leave2 = toast_set_fullscreen(mut s, false, 500u64)
+    assert toast_show_ids(leave2.view_of()).len() == 1u64
+    assert toast_show_ids(leave2.view_of())[0] == 1u64
+    assert toast_next_deadline_ms(s) is .Some(2500u64)
+}
+
+test "toast queue is bounded and keeps the newest messages" {
+    let s = ToastState {}
+    let _ = toast_request(mut s, "a", "visible", .Info, 1000u64, 0u64)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let msg = std.text.with_capacity(16u64)
+        msg.push("m")
+        std.text.push_u64(mut msg, i)
+        let _ = toast_request(mut s, "a", msg, .Info, 1000u64, 0u64)
+        i += 1u64
+    }
+    assert toast_queued_count(s) == TOAST_MAX_QUEUE
+    // Advance one at a time; first queued is the oldest kept (m4..m11).
+    let first = toast_tick(mut s, 1000u64)
+    assert toast_show_ids(first.view_of())[0] == 6u64
+    let cur = toast_visible(s)
+    let .Some(c) = cur else { return }
+    assert c.message == "m4"
+}
+
+test "full-screen probe and shell class exclusion helpers" {
+    assert toast_rect_is_fullscreen(0i32, 0i32, 1920i32, 1080i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert toast_rect_is_fullscreen(-1i32, -1i32, 1921i32, 1081i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert toast_rect_is_fullscreen(-2i32, -2i32, 1922i32, 1082i32, -1920i32 + 1920i32, 0i32, 1920i32, 1080i32)
+    assert !toast_rect_is_fullscreen(0i32, 0i32, 1918i32, 1080i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert !toast_rect_is_fullscreen(0i32, 0i32, 1920i32, 1078i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert !toast_rect_is_fullscreen(100i32, 100i32, 800i32, 600i32, 0i32, 0i32, 1920i32, 1080i32)
+    assert toast_shell_class_excluded("Progman")
+    assert toast_shell_class_excluded("WorkerW")
+    assert toast_shell_class_excluded("Shell_TrayWnd")
+    assert toast_shell_class_excluded("Shell_SecondaryTrayWnd")
+    assert !toast_shell_class_excluded("GameWindow")
+    provide { FakeFullscreenProbe(true) } { assert FullscreenProbe.active() }
+    provide { FakeFullscreenProbe(false) } { assert !FullscreenProbe.active() }
+}

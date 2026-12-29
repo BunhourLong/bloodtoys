@@ -1,0 +1,1140 @@
+namespace bloodtoys
+
+/// One settings field a tool accepts in `[tools.ID]`.
+@derive(Copy, Eq, Show)
+pub enum ToolSettingKind {
+    Toggle
+    Number
+    Select
+    Text
+}
+
+/// Settings schema of one tool; `default_value` is canonical text.
+@derive(Eq, Show)
+pub struct ToolSetting {
+    pub key: str
+    pub label_key: str
+    pub kind: ToolSettingKind = .Toggle
+    pub default_value: str = ""
+    pub choices: Vec<str> = []
+    pub min_value: i64 = 0i64
+    pub max_value: i64 = 1_000_000_000i64
+    pub unit: str = ""
+}
+
+/// One default global hotkey of a tool (`id` is stable, `combo` is the default).
+@derive(Eq, Show)
+pub struct ToolHotkey {
+    pub id: str
+    pub combo: Combo = Combo {}
+}
+
+/// One command a tool exposes to the launcher and to `BloodToys tool ID verb`.
+@derive(Eq, Show)
+pub struct ToolCommand {
+    pub verb: str
+    pub label_key: str
+    /// True for commands that keep the child process open until closed/killed
+    /// (for example the sample `hold` diagnostic); CLI hand-over returns at once.
+    pub long_running: bool = false
+}
+
+/// Tool groups, matching the approved suite shell (F).
+@derive(Copy, Eq, Show)
+pub enum ToolGroup {
+    Launch
+    Windows
+    Mouse
+    Keyboard
+    Screen
+    Clipboard
+    Files
+    System
+    Sharing
+}
+
+priv fn tool_group_key(g: ToolGroup) -> str {
+    match g {
+        .Launch => "group.launch",
+        .Windows => "group.windows",
+        .Mouse => "group.mouse",
+        .Keyboard => "group.keyboard",
+        .Screen => "group.screen",
+        .Clipboard => "group.clipboard",
+        .Files => "group.files",
+        .System => "group.system",
+        .Sharing => "group.sharing",
+    }
+}
+
+/// Resident tools live in the main process; child tools run as
+/// `BloodToys.exe --tool ID` (A14).
+@derive(Copy, Eq, Show)
+pub enum ToolKind {
+    Resident
+    Child
+}
+
+/// One registry entry (C1). Visible text lives in the string table; `name_key`,
+/// `description_key` and command labels resolve through `strings_text`.
+@derive(Eq, Show)
+pub struct ToolEntry {
+    pub id: str
+    pub name_key: str
+    pub description_key: str
+    pub group: ToolGroup = .System
+    pub kind: ToolKind = .Resident
+    pub default_enabled: bool = false
+    /// Child tools with unsaved work survive the main process (A14).
+    pub survive_parent: bool = false
+    pub default_hotkeys: Vec<ToolHotkey> = []
+    pub settings: Vec<ToolSetting> = []
+    pub commands: Vec<ToolCommand> = []
+}
+
+/// One registry validation finding (`code` names the rule, `id` the offender).
+@derive(Eq, Show)
+pub struct RegistryError {
+    pub code: str
+    pub id: str = ""
+    pub detail: str = ""
+}
+
+priv fn registry_error_text(e: RegistryError) -> str {
+    match e.code {
+        "duplicate_tool" => strings_format("pipecode.duplicate_tool", [StringArg { name: "id", value: e.id.clone() }]),
+        "bad_id" => strings_format("pipecode.bad_id", [StringArg { name: "id", value: e.id.clone() }]),
+        "duplicate_command" => strings_format("pipecode.duplicate_command", [StringArg { name: "verb", value: e.id.clone() }]),
+        "bad_command" => strings_format("pipecode.bad_command", [StringArg { name: "verb", value: e.id.clone() }]),
+        "bad_hotkey" => strings_format("pipecode.bad_hotkey", [StringArg { name: "id", value: e.id.clone() }, StringArg { name: "reason", value: e.detail.clone() }]),
+        "duplicate_hotkey" => strings_format("pipecode.duplicate_hotkey", [StringArg { name: "combo", value: e.id.clone() }]),
+        "missing_string" => strings_format("pipecode.missing_string", [StringArg { name: "key", value: e.id.clone() }]),
+        "bad_setting" => strings_format("pipecode.bad_setting", [StringArg { name: "setting", value: e.id.clone() }, StringArg { name: "id", value: e.detail.clone() }, StringArg { name: "reason", value: "invalid default" }]),
+        "bad_kind" => strings_format("pipecode.bad_setting", [StringArg { name: "setting", value: "kind" }, StringArg { name: "id", value: e.id.clone() }, StringArg { name: "reason", value: "resident tools cannot survive the parent" }]),
+        "bad_launch" => strings_text("pipecode.bad_launch"),
+        _ => e.code.clone(),
+    }
+}
+
+priv fn tool_name(e: ToolEntry) -> str {
+    strings_text(e.name_key)
+}
+
+priv fn tool_description(e: ToolEntry) -> str {
+    strings_text(e.description_key)
+}
+
+priv fn tool_group_name(e: ToolEntry) -> str {
+    strings_text(tool_group_key(e.group))
+}
+
+priv fn tool_command_label(c: ToolCommand) -> str {
+    strings_text(c.label_key)
+}
+
+/// Launcher row title for a tool command: `Color Picker: pick a colour`.
+priv fn tool_command_launcher_title(e: ToolEntry, c: ToolCommand) -> str {
+    let out = std.text.with_capacity(e.id.len() + c.verb.len() + 64u64)
+    out.push(tool_name(e))
+    out.push(": ")
+    out.push(tool_command_label(c))
+    out
+}
+
+priv fn registry_ident_ok(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn registry_key_ok(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn registry_setting_default_ok(s: ToolSetting) -> bool {
+    match s.kind {
+        .Toggle => s.default_value == "true" || s.default_value == "false",
+        .Number => {
+            let parsed: Option<i64> = try {
+                Option.Some(std.text.parse_i64(s.default_value)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            match parsed {
+                .Some(v) => v >= s.min_value && v <= s.max_value && s.choices.len() == 0u64,
+                .None => false,
+            }
+        }
+        .Select => {
+            if s.choices.len() == 0u64 {
+                return false
+            }
+            let found = false
+            for c in s.choices {
+                if c == s.default_value {
+                    found = true
+                }
+            }
+            found
+        }
+        .Text => s.default_value.len() <= 4096u64,
+    }
+}
+
+/// Validates a registry: unique ids, unique CLI verbs, valid and unique default
+/// hotkeys, resolvable string keys and valid setting defaults. Returns every
+/// finding; an empty list means valid. Called at startup.
+priv fn tool_registry_validate(entries: [ToolEntry]) -> Vec<RegistryError> {
+    let out: Vec<RegistryError> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if !registry_ident_ok(e.id) {
+            out.push(RegistryError { code: "bad_id", id: e.id.clone() })
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if entries[j].id == e.id {
+                out.push(RegistryError { code: "duplicate_tool", id: e.id.clone() })
+            }
+            j += 1u64
+        }
+        if !strings_has(e.name_key) {
+            out.push(RegistryError { code: "missing_string", id: e.name_key.clone() })
+        }
+        if !strings_has(e.description_key) {
+            out.push(RegistryError { code: "missing_string", id: e.description_key.clone() })
+        }
+        if e.survive_parent && e.kind is .Resident {
+            out.push(RegistryError { code: "bad_kind", id: e.id.clone() })
+        }
+        // settings: key format, label key, unique key within entry, valid default
+        let s: u64 = 0u64
+        while s < e.settings.len() {
+            let st = e.settings[s]
+            let bad = !registry_key_ok(st.key) || !strings_has(st.label_key) || !registry_setting_default_ok(st)
+            let sj: u64 = 0u64
+            while sj < s {
+                if e.settings[sj].key == st.key {
+                    bad = true
+                }
+                sj += 1u64
+            }
+            if bad {
+                out.push(RegistryError { code: "bad_setting", id: "${e.id}.${st.key}", detail: e.id.clone() })
+            }
+            s += 1u64
+        }
+        // commands: verb format, label key, globally unique verb
+        let c: u64 = 0u64
+        while c < e.commands.len() {
+            let cmd = e.commands[c]
+            if !registry_ident_ok(cmd.verb) || !strings_has(cmd.label_key) {
+                out.push(RegistryError { code: "bad_command", id: cmd.verb.clone() })
+            }
+            let k: u64 = 0u64
+            while k <= i {
+                let other = entries[k]
+                let limit = if k == i { c } else { other.commands.len() }
+                let ci: u64 = 0u64
+                while ci < limit {
+                    if other.commands[ci].verb == cmd.verb {
+                        out.push(RegistryError { code: "duplicate_command", id: cmd.verb.clone() })
+                    }
+                    ci += 1u64
+                }
+                k += 1u64
+            }
+            c += 1u64
+        }
+        // default hotkeys: unique id within entry, valid combo, globally unique combo
+        let h: u64 = 0u64
+        while h < e.default_hotkeys.len() {
+            let hk = e.default_hotkeys[h]
+            if !combo_is_valid(hk.combo) || hk.id.len() == 0u64 {
+                out.push(RegistryError { code: "bad_hotkey", id: e.id.clone(), detail: format_combo(hk.combo) })
+            }
+            let hh: u64 = 0u64
+            while hh < h {
+                if e.default_hotkeys[hh].id == hk.id || e.default_hotkeys[hh].combo == hk.combo {
+                    out.push(RegistryError { code: "duplicate_hotkey", id: format_combo(hk.combo) })
+                }
+                hh += 1u64
+            }
+            let k: u64 = 0u64
+            while k <= i {
+                let other = entries[k]
+                let limit = if k == i { h } else { other.default_hotkeys.len() }
+                let hi: u64 = 0u64
+                while hi < limit {
+                    if other.default_hotkeys[hi].combo == hk.combo {
+                        out.push(RegistryError { code: "duplicate_hotkey", id: format_combo(hk.combo) })
+                    }
+                    hi += 1u64
+                }
+                k += 1u64
+            }
+            h += 1u64
+        }
+        i += 1u64
+    }
+    if entries.len() == 0u64 || entries[0].id != "launch" || !(entries[0].kind is .Resident) || !entries[0].default_enabled {
+        out.push(RegistryError { code: "bad_launch" })
+    }
+    out
+}
+
+/// Finds an entry by id.
+priv fn tool_find(entries: [ToolEntry], id: str) -> Option<ToolEntry> {
+    for e in entries {
+        if e.id == id {
+            return .Some(ToolEntry {
+                id: e.id.clone(),
+                name_key: e.name_key.clone(),
+                description_key: e.description_key.clone(),
+                group: e.group,
+                kind: e.kind,
+                default_enabled: e.default_enabled,
+                survive_parent: e.survive_parent,
+                default_hotkeys: e.default_hotkeys.clone(),
+                settings: e.settings.clone(),
+                commands: e.commands.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Finds a tool command by CLI verb within one entry.
+priv fn tool_find_command(e: ToolEntry, verb: str) -> Option<ToolCommand> {
+    for c in e.commands {
+        if c.verb == verb {
+            return .Some(ToolCommand { verb: c.verb.clone(), label_key: c.label_key.clone(), long_running: c.long_running })
+        }
+    }
+    .None
+}
+
+/// Finds an entry and command by tool id and CLI verb.
+priv fn tool_lookup_command(entries: [ToolEntry], tool_id: str, verb: str) -> Option<ToolCommand> {
+    match tool_find(entries, tool_id) {
+        .Some(e) => tool_find_command(e, verb),
+        .None => .None,
+    }
+}
+
+/// Name lookup for a tool id.
+priv fn tool_id_name(entries: [ToolEntry], id: str) -> str {
+    match tool_find(entries, id) {
+        .Some(e) => tool_name(e),
+        .None => id.clone(),
+    }
+}
+
+priv fn hk(id: str, text: str) -> ToolHotkey {
+    match parse_combo(text) {
+        .Ok(c) => ToolHotkey { id: id.clone(), combo: c },
+        .Err(_) => ToolHotkey { id: id.clone(), combo: Combo {} },
+    }
+}
+
+priv fn cmd(verb: str, label_key: str) -> ToolCommand {
+    ToolCommand { verb: verb.clone(), label_key: label_key.clone(), long_running: false }
+}
+
+priv fn cmd_long(verb: str, label_key: str) -> ToolCommand {
+    ToolCommand { verb: verb.clone(), label_key: label_key.clone(), long_running: true }
+}
+
+priv fn toggle(label_key: str, key: str, default_on: bool) -> ToolSetting {
+    ToolSetting {
+        key: key.clone(),
+        label_key: label_key.clone(),
+        kind: .Toggle,
+        default_value: if default_on { "true" } else { "false" },
+    }
+}
+
+priv fn number(label_key: str, key: str, default_value: i64, unit: str, min_v: i64, max_v: i64) -> ToolSetting {
+    let text = std.text.with_capacity(24u64)
+    std.text.push_i64(mut text, default_value)
+    ToolSetting {
+        key: key.clone(),
+        label_key: label_key.clone(),
+        kind: .Number,
+        default_value: text,
+        unit: unit.clone(),
+        min_value: min_v,
+        max_value: max_v,
+    }
+}
+
+priv fn select(label_key: str, key: str, default_value: str, choices: [str]) -> ToolSetting {
+    let cs: Vec<str> = []
+    for c in choices {
+        cs.push(c.clone())
+    }
+    ToolSetting {
+        key: key.clone(),
+        label_key: label_key.clone(),
+        kind: .Select,
+        default_value: default_value.clone(),
+        choices: cs,
+    }
+}
+
+priv fn text_setting(label_key: str, key: str, default_value: str) -> ToolSetting {
+    ToolSetting {
+        key: key.clone(),
+        label_key: label_key.clone(),
+        kind: .Text,
+        default_value: default_value.clone(),
+    }
+}
+
+
+/// The single tool registry (C1). Launch is the first entry, resident and on by
+/// default; every other tool is off by default (D2) and later tasks extend their
+/// own entry in place. Settings, tray, launcher, CLI and `--tool` read from here.
+priv fn tool_registry() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec.with_capacity<ToolEntry>(41)
+
+    v.push(ToolEntry {
+        id: "launch",
+        name_key: "tool.launch.name",
+        description_key: "tool.launch.desc",
+        group: .Launch,
+        kind: .Resident,
+        default_enabled: true,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("launch.show", "Alt+Space"),
+        ],
+        settings: [
+            number("tool.launch.setting.results", "results", 8i64, "rows", 0i64, 1_000_000_000i64),
+            toggle("tool.launch.setting.clear", "clear", true),
+            toggle("tool.launch.setting.recent", "recent", true),
+        ],
+        commands: [
+            cmd("show", "tool.launch.command.show"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "zones",
+        name_key: "tool.zones.name",
+        description_key: "tool.zones.desc",
+        group: .Windows,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("zones.picker", "Win+Alt+Z"),
+            hk("zones.last", "Win+Alt+L"),
+        ],
+        settings: [
+            number("tool.zones.setting.outerGap", "outerGap", 12i64, "px", 0i64, 1_000_000_000i64),
+            number("tool.zones.setting.innerGap", "innerGap", 8i64, "px", 0i64, 1_000_000_000i64),
+            toggle("tool.zones.setting.showNumbers", "showNumbers", true),
+            toggle("tool.zones.setting.wrap", "wrap", true),
+        ],
+        commands: [
+            cmd("layout", "tool.zones.command.layout"),
+            cmd("relayout", "tool.zones.command.relayout"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "autotile",
+        name_key: "tool.autotile.name",
+        description_key: "tool.autotile.desc",
+        group: .Windows,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            select("tool.autotile.setting.layout", "layout", "Columns", ["Columns", "Rows", "Grid"]),
+            number("tool.autotile.setting.gap", "gap", 8i64, "px", 0i64, 1_000_000_000i64),
+            toggle("tool.autotile.setting.newOnly", "newOnly", true),
+        ],
+        commands: [
+            cmd("arrange", "tool.autotile.command.arrange"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "grab",
+        name_key: "tool.grab.name",
+        description_key: "tool.grab.desc",
+        group: .Windows,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("grab.toggle", "Win+Alt+G"),
+        ],
+        settings: [
+            toggle("tool.grab.setting.magnetic", "magnetic", true),
+            toggle("tool.grab.setting.resize", "resize", false),
+        ],
+        commands: [
+            cmd("grab", "tool.grab.command.grab"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "topmost",
+        name_key: "tool.topmost.name",
+        description_key: "tool.topmost.desc",
+        group: .Windows,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("top.toggle", "Win+Ctrl+T"),
+        ],
+        settings: [
+            toggle("tool.topmost.setting.border", "border", true),
+            select("tool.topmost.setting.dim", "dim", "Off", ["Off", "15%", "30%"]),
+        ],
+        commands: [
+            cmd("pin", "tool.topmost.command.pin"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "hopper",
+        name_key: "tool.hopper.name",
+        description_key: "tool.hopper.desc",
+        group: .Windows,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("hopper.open", "Win+Alt+H"),
+        ],
+        settings: [
+            toggle("tool.hopper.setting.minimized", "minimized", true),
+            toggle("tool.hopper.setting.thumbs", "thumbs", true),
+            toggle("tool.hopper.setting.desks", "desks", true),
+        ],
+        commands: [
+            cmd("switch", "tool.hopper.command.switch"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "workspaces",
+        name_key: "tool.workspaces.name",
+        description_key: "tool.workspaces.desc",
+        group: .Windows,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.workspaces.setting.restore", "restore", true),
+            number("tool.workspaces.setting.delay", "delay", 2i64, "s", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("open", "tool.workspaces.command.open"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "findmouse",
+        name_key: "tool.findmouse.name",
+        description_key: "tool.findmouse.desc",
+        group: .Mouse,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("findmouse.show", "Win+Alt+F"),
+        ],
+        settings: [
+            number("tool.findmouse.setting.size", "size", 120i64, "px", 0i64, 1_000_000_000i64),
+            number("tool.findmouse.setting.dim", "dim", 60i64, "%", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("spot", "tool.findmouse.command.spot"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "highlighter",
+        name_key: "tool.highlighter.name",
+        description_key: "tool.highlighter.desc",
+        group: .Mouse,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            select("tool.highlighter.setting.color", "color", "Accent", ["Accent", "Yellow", "White"]),
+            number("tool.highlighter.setting.fade", "fade", 400i64, "ms", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("highlight", "tool.highlighter.command.highlight"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "mousemove",
+        name_key: "tool.mousemove.name",
+        description_key: "tool.mousemove.desc",
+        group: .Mouse,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("mousemove.jump", "Win+Alt+J"),
+        ],
+        settings: [
+            toggle("tool.mousemove.setting.wrap", "wrap", true),
+            number("tool.mousemove.setting.jump", "jump", 40i64, "%", 0i64, 1_000_000_000i64),
+            toggle("tool.mousemove.setting.hide", "hide", true),
+        ],
+        commands: [
+            cmd("jump", "tool.mousemove.command.jump"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "keys",
+        name_key: "tool.keys.name",
+        description_key: "tool.keys.desc",
+        group: .Keyboard,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.keys.setting.elevated", "elevated", false),
+            toggle("tool.keys.setting.pause", "pause", true),
+        ],
+        commands: [
+            cmd("pause", "tool.keys.command.pause"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "accent",
+        name_key: "tool.accent.name",
+        description_key: "tool.accent.desc",
+        group: .Keyboard,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            number("tool.accent.setting.hold", "hold", 250i64, "ms", 0i64, 1_000_000_000i64),
+            select("tool.accent.setting.layout", "layout", "English (US)", ["English (US)", "German", "French", "Spanish"]),
+        ],
+        commands: [
+            cmd("type", "tool.accent.command.type"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "snippets",
+        name_key: "tool.snippets.name",
+        description_key: "tool.snippets.desc",
+        group: .Keyboard,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.snippets.setting.space", "space", true),
+            toggle("tool.snippets.setting.case", "case", false),
+        ],
+        commands: [
+            cmd("expand", "tool.snippets.command.expand"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "guide",
+        name_key: "tool.guide.name",
+        description_key: "tool.guide.desc",
+        group: .Keyboard,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("guide.show", "Win+Shift+Slash"),
+        ],
+        settings: [
+            select("tool.guide.setting.mode", "mode", "Press and hold Win", ["Press and hold Win", "Hotkey only"]),
+            number("tool.guide.setting.opacity", "opacity", 80i64, "%", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("guide", "tool.guide.command.guide"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "colorpicker",
+        name_key: "tool.colorpicker.name",
+        description_key: "tool.colorpicker.desc",
+        group: .Screen,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("color.pick", "Win+Shift+C"),
+        ],
+        settings: [
+            select("tool.colorpicker.setting.format", "format", "HEX", ["HEX", "RGB", "HSL"]),
+            number("tool.colorpicker.setting.average", "average", 1i64, "px", 0i64, 1_000_000_000i64),
+            toggle("tool.colorpicker.setting.copy", "copy", true),
+        ],
+        commands: [
+            cmd("pick", "tool.colorpicker.command.pick"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "ruler",
+        name_key: "tool.ruler.name",
+        description_key: "tool.ruler.desc",
+        group: .Screen,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("ruler.open", "Win+Shift+M"),
+        ],
+        settings: [
+            select("tool.ruler.setting.unit", "unit", "px", ["px", "%"]),
+            toggle("tool.ruler.setting.freeze", "freeze", true),
+        ],
+        commands: [
+            cmd("measure", "tool.ruler.command.measure"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "textextract",
+        name_key: "tool.textextract.name",
+        description_key: "tool.textextract.desc",
+        group: .Screen,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("ocr.open", "Win+Shift+T"),
+        ],
+        settings: [
+            select("tool.textextract.setting.language", "language", "Auto", ["Auto", "English", "German", "Japanese"]),
+            toggle("tool.textextract.setting.qr", "qr", true),
+        ],
+        commands: [
+            cmd("extract", "tool.textextract.command.extract"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "zoomdraw",
+        name_key: "tool.zoomdraw.name",
+        description_key: "tool.zoomdraw.desc",
+        group: .Screen,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            number("tool.zoomdraw.setting.step", "step", 25i64, "%", 0i64, 1_000_000_000i64),
+            select("tool.zoomdraw.setting.color", "color", "Accent", ["Accent", "Red", "Yellow"]),
+        ],
+        commands: [
+            cmd("zoom", "tool.zoomdraw.command.zoom"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "screenshots",
+        name_key: "tool.screenshots.name",
+        description_key: "tool.screenshots.desc",
+        group: .Screen,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("shot.capture", "Win+Alt+S"),
+        ],
+        settings: [
+            toggle("tool.screenshots.setting.editor", "editor", true),
+            toggle("tool.screenshots.setting.ask", "ask", true),
+            toggle("tool.screenshots.setting.copy", "copy", true),
+        ],
+        commands: [
+            cmd("capture", "tool.screenshots.command.capture"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "recorder",
+        name_key: "tool.recorder.name",
+        description_key: "tool.recorder.desc",
+        group: .Screen,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("rec.start", "Win+Alt+R"),
+        ],
+        settings: [
+            select("tool.recorder.setting.format", "format", "MP4", ["MP4", "GIF"]),
+            select("tool.recorder.setting.fps", "fps", "30 fps", ["30 fps", "60 fps"]),
+            select("tool.recorder.setting.mic", "mic", "USB Mic (disconnected)", ["None", "USB Mic (disconnected)", "Built-in Array"]),
+            select("tool.recorder.setting.countdown", "countdown", "3 seconds", ["Off", "3 seconds", "5 seconds"]),
+        ],
+        commands: [
+            cmd("record", "tool.recorder.command.record"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "clippy",
+        name_key: "tool.clippy.name",
+        description_key: "tool.clippy.desc",
+        group: .Clipboard,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("clip.open", "Win+Alt+V"),
+        ],
+        settings: [
+            number("tool.clippy.setting.size", "size", 25i64, "items", 0i64, 1_000_000_000i64),
+            toggle("tool.clippy.setting.skip", "skip", true),
+            toggle("tool.clippy.setting.images", "images", true),
+        ],
+        commands: [
+            cmd("history", "tool.clippy.command.history"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "advpaste",
+        name_key: "tool.advpaste.name",
+        description_key: "tool.advpaste.desc",
+        group: .Clipboard,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            select("tool.advpaste.setting.format", "format", "Plain text", ["Plain text", "Markdown", "JSON", "Files"]),
+            toggle("tool.advpaste.setting.keep", "keep", false),
+        ],
+        commands: [
+            cmd("paste", "tool.advpaste.command.paste"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "aipaste",
+        name_key: "tool.aipaste.name",
+        description_key: "tool.aipaste.desc",
+        group: .Clipboard,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            select("tool.aipaste.setting.endpoint", "endpoint", "Local (Ollama)", ["Local (Ollama)", "OpenAI (needs key)"]),
+            toggle("tool.aipaste.setting.only", "only", true),
+        ],
+        commands: [
+            cmd("rewrite", "tool.aipaste.command.rewrite"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "peek",
+        name_key: "tool.peek.name",
+        description_key: "tool.peek.desc",
+        group: .Files,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        default_hotkeys: [
+            hk("peek.show", "Win+Alt+P"),
+        ],
+        settings: [
+            select("tool.peek.setting.cloud", "cloud", "Ask first", ["Ask first", "Allow", "Skip cloud files"]),
+            number("tool.peek.setting.size", "size", 640i64, "px", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("preview", "tool.peek.command.preview"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "explorerprev",
+        name_key: "tool.explorerprev.name",
+        description_key: "tool.explorerprev.desc",
+        group: .Files,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.explorerprev.setting.space", "space", true),
+            toggle("tool.explorerprev.setting.hex", "hex", true),
+        ],
+        commands: [
+            cmd("thumbnails", "tool.explorerprev.command.thumbnails"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "rename",
+        name_key: "tool.rename.name",
+        description_key: "tool.rename.desc",
+        group: .Files,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.rename.setting.ext", "ext", true),
+            number("tool.rename.setting.journal", "journal", 50i64, "steps", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("rename", "tool.rename.command.rename"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "imagetools",
+        name_key: "tool.imagetools.name",
+        description_key: "tool.imagetools.desc",
+        group: .Files,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            select("tool.imagetools.setting.format", "format", "Same as source", ["Same as source", "WebP", "JPEG", "PNG"]),
+            number("tool.imagetools.setting.width", "width", 1920i64, "px", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("resize", "tool.imagetools.command.resize"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "locksmith",
+        name_key: "tool.locksmith.name",
+        description_key: "tool.locksmith.desc",
+        group: .Files,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.locksmith.setting.services", "services", false),
+            toggle("tool.locksmith.setting.copy", "copy", true),
+        ],
+        commands: [
+            cmd("locks", "tool.locksmith.command.locks"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "fileactions",
+        name_key: "tool.fileactions.name",
+        description_key: "tool.fileactions.desc",
+        group: .Files,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            select("tool.fileactions.setting.hash", "hash", "SHA-256", ["SHA-256", "SHA-1", "MD5"]),
+        ],
+        commands: [
+            cmd("checksum", "tool.fileactions.command.checksum"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "disktools",
+        name_key: "tool.disktools.name",
+        description_key: "tool.disktools.desc",
+        group: .Files,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            number("tool.disktools.setting.min", "min", 10i64, "MB", 0i64, 1_000_000_000i64),
+            toggle("tool.disktools.setting.junctions", "junctions", true),
+        ],
+        commands: [
+            cmd("sizes", "tool.disktools.command.sizes"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "awake",
+        name_key: "tool.awake.name",
+        description_key: "tool.awake.desc",
+        group: .System,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            select("tool.awake.setting.keep", "keep", "Until 23:00", ["Until 23:00", "Until I turn it off", "For 1 hour"]),
+            select("tool.awake.setting.theme", "theme", "Off", ["Off", "Sunset to sunrise", "Custom"]),
+        ],
+        commands: [
+            cmd("awake", "tool.awake.command.awake"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "display",
+        name_key: "tool.display.name",
+        description_key: "tool.display.desc",
+        group: .System,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            number("tool.display.setting.brightness", "brightness", 70i64, "%", 0i64, 1_000_000_000i64),
+            toggle("tool.display.setting.night", "night", false),
+        ],
+        commands: [
+            cmd("brightness", "tool.display.command.brightness"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "audio",
+        name_key: "tool.audio.name",
+        description_key: "tool.audio.desc",
+        group: .System,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            number("tool.audio.setting.step", "step", 5i64, "%", 0i64, 1_000_000_000i64),
+            toggle("tool.audio.setting.mic", "mic", false),
+        ],
+        commands: [
+            cmd("mute", "tool.audio.command.mute"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "cmdnf",
+        name_key: "tool.cmdnf.name",
+        description_key: "tool.cmdnf.desc",
+        group: .System,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.cmdnf.setting.winget", "winget", true),
+        ],
+        commands: [
+            cmd("diagnose", "tool.cmdnf.command.diagnose"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "hosts",
+        name_key: "tool.hosts.name",
+        description_key: "tool.hosts.desc",
+        group: .System,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.hosts.setting.backup", "backup", true),
+            toggle("tool.hosts.setting.diff", "diff", true),
+        ],
+        commands: [
+            cmd("hosts", "tool.hosts.command.hosts"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "env",
+        name_key: "tool.env.name",
+        description_key: "tool.env.desc",
+        group: .System,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.env.setting.user", "user", true),
+            toggle("tool.env.setting.restart", "restart", false),
+        ],
+        commands: [
+            cmd("env", "tool.env.command.env"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "registry",
+        name_key: "tool.registry.name",
+        description_key: "tool.registry.desc",
+        group: .System,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.registry.setting.diff", "diff", true),
+            toggle("tool.registry.setting.backup", "backup", true),
+        ],
+        commands: [
+            cmd("reg", "tool.registry.command.reg"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "perfdock",
+        name_key: "tool.perfdock.name",
+        description_key: "tool.perfdock.desc",
+        group: .System,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            number("tool.perfdock.setting.opacity", "opacity", 90i64, "%", 0i64, 1_000_000_000i64),
+            toggle("tool.perfdock.setting.top", "top", true),
+            number("tool.perfdock.setting.rate", "rate", 1i64, "s", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("perf", "tool.perfdock.command.perf"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "extensions",
+        name_key: "tool.extensions.name",
+        description_key: "tool.extensions.desc",
+        group: .System,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            toggle("tool.extensions.setting.sandbox", "sandbox", true),
+            toggle("tool.extensions.setting.network", "network", false),
+        ],
+        commands: [
+            cmd("extensions", "tool.extensions.command.extensions"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "sharedpcs",
+        name_key: "tool.sharedpcs.name",
+        description_key: "tool.sharedpcs.desc",
+        group: .Sharing,
+        kind: .Resident,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            number("tool.sharedpcs.setting.port", "port", 24800i64, "", 0i64, 1_000_000_000i64),
+            toggle("tool.sharedpcs.setting.clip", "clip", true),
+            toggle("tool.sharedpcs.setting.lock", "lock", true),
+        ],
+        commands: [
+            cmd("pair", "tool.sharedpcs.command.pair"),
+        ],
+    })
+    v.push(ToolEntry {
+        id: "sample",
+        name_key: "tool.sample.name",
+        description_key: "tool.sample.desc",
+        group: .System,
+        kind: .Child,
+        default_enabled: false,
+        survive_parent: false,
+        settings: [
+            number("tool.sample.setting.linger", "linger", 5i64, "s", 0i64, 1_000_000_000i64),
+        ],
+        commands: [
+            cmd("echo", "tool.sample.command.echo"),
+            cmd_long("hold", "tool.sample.command.hold"),
+        ],
+    })
+    v
+}

@@ -19,6 +19,35 @@ Package {
             "GetCurrentThreadId",
             "GetForegroundWindow",
             "GetCursorPos",
+            "GetWindowRect",
+            "GetClassNameW",
+            "CreateNamedPipeW",
+            "ConnectNamedPipe",
+            "DisconnectNamedPipe",
+            "WaitNamedPipeW",
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            "LocalFree",
+            "GetCurrentProcessId",
+            "ProcessIdToSessionId",
+            "GetUserNameW",
+            "GetExitCodeProcess",
+            "TerminateProcess",
+            "CreatePipe",
+            "SetHandleInformation",
+            "CreateJobObjectW",
+            "SetInformationJobObject",
+            "AssignProcessToJobObject",
+            "GetWindow",
+            "GetTopWindow",
+            "CreateProcessW",
+            "ResumeThread",
+            "GetWindowThreadProcessId",
+            "IsWindowVisible",
+            "ShowWindow",
+            "SetForegroundWindow",
             "MonitorFromWindow",
             "MonitorFromPoint",
             "GetMonitorInfoW",
@@ -98,7 +127,7 @@ Package {
             "bt_raw_write_u16",
         ]
         windows: Link {
-            libs: ["user32", "shcore", "psapi", "ole32", "shell32", "windowsapp"]
+            libs: ["user32", "shcore", "psapi", "ole32", "shell32", "windowsapp", "advapi32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

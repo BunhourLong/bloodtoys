@@ -1,0 +1,200 @@
+namespace bloodtoys
+
+priv fn str_placeholder_valid(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+priv fn str_key_chars_ok(key: str) -> bool {
+    if key.len() == 0u64 || key.len() > 96u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Checks every `{placeholder}` in a template; returns empty string when valid.
+priv fn str_template_problem(text: str) -> str {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '{' {
+            let j = i + 1u64
+            while j < text.len() && text.byte(j) != '}' {
+                if text.byte(j) == '{' {
+                    return "nested { in placeholder"
+                }
+                if !str_placeholder_valid(text.byte(j)) {
+                    return "invalid character in placeholder"
+                }
+                j += 1u64
+            }
+            if j >= text.len() {
+                return "unclosed placeholder"
+            }
+            if j == i + 1u64 {
+                return "empty placeholder"
+            }
+            i = j + 1u64
+        } else if b == '}' {
+            return "stray }"
+        } else {
+            i += 1u64
+        }
+    }
+    ""
+}
+
+test "string table entries have valid keys, placeholders and plurals" {
+    assert EN_STRING_COUNT == EN_STRINGS.len()
+    assert EN_STRING_COUNT > 200u64
+    let keys: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < EN_STRING_COUNT {
+        let e = EN_STRINGS[i]
+        assert str_key_chars_ok(e.key)
+        assert keys.insert(e.key.clone())
+        if e.one.len() > 0u64 || e.other.len() > 0u64 {
+            assert e.text.len() == 0u64
+            assert e.one.len() > 0u64
+            assert e.other.len() > 0u64
+            let p1 = str_template_problem(e.one)
+            let p2 = str_template_problem(e.other)
+            assert p1 == ""
+            assert p2 == ""
+        } else {
+            assert e.text.len() > 0u64
+            assert e.one.len() == 0u64
+            assert e.other.len() == 0u64
+            let p = str_template_problem(e.text)
+            assert p == ""
+        }
+        i += 1u64
+    }
+    assert strings_lookup("tool.colorpicker.name") is .Some(_)
+    assert strings_text("tool.colorpicker.name") == "Color Picker"
+    assert strings_has("tool.colorpicker.name")
+    assert !strings_has("tool.colorpicker.missing")
+    assert strings_text("missing.key") == "missing.key"
+}
+
+test "string placeholders and plurals format correctly" {
+    let out = strings_format("lifecycle.failed.start", [StringArg { name: "reason", value: "boom" }])
+    assert out == "failed to start: boom"
+    assert strings_format("cli.tool.unknown_tool", [StringArg { name: "id", value: "zones" }]) == "unknown tool: zones"
+    assert strings_plural("toast.restore_replayed", 1u64, [StringArg { name: "tool", value: "Zones" }]) == "Restored 1 change for Zones"
+    assert strings_plural("toast.restore_replayed", 3u64, [StringArg { name: "tool", value: "Zones" }]) == "Restored 3 changes for Zones"
+    assert strings_plural("lifecycle.failed.start", 2u64, [StringArg { name: "reason", value: "x" }]) == "failed to start: x"
+    // Missing placeholders stay visible instead of silently disappearing.
+    assert strings_format("cli.tool.off", []) == "tool is off: {id}"
+}
+
+priv fn str_collect_sources(dir: str, mut acc: str) needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try {
+        Option.Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match entries {
+        .Some(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                let name = list[i].name.clone()
+                let kind = list[i].kind
+                let path = "$dir/$name"
+                if kind is .Dir {
+                    let skip = path == "src/core/strings" || name == ".git" || name == "target"
+                    if !skip {
+                        str_collect_sources(path, mut acc)
+                    }
+                } else if kind is .File {
+                    if name.ends_with(".blood") && !name.ends_with("_tests.blood") && !name.ends_with("_spec.blood") {
+                        let text: Option<str> = try {
+                            Option.Some(std.sys.Fs.read_text(path)?)
+                        } catch {
+                            std.sys.IoError { .. } => Option.None,
+                            std.Malformed { .. } => Option.None,
+                        }
+                        match text {
+                            .Some(t) => {
+                                acc.push(t)
+                                acc.push("\n")
+                            }
+                            .None => (),
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+        .None => (),
+    }
+}
+
+priv fn str_check_calls(source: str, marker: str) {
+    let from: u64 = 0u64
+    while from < source.len() {
+        let found: Option<u64> = try {
+            Option.Some(std.text.find_from(source, marker, from)?)
+        } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        match found {
+            .Some(at) => {
+                let start = at + marker.len()
+                let end: Option<u64> = try {
+                    Option.Some(std.text.find_from(source, "\"", start)?)
+                } catch {
+                    std.NotFound { .. } => Option.None,
+                }
+                match end {
+                    .Some(e) => {
+                        let key = source[start..e].clone()
+                        assert strings_has(key)
+                        from = e + 1u64
+                    }
+                    .None => {
+                        assert false
+                        from = source.len()
+                    }
+                }
+            }
+            .None => from = source.len(),
+        }
+    }
+}
+
+test "string lint fails on missing or unused keys" {
+    provide { std.sys.Host } {
+    let source = ""
+    str_collect_sources("src", mut source)
+    assert source.len() > 10_000u64
+    // Missing: every literal key passed to a lookup function must exist.
+    str_check_calls(source, "strings_text(\"")
+    str_check_calls(source, "strings_format(\"")
+    str_check_calls(source, "strings_plural(\"")
+    str_check_calls(source, "strings_has(\"")
+    str_check_calls(source, "strings_lookup(\"")
+    // Unused: every table key must appear in production code.
+    let i: u64 = 0u64
+    while i < EN_STRING_COUNT {
+        let key = EN_STRINGS[i].key
+        let needle = std.text.with_capacity(key.len() + 2u64)
+        needle.push("\"")
+        needle.push(key)
+        needle.push("\"")
+        if !source.contains(needle) {
+            // Print the offending key through the assert message by failing.
+            assert key == ""
+        }
+        i += 1u64
+    }
+}
+}

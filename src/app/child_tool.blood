@@ -1,0 +1,124 @@
+namespace bloodtoys
+
+/// Result of running a tool command inside a child process (or inline fallback).
+@derive(Eq, Show)
+pub struct ChildCommandResult {
+    pub code: ToolResultCode
+    pub message: str = ""
+}
+
+/// Handles one decoded request for the tools implemented by this foundation:
+/// `sample echo` and `sample hold`. Other tools get one clear failed result
+/// until their own task registers the real handler.
+priv fn run_child_tool_request(req: ToolChildRequest) -> ChildCommandResult {
+    if req.tool_id == "sample" {
+        if req.command == "echo" {
+            let text = if req.args.len() == 0u64 {
+                strings_text("cli.tool.ok")
+            } else {
+                std.text.join(req.args, " ")
+            }
+            return ChildCommandResult { code: .Ok, message: text }
+        }
+        if req.command == "hold" {
+            return ChildCommandResult { code: .Ok, message: strings_text("cli.child.holding") }
+        }
+    }
+    ChildCommandResult { code: .Failed, message: strings_text("lifecycle.failed.unavailable") }
+}
+
+priv fn child_read_stdin() -> Result<str, str> needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    while total <= TOOL_REQUEST_MAX_BYTES {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut bytes)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err(strings_format("cli.child.err.read_failed", [StringArg { name: "reason", value: kind.message() }])),
+        }
+        if n == 0u64 {
+            break
+        }
+        total += n
+    }
+    if bytes.len() > TOOL_REQUEST_MAX_BYTES {
+        return .Err(strings_text("cli.child.err.request_too_large"))
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err(strings_text("cli.child.err.not_utf8")),
+    }
+    .Ok(text)
+}
+
+/// Entry point for `BloodToys.exe --tool ID [args]`: reads the private-pipe
+/// request JSON from stdin (never a temp file), runs the tool, prints a result.
+priv fn run_child_tool_entry(tokens: [str]) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let launch = match parse_child_tool_launch(tokens) {
+        .Ok(l) => l,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(tool_parse_error_text(e))
+            std.sys.Stdio.eprintln(strings_text("cli.child.usage"))
+            return 2u8
+        }
+    }
+    let input = match child_read_stdin() {
+        .Ok(t) => t,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(strings_format("cli.child.unknown_request", [StringArg { name: "reason", value: e }]))
+            return 2u8
+        }
+    }
+    let request: ToolChildRequest = if input.len() == 0u64 {
+        if launch.args.len() == 0u64 {
+            std.sys.Stdio.eprintln(strings_format("cli.child.unknown_request", [StringArg { name: "reason", value: strings_text("cli.child.err.empty_stdin") }]))
+            return 2u8
+        }
+        let rest: Vec<str> = []
+        let i: u64 = 1u64
+        while i < launch.args.len() {
+            rest.push(launch.args[i].clone())
+            i += 1u64
+        }
+        ToolChildRequest { tool_id: launch.id.clone(), command: launch.args[0].clone(), args: rest }
+    } else {
+        match tool_child_request_decode(input) {
+            .Ok(r) => r,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(strings_format("cli.child.unknown_request", [StringArg { name: "reason", value: e }]))
+                return 2u8
+            }
+        }
+    }
+    if request.tool_id != launch.id {
+        std.sys.Stdio.eprintln(strings_format("cli.child.unknown_request", [StringArg { name: "reason", value: strings_text("cli.child.err.id_mismatch") }]))
+        return 2u8
+    }
+    // Sample `hold` is a long-lived child for host crash/restart checks; it
+    // exits only when killed or terminated.
+    if request.tool_id == "sample" && request.command == "hold" {
+        loop {
+            let slept = try {
+                std.tasks.sleep(std.time.millis(1000))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+            if !slept {
+                break
+            }
+        }
+        return 0u8
+    }
+    let result = run_child_tool_request(request)
+    if result.message.len() > 0u64 {
+        let _ = try {
+            std.sys.Stdio.write_out(std.bytes.of_str("${result.message}\n").view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    tool_result_exit_code(result.code)
+}

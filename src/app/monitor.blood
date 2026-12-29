@@ -24,7 +24,7 @@ pub struct WinMonitorInfo {
 
 /// Win32 monitor queries used to place the panel on the foreground window's monitor (fallback:
 /// cursor monitor, then primary). Used on the UI thread only.
-extern service WinMonitors {
+shareable extern service WinMonitors {
     @target(os = "windows")
     fn GetForegroundWindow() -> u64 = "GetForegroundWindow"
     @target(os = "windows")

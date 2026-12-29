@@ -1,0 +1,61 @@
+namespace bloodtoys
+
+test "sample child handlers answer echo and hold and fail unknown tools clearly" {
+    let echo = run_child_tool_request(ToolChildRequest { tool_id: "sample", command: "echo", args: ["a", "b"] })
+    assert echo.code is .Ok
+    assert echo.message == "a b"
+    let empty_echo = run_child_tool_request(ToolChildRequest { tool_id: "sample", command: "echo" })
+    assert empty_echo.code is .Ok
+    assert empty_echo.message == "ok"
+    let hold = run_child_tool_request(ToolChildRequest { tool_id: "sample", command: "hold" })
+    assert hold.code is .Ok
+    assert hold.message == "holding"
+    let unknown = run_child_tool_request(ToolChildRequest { tool_id: "colorpicker", command: "pick" })
+    assert unknown.code is .Failed
+    assert unknown.message == "not available yet"
+}
+
+test "child entry reads its request from the private stdin pipe and prints the result" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        let req = ToolChildRequest { tool_id: "sample", command: "echo", args: ["piped", "data"] }
+        std.sys.Stdio.Capture.feed_text(tool_child_request_encode(req))
+        assert run_child_tool_entry(["sample"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "piped data\n"
+        assert std.sys.Stdio.Capture.stdin_left() == 0u64
+    }
+}
+
+test "child entry accepts direct --tool arguments as a request fallback" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        assert run_child_tool_entry(["sample", "echo", "direct"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "direct\n"
+    }
+}
+
+test "child entry rejects bad launch, mismatched id and malformed pipe data" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        assert run_child_tool_entry([]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: BloodToys --tool ID")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_child_tool_entry(["Bad!"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid tool id")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("{\"tool_id\":\"colorpicker\",\"command\":\"pick\"}")
+        assert run_child_tool_entry(["sample"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not match")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("{bad json")
+        assert run_child_tool_entry(["sample"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid child tool request")
+    }
+}
+
+test "child entry prints failed command result and exits 1" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty, std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text(tool_child_request_encode(ToolChildRequest { tool_id: "sample", command: "nope" }))
+        assert run_child_tool_entry(["sample"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "not available yet\n"
+    }
+}

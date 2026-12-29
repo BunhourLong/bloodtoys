@@ -1,0 +1,46 @@
+namespace bloodtoys
+
+test "Windows child argument quoting follows CreateProcessW rules without a shell" {
+    assert win_child_quote_arg("plain") == "plain"
+    assert win_child_quote_arg("") == "\"\""
+    assert win_child_quote_arg("a b") == "\"a b\""
+    assert win_child_quote_arg("a\tb") == "\"a\tb\""
+    assert win_child_quote_arg("say \"hi\"") == "\"say \\\"hi\\\"\""
+    assert win_child_quote_arg("C:\\Program Files\\BloodToys") == "\"C:\\Program Files\\BloodToys\""
+    assert win_child_quote_arg("a b\\") == "\"a b\\\\\""
+    assert win_child_quote_arg("a\\\"b") == "\"a\\\\\\\"b\""
+}
+
+test "child command line is only the exe and --tool id" {
+    let cmd = win_child_command_line("C:\\Apps\\BloodToys.exe", "sample")
+    assert cmd == "C:\\Apps\\BloodToys.exe --tool sample"
+    let spaced = win_child_command_line("C:\\Program Files\\BloodToys.exe", "sample")
+    assert spaced == "\"C:\\Program Files\\BloodToys.exe\" --tool sample"
+    let plain = win_child_command_line("BloodToys.exe", "colorpicker")
+    assert plain == "BloodToys.exe --tool colorpicker"
+    assert !plain.contains("cmd")
+    assert !plain.contains("--command")
+}
+
+test "fake child process service returns a handle or a failure reason" {
+    provide { FakeToolProcess("") } {
+        let req = tool_child_request_encode(ToolChildRequest { tool_id: "sample", command: "hold" })
+        match ToolProcess.spawn_child("sample", "hold", [], req, false) {
+            .Ok(h) => {
+                assert h.process != 0u64
+                assert h.pid != 0u32
+                assert ToolProcess.poll_exit(h) is .None
+                assert ToolProcess.focus_child(h)
+                ToolProcess.terminate_child(h)
+                ToolProcess.close_child(h)
+            }
+            .Err(_) => assert false,
+        }
+    }
+    provide { FakeToolProcess("exe missing") } {
+        match ToolProcess.spawn_child("sample", "hold", [], "", false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == "exe missing",
+        }
+    }
+}

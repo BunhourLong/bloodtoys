@@ -1,0 +1,343 @@
+namespace bloodtoys
+
+/// Largest request accepted from stdin/pipe (untrusted input, C8).
+pub const TOOL_REQUEST_MAX_BYTES: u64 = 65_536u64
+/// Largest argument count and single argument length accepted on the tool CLI.
+pub const TOOL_CLI_MAX_ARGS: u64 = 64u64
+pub const TOOL_CLI_MAX_ARG_BYTES: u64 = 4_096u64
+
+/// Parsed `BloodToys tool ID VERB [args] [--json]` request.
+@derive(Eq, Show)
+pub struct ToolCliRequest {
+    pub tool_id: str
+    pub verb: str
+    pub args: Vec<str> = []
+    pub json: bool = false
+}
+
+/// Parsed `BloodToys --tool ID [args]` child launch.
+@derive(Eq, Show)
+pub struct ChildToolLaunch {
+    pub id: str
+    pub args: Vec<str> = []
+}
+
+/// Strict parsing failures for tool CLI forms (exit code 2).
+@derive(Copy, Eq, Show)
+pub enum ToolParseError {
+    MissingId
+    MissingCommand
+    UnknownOption
+    DuplicateJson
+    TooManyArgs
+    ArgTooLong
+    BadId
+}
+
+priv fn tool_parse_error_text(e: ToolParseError) -> str {
+    match e {
+        .MissingId => strings_text("cli.tool.parse.missing_id")
+        .MissingCommand => strings_text("cli.tool.parse.missing_command")
+        .UnknownOption => strings_text("cli.tool.parse.unknown_option")
+        .DuplicateJson => strings_text("cli.tool.parse.duplicate_json")
+        .TooManyArgs => strings_text("cli.tool.parse.too_many_args")
+        .ArgTooLong => strings_text("cli.tool.parse.arg_too_long")
+        .BadId => strings_text("cli.tool.parse.bad_id")
+    }
+}
+
+priv fn tool_ident_char_ok(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn tool_cli_ident_ok(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !tool_ident_char_ok(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses tokens after the `tool` selector. Id and verb never start with `-`;
+/// `--json` may appear anywhere after the verb, `--` passes the rest literally.
+priv fn parse_tool_command(args: [str]) -> Result<ToolCliRequest, ToolParseError> {
+    if args.len() == 0u64 || args[0].starts_with("-") {
+        return .Err(.MissingId)
+    }
+    let id = args[0]
+    if !tool_cli_ident_ok(id) {
+        return .Err(.BadId)
+    }
+    if args.len() < 2u64 || args[1].starts_with("-") {
+        return .Err(.MissingCommand)
+    }
+    let verb = args[1]
+    if !tool_cli_ident_ok(verb) {
+        return .Err(.UnknownOption)
+    }
+    let req = ToolCliRequest { tool_id: id.clone(), verb: verb.clone() }
+    let options_done = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if !options_done && a == "--json" {
+            if req.json {
+                return .Err(.DuplicateJson)
+            }
+            req.json = true
+            i += 1u64
+            continue
+        }
+        if !options_done && a == "--" {
+            options_done = true
+            i += 1u64
+            continue
+        }
+        if !options_done && a.starts_with("--") {
+            return .Err(.UnknownOption)
+        }
+        if req.args.len() >= TOOL_CLI_MAX_ARGS {
+            return .Err(.TooManyArgs)
+        }
+        if a.len() > TOOL_CLI_MAX_ARG_BYTES {
+            return .Err(.ArgTooLong)
+        }
+        req.args.push(a.clone())
+        i += 1u64
+    }
+    .Ok(req)
+}
+
+/// Parses tokens after `--tool`. Any extra tokens are direct child arguments.
+priv fn parse_child_tool_launch(args: [str]) -> Result<ChildToolLaunch, ToolParseError> {
+    if args.len() == 0u64 || args[0].starts_with("-") {
+        return .Err(.MissingId)
+    }
+    let id = args[0]
+    if !tool_cli_ident_ok(id) {
+        return .Err(.BadId)
+    }
+    let launch = ChildToolLaunch { id: id.clone() }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if launch.args.len() >= TOOL_CLI_MAX_ARGS {
+            return .Err(.TooManyArgs)
+        }
+        if a.len() > TOOL_CLI_MAX_ARG_BYTES {
+            return .Err(.ArgTooLong)
+        }
+        launch.args.push(a.clone())
+        i += 1u64
+    }
+    .Ok(launch)
+}
+
+/// JSON string escaping (quotes, backslash and ASCII control chars).
+priv fn tool_json_escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20u8 {
+            out.push("\\u00")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2u64)
+        } else {
+            let j = i + 1u64
+            while j < s.len() {
+                let c = s.byte(j)
+                if c == '"' || c == '\\' || c < 0x20u8 {
+                    break
+                }
+                j += 1u64
+            }
+            out.push(s[i..j])
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// One-line JSON printed by `tool ... --json` and for pipe results.
+priv fn tool_cli_result_json(code: ToolResultCode, message: str) -> str {
+    let out = std.text.with_capacity(message.len() + 64u64)
+    out.push("{\"ok\":")
+    out.push(if code is .Ok { "true" } else { "false" })
+    out.push(",\"exit\":")
+    std.text.push_u64(mut out, tool_result_exit_code(code).to_u64())
+    out.push(",\"message\":\"")
+    out.push(tool_json_escape(message))
+    out.push("\"}\n")
+    out
+}
+
+/// Human output for a completed tool command (message or a default status).
+priv fn tool_cli_text_result(code: ToolResultCode, message: str) -> str {
+    let text = message.clone()
+    if text.len() == 0u64 {
+        match code {
+            .Ok => text = strings_text("cli.tool.ok"),
+            .Failed => text = strings_text("cli.tool.failed"),
+            .Usage => text = strings_text("cli.tool.usage"),
+            .ToolOff => text = strings_text("cli.tool.off"),
+        }
+    }
+    "${text}\n"
+}
+
+/// Request sent from the host to `BloodToys.exe --tool ID` over its private pipe.
+@derive(Eq, Show)
+pub struct ToolChildRequest {
+    pub tool_id: str
+    pub command: str
+    pub args: Vec<str> = []
+}
+
+priv fn tool_child_request_encode(req: ToolChildRequest) -> str {
+    let out = std.text.with_capacity(128u64 + req.command.len() + req.tool_id.len())
+    out.push("{\"tool_id\":\"")
+    out.push(tool_json_escape(req.tool_id))
+    out.push("\",\"command\":\"")
+    out.push(tool_json_escape(req.command))
+    out.push("\",\"args\":[")
+    let i: u64 = 0u64
+    while i < req.args.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(tool_json_escape(req.args[i]))
+        out.push("\"")
+        i += 1u64
+    }
+    out.push("]}\n")
+    out
+}
+
+priv fn cmd_json_root_cursor(bytes: [u8]) -> Option<std.json.Cursor> {
+    let out: Option<Option<std.json.Cursor>> = try {
+        let head = std.json.Cursor.new(bytes)
+        let walk = head
+        walk.skip_value()?
+        if walk.at_end() { .Some(.Some(head)) } else { .Some(.None) }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match out {
+        .Some(.Some(c)) => .Some(c),
+        _ => .None,
+    }
+}
+
+/// Decodes and validates a child request from the private pipe (bounded, strict).
+priv fn tool_child_request_decode(text: str) -> Result<ToolChildRequest, str> {
+    if text.len() > TOOL_REQUEST_MAX_BYTES {
+        return .Err("request too large")
+    }
+    let bytes = std.bytes.of_str(text)
+    let root = match cmd_json_root_cursor(bytes.view_of()) {
+        .Some(c) => c,
+        .None => return .Err("malformed JSON"),
+    }
+    let kind_res: Option<std.json.Kind> = try {
+        .Some(root.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match kind_res {
+        .Some(k) => if !(k is .Object) { return .Err("request must be a JSON object") },
+        .None => return .Err("malformed JSON"),
+    }
+    let tid_res: Option<Option<str>> = try {
+        .Some(root.opt_str("tool_id")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let tid = match tid_res {
+        .Some(.Some(s)) => s.clone(),
+        .Some(.None) => return .Err("missing tool_id"),
+        .None => return .Err("malformed tool_id"),
+    }
+    if !tool_cli_ident_ok(tid) {
+        return .Err("invalid tool_id")
+    }
+    let cmd_res: Option<Option<str>> = try {
+        .Some(root.opt_str("command")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let command = match cmd_res {
+        .Some(.Some(s)) => s.clone(),
+        .Some(.None) => return .Err("missing command"),
+        .None => return .Err("malformed command"),
+    }
+    if command.len() == 0u64 || command.len() > 128u64 {
+        return .Err("missing command")
+    }
+    let args: Vec<str> = []
+    let args_res: Option<bool> = try {
+        match root.get_field("args")? {
+            .Some(arr) => {
+                if !(arr.kind()? is .Array) {
+                    .None
+                } else {
+                    let it = arr
+                    let too_many = false
+                    let bad = false
+                    while true {
+                        match it.next_elem()? {
+                            .Some(e) => {
+                                if !(e.kind()? is .Str) {
+                                    bad = true
+                                    break
+                                }
+                                let s = e.as_str()?
+                                if args.len() >= TOOL_CLI_MAX_ARGS {
+                                    too_many = true
+                                    break
+                                }
+                                if s.len() > TOOL_CLI_MAX_ARG_BYTES {
+                                    bad = true
+                                    break
+                                }
+                                args.push(s.clone())
+                            }
+                            .None => break,
+                        }
+                    }
+                    if bad || too_many {
+                        .None
+                    } else {
+                        .Some(true)
+                    }
+                }
+            }
+            .None => .Some(true),
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match args_res {
+        .Some(_) => (),
+        .None => return .Err("args must be an array of strings"),
+    }
+    .Ok(ToolChildRequest { tool_id: tid, command, args })
+}

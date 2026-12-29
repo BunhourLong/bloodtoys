@@ -1,0 +1,319 @@
+namespace bloodtoys
+
+/// One effective tool setting value, canonical text matching the schema.
+@derive(Eq, Show)
+pub struct ToolSettingValue {
+    pub key: str
+    pub value: str
+}
+
+/// One effective tool hotkey; `.None` means the user cleared it (C4).
+@derive(Eq, Show)
+pub struct ToolHotkeyValue {
+    pub id: str
+    pub combo: Option<Combo>
+}
+
+/// Effective per-tool state resolved from `[tools.ID]` and the registry schema.
+@derive(Eq, Show)
+pub struct ToolStateConfig {
+    pub id: str
+    pub enabled: bool = false
+    pub settings: Vec<ToolSettingValue> = []
+    pub hotkeys: Vec<ToolHotkeyValue> = []
+}
+
+priv fn tool_state_find(configs: [ToolStateConfig], id: str) -> Option<ToolStateConfig> {
+    for c in configs {
+        if c.id == id {
+            return .Some(ToolStateConfig {
+                id: c.id.clone(),
+                enabled: c.enabled,
+                settings: c.settings.clone(),
+                hotkeys: c.hotkeys.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn tool_state_setting(configs: [ToolStateConfig], tool_id: str, key: str) -> Option<str> {
+    match tool_state_find(configs, tool_id) {
+        .Some(c) => {
+            for s in c.settings {
+                if s.key == key {
+                    return .Some(s.value.clone())
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn tool_state_hotkey(configs: [ToolStateConfig], tool_id: str, hotkey_id: str) -> Option<Option<Combo>> {
+    match tool_state_find(configs, tool_id) {
+        .Some(c) => {
+            for h in c.hotkeys {
+                if h.id == hotkey_id {
+                    return .Some(h.combo)
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// Default effective configuration for every registry entry: launch on, every
+/// other tool off (D2); schema defaults; registry default hotkeys.
+priv fn tools_config_defaults(entries: [ToolEntry], launch_hotkey: Option<Combo>) -> Vec<ToolStateConfig> {
+    let out: Vec<ToolStateConfig> = Vec.with_capacity<ToolStateConfig>(entries.len())
+    for e in entries {
+        let settings: Vec<ToolSettingValue> = Vec.with_capacity<ToolSettingValue>(e.settings.len())
+        for s in e.settings {
+            settings.push(ToolSettingValue { key: s.key.clone(), value: s.default_value.clone() })
+        }
+        let hotkeys: Vec<ToolHotkeyValue> = Vec.with_capacity<ToolHotkeyValue>(e.default_hotkeys.len())
+        for h in e.default_hotkeys {
+            let combo: Option<Combo> = if e.id == "launch" && h.id == "launch.show" {
+                if launch_hotkey is .Some(_) { launch_hotkey } else { Option.Some(h.combo) }
+            } else {
+                Option.Some(h.combo)
+            }
+            hotkeys.push(ToolHotkeyValue { id: h.id.clone(), combo })
+        }
+        out.push(ToolStateConfig {
+            id: e.id.clone(),
+            enabled: e.default_enabled,
+            settings,
+            hotkeys,
+        })
+    }
+    out
+}
+
+priv fn toolcfg_error(key: str, reason: str) -> ConfigError {
+    ConfigError { key: key.clone(), reason: reason.clone() }
+}
+
+priv fn toolcfg_apply_setting(
+    mut configs: Vec<ToolStateConfig>,
+    tool_index: u64,
+    tool_id: str,
+    schema: ToolSetting,
+    value: toml.Value,
+) -> Result<(), ConfigError> {
+    let path = "tools.${tool_id}.${schema.key}"
+    let canonical = match schema.kind {
+        .Toggle => match value {
+            .Bool { v } => if v { "true" } else { "false" },
+            _ => return .Err(toolcfg_error(path, "expected boolean")),
+        },
+        .Number => match value {
+            .Int { v: n } => {
+                if n < schema.min_value || n > schema.max_value {
+                    return .Err(toolcfg_error(path, "expected integer ${schema.min_value}-${schema.max_value}, found $n"))
+                }
+                let text = std.text.with_capacity(24u64)
+                std.text.push_i64(mut text, n)
+                text
+            }
+            _ => return .Err(toolcfg_error(path, "expected integer")),
+        },
+        .Select => match value {
+            .Str { v: s } => {
+                let found = false
+                for c in schema.choices {
+                    if c == s {
+                        found = true
+                    }
+                }
+                if !found {
+                    return .Err(toolcfg_error(path, "expected one of ${std.text.join(schema.choices, ", ")}"))
+                }
+                s.clone()
+            }
+            _ => return .Err(toolcfg_error(path, "expected string")),
+        },
+        .Text => match value {
+            .Str { v: s } => {
+                if s.len() > 4096u64 {
+                    return .Err(toolcfg_error(path, "must be at most 4096 bytes"))
+                }
+                s.clone()
+            }
+            _ => return .Err(toolcfg_error(path, "expected string")),
+        },
+    }
+    let c = configs[tool_index]
+    let si: u64 = 0u64
+    while si < c.settings.len() {
+        if c.settings[si].key == schema.key {
+            configs[tool_index].settings[si].value = canonical
+            return .Ok(())
+        }
+        si += 1u64
+    }
+    .Ok(())
+}
+
+priv fn toolcfg_apply_hotkeys(
+    mut configs: Vec<ToolStateConfig>,
+    tool_index: u64,
+    tool_id: str,
+    entries: [str],
+    hotkey_table: toml.Value,
+) -> Result<(), ConfigError> {
+    match hotkey_table {
+        .Table { entries: h_entries } => {
+            for he in h_entries {
+                let short = he.key.clone()
+                let full = std.text.with_capacity(tool_id.len() + 1u64 + short.len())
+                full.push(tool_id)
+                full.push(".")
+                full.push(short)
+                // Accept both `picker = "..."` and a quoted full id `"zones.picker" = "..."`.
+                // Unknown hotkey ids are ignored so files from newer versions stay readable.
+                let hid: Option<str> = .None
+                for e in entries {
+                    if e == short || e == full {
+                        hid = .Some(e.clone())
+                    }
+                }
+                let .Some(hid_full) = hid else {
+                    continue
+                }
+                let path = "tools.${tool_id}.hotkeys.${short}"
+                let combo: Option<Combo> = match he.value {
+                    .Str { v: s } => {
+                        if s.len() == 0u64 {
+                            .None
+                        } else {
+                            match parse_combo(s) {
+                                .Ok(c) => .Some(c),
+                                .Err(e) => {
+                                    let reason = combo_error_text(e)
+                                    return .Err(toolcfg_error(path, "invalid hotkey: $reason"))
+                                }
+                            }
+                        }
+                    }
+                    _ => return .Err(toolcfg_error(path, "expected string")),
+                }
+                let c = configs[tool_index]
+                let hi: u64 = 0u64
+                while hi < c.hotkeys.len() {
+                    if c.hotkeys[hi].id == hid_full {
+                        configs[tool_index].hotkeys[hi].combo = combo
+                        break
+                    }
+                    hi += 1u64
+                }
+            }
+        }
+        _ => return .Err(toolcfg_error("tools.${tool_id}.hotkeys", "expected table")),
+    }
+    .Ok(())
+}
+
+/// Resolves effective tool settings from config `source` and the registry.
+/// Only known tool ids, known setting keys and known hotkey ids are interpreted;
+/// unknown keys stay untouched in the source text so saves preserve them (A7).
+/// `launch_hotkey` bridges the schema v1 `[hotkeys] launcher` setting to
+/// `tools.launch.hotkeys.show` unless that table explicitly sets `show`.
+priv fn tools_config_resolve(entries: [ToolEntry], source: Option<str>, launch_hotkey: Option<Combo>) -> Result<Vec<ToolStateConfig>, ConfigError> {
+    let configs = tools_config_defaults(entries, launch_hotkey)
+    let text = match source {
+        .Some(t) => t,
+        .None => return .Ok(configs),
+    }
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => return .Err(toolcfg_error("toml", "line $line, column $col: $msg")),
+    }
+    let tools_value = match doc.get("tools") {
+        .Some(v) => v,
+        .None => return .Ok(configs),
+    }
+    let tool_entries = match tools_value {
+        .Table { entries: list } => list,
+        _ => return .Err(toolcfg_error("tools", "expected table")),
+    }
+    for te in tool_entries {
+        let tid = te.key.clone()
+        // Unknown tools stay in the source for newer versions; ignore here.
+        let found: Option<u64> = .None
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            if entries[ei].id == tid {
+                found = .Some(ei)
+                break
+            }
+            ei += 1u64
+        }
+        let .Some(entry_index) = found else {
+            continue
+        }
+        let entry = entries[entry_index]
+        let table_entries = match te.value {
+            .Table { entries: list } => list,
+            _ => return .Err(toolcfg_error("tools.${tid}", "expected table")),
+        }
+        for row in table_entries {
+            if row.key == "enabled" {
+                match row.value {
+                    .Bool { v } => configs[entry_index].enabled = v,
+                    _ => return .Err(toolcfg_error("tools.${tid}.enabled", "expected boolean")),
+                }
+            } else if row.key == "hotkeys" {
+                let ids: Vec<str> = Vec.with_capacity<str>(entry.default_hotkeys.len())
+                for h in entry.default_hotkeys {
+                    ids.push(h.id.clone())
+                }
+                match toolcfg_apply_hotkeys(mut configs, entry_index, tid, ids.view_of(), row.value) {
+                    .Ok(()) => (),
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                // Find a schema setting with this key; unknown keys stay untouched.
+                let si: u64 = 0u64
+                while si < entry.settings.len() {
+                    if entry.settings[si].key == row.key {
+                        match toolcfg_apply_setting(mut configs, entry_index, tid, entry.settings[si], row.value) {
+                            .Ok(()) => (),
+                            .Err(e) => return .Err(e),
+                        }
+                        break
+                    }
+                    si += 1u64
+                }
+            }
+        }
+    }
+    .Ok(configs)
+}
+
+/// True when two effective tool configurations have the same enabled flag,
+/// settings values and hotkeys (used to skip needless reconfigures).
+priv fn tool_state_config_equal(a: ToolStateConfig, b: ToolStateConfig) -> bool {
+    if a.id != b.id || a.enabled != b.enabled || a.settings.len() != b.settings.len() || a.hotkeys.len() != b.hotkeys.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.settings.len() {
+        if a.settings[i].key != b.settings[i].key || a.settings[i].value != b.settings[i].value {
+            return false
+        }
+        i += 1u64
+    }
+    let h: u64 = 0u64
+    while h < a.hotkeys.len() {
+        if a.hotkeys[h].id != b.hotkeys[h].id || a.hotkeys[h].combo != b.hotkeys[h].combo {
+            return false
+        }
+        h += 1u64
+    }
+    true
+}

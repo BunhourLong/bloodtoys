@@ -202,17 +202,6 @@ test "app usage line lists the config flags" {
     assert u.contains("--print-config")
 }
 
-test "run config carries the loaded hotkey into the panel config" {
-    let .Ok(.Run(show)) = parse_app_args(["--show"], true) else {
-        assert false
-        return
-    }
-    let combo = flags_combo("Ctrl+Alt+K")
-    let rc = show.run_config(combo)
-    assert rc.start_visible && rc.use_hotkey && !rc.exit_on_hide
-    assert rc.hotkey == combo
-}
-
 test "hotkey check with a configured combo prints its canonical label" {
     provide { FakeHotkeys(.Ok), std.sys.Stdio.Capture, std.sys.MemFs } {
         assert run_hotkey_check_with(flags_combo("Ctrl+Alt+K"), .Some("hotkey2.txt")) == 0

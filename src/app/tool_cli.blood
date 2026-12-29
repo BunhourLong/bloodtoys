@@ -1,0 +1,96 @@
+namespace bloodtoys
+
+/// Outcome of one tool CLI invocation. `launch_show` asks the app entry to
+/// start the launcher shown (no running instance owned the pipe).
+@derive(Copy, Eq, Show)
+pub struct ToolCliOutcome {
+    pub exit_code: u8 = 0u8
+    pub launch_show: bool = false
+}
+
+priv fn tcl_done(code: ToolResultCode, message: str, json: bool) -> ToolCliOutcome needs { std.sys.Stdio } {
+    ToolCliOutcome { exit_code: tool_cli_write_result(code, message, json), launch_show: false }
+}
+
+priv fn tool_cli_write_result(code: ToolResultCode, message: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    let text = if json { tool_cli_result_json(code, message) } else { tool_cli_text_result(code, message) }
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    tool_result_exit_code(code)
+}
+
+priv fn tool_cli_emit_parse_error(e: ToolParseError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(tool_parse_error_text(e))
+    std.sys.Stdio.eprintln(strings_text("cli.tool.usage"))
+    2u8
+}
+
+/// Runs `BloodToys tool ID COMMAND [args] [--json]`. If a BloodToys instance
+/// owns the per-user pipe, the request is handed over there and its result is
+/// printed; otherwise it runs locally with the same exit codes (0 ok, 1 failed,
+/// 2 usage, 3 tool off).
+pub fn run_tool_cli(tokens: [str]) -> ToolCliOutcome needs { std.sys.Stdio, std.sys.Env, FsAtomic, ToolPipe } {
+    let req = match parse_tool_command(tokens) {
+        .Ok(r) => r,
+        .Err(e) => return ToolCliOutcome { exit_code: tool_cli_emit_parse_error(e) },
+    }
+    // Hand-over first: a running instance owns the live host state.
+    match ToolPipe.client_request(req, 300u32) {
+        .Some(.Ok(reply)) => return tcl_done(reply.code, reply.message, req.json),
+        .Some(.Err(err)) => {
+            let message = strings_format("lifecycle.failed.command", [StringArg { name: "reason", value: err }])
+            return tcl_done(.Failed, message, req.json)
+        }
+        .None => (),
+    }
+    let path = default_config_path(.None)
+    let load = config_load_file(path)
+    let entries = tool_registry()
+    let configs = match tools_config_resolve(entries.view_of(), load.config.source, .Some(load.config.hotkey)) {
+        .Ok(c) => c,
+        .Err(e) => {
+            let message = strings_format("lifecycle.failed.command", [StringArg { name: "reason", value: config_error_text(e) }])
+            return tcl_done(.Failed, message, req.json)
+        }
+    }
+    let registry_errors = tool_registry_validate(entries.view_of())
+    if registry_errors.len() > 0u64 {
+        let message = strings_format("lifecycle.failed.command", [StringArg { name: "reason", value: registry_error_text(registry_errors[0]) }])
+        return tcl_done(.Failed, message, req.json)
+    }
+    let .Some(entry) = tool_find(entries.view_of(), req.tool_id) else {
+        let message = strings_format("cli.tool.unknown_tool", [StringArg { name: "id", value: req.tool_id.clone() }])
+        return tcl_done(.Usage, message, req.json)
+    }
+    let .Some(_) = tool_find_command(entry, req.verb) else {
+        let message = strings_format("cli.tool.unknown_command", [
+            StringArg { name: "id", value: req.tool_id.clone() },
+            StringArg { name: "verb", value: req.verb.clone() },
+        ])
+        return tcl_done(.Usage, message, req.json)
+    }
+    let enabled = match tool_state_find(configs.view_of(), req.tool_id) {
+        .Some(c) => c.enabled,
+        .None => false,
+    }
+    if !enabled {
+        let message = strings_format("cli.tool.off", [StringArg { name: "id", value: req.tool_id.clone() }])
+        return tcl_done(.ToolOff, message, req.json)
+    }
+    match entry.kind {
+        .Resident => if req.tool_id == "launch" && req.verb == "show" {
+            ToolCliOutcome { exit_code: 0u8, launch_show: true }
+        } else {
+            tcl_done(.Failed, strings_text("lifecycle.failed.unavailable"), req.json)
+        },
+        .Child => {
+            let child_req = ToolChildRequest { tool_id: req.tool_id.clone(), command: req.verb.clone(), args: req.args.clone() }
+            let result = run_child_tool_request(child_req)
+            tcl_done(result.code, result.message, req.json)
+        }
+    }
+}

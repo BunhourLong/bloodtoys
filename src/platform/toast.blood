@@ -1,0 +1,121 @@
+namespace bloodtoys
+
+/// Our own toast overlay presenter (never Windows notification balloons). The
+/// drawing layer is the approved overlay kit (task 27); this contract keeps the
+/// toast service free of Windows notification APIs and testable with fakes.
+pub service ToastOverlay {
+    fn show(id: u64, message: str, kind: ToastKind, duration_ms: u64)
+    fn hide(id: u64)
+}
+
+/// No-op presenter for headless tests and pure scheduling.
+pub layer SilentToastOverlay: ToastOverlay {
+    fn show(id: u64, message: str, kind: ToastKind, duration_ms: u64) {
+        let _ = id
+        let _ = message
+        let _ = kind
+        let _ = duration_ms
+    }
+    fn hide(id: u64) {
+        let _ = id
+    }
+}
+
+/// Diagnostic fallback presenter used until task 27 wires the approved overlay.
+/// It logs the visible text; it never calls the Windows notification API.
+pub layer LogToastOverlay: ToastOverlay needs { std.sys.Env, std.sys.Fs } {
+    fn show(id: u64, message: str, kind: ToastKind, duration_ms: u64) {
+        let _ = id
+        let _ = duration_ms
+        let tag = match kind {
+            .Info => "info",
+            .Warning => "warning",
+            .Error => "error",
+        }
+        log("bloodtoys toast [$tag]: $message")
+    }
+
+    fn hide(id: u64) {
+        let _ = id
+    }
+}
+
+/// True when a foreground window covers its monitor (a full-screen app or game,
+/// E7); 1 px tolerance absorbs Windows' invisible borders.
+priv fn toast_rect_is_fullscreen(
+    win_left: i32, win_top: i32, win_right: i32, win_bottom: i32,
+    mon_left: i32, mon_top: i32, mon_right: i32, mon_bottom: i32,
+) -> bool {
+    win_left <= mon_left + 1i32 && win_top <= mon_top + 1i32
+        && win_right >= mon_right - 1i32 && win_bottom >= mon_bottom - 1i32
+}
+
+/// Shell/desktop classes never count as a full-screen app.
+priv fn toast_shell_class_excluded(class_name: str) -> bool {
+    class_name == "Progman" || class_name == "WorkerW" || class_name == "Shell_TrayWnd" || class_name == "Shell_SecondaryTrayWnd"
+}
+
+/// Foreground full-screen probe (E7). Tests inject `FakeFullscreenProbe`.
+pub service FullscreenProbe {
+    fn active() -> bool
+}
+
+pub layer FakeFullscreenProbe(active: bool): FullscreenProbe {
+    fn active() -> bool { active }
+}
+
+@repr(C) @derive(Copy)
+pub struct WinToastRect {
+    left: i32 = 0i32
+    top: i32 = 0i32
+    right: i32 = 0i32
+    bottom: i32 = 0i32
+}
+
+shareable extern service WinFullscreen {
+    @target(os = "windows")
+    fn GetForegroundWindow() -> u64 = "GetForegroundWindow"
+    @target(os = "windows")
+    fn GetWindowRect(hwnd: u64, mut rect: WinToastRect) -> i32 = "GetWindowRect"
+    @target(os = "windows")
+    fn GetClassNameW(hwnd: u64, mut buf: [u16], max: i32) -> i32 = "GetClassNameW"
+    @target(os = "windows")
+    fn MonitorFromWindow(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    @target(os = "windows")
+    fn GetMonitorInfoW(mon: u64, mut info: WinMonitorInfo) -> i32 = "GetMonitorInfoW"
+}
+
+pub layer LiveFullscreenProbe: FullscreenProbe needs { WinFullscreen } {
+    fn active() -> bool {
+        if !(std.os.target() is .Windows) {
+            return false
+        }
+        let hwnd = WinFullscreen.GetForegroundWindow()
+        if hwnd == 0u64 {
+            return false
+        }
+        let buf = Vec.filled<u16>(64u64, 0u16)
+        let n = WinFullscreen.GetClassNameW(hwnd, mut buf, 64i32)
+        if n > 0i32 {
+            let count = if n.to_u64() < 64u64 { n.to_u64() } else { 64u64 }
+            let class_name = std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..count])
+            if toast_shell_class_excluded(class_name) {
+                return false
+            }
+        }
+        let rect = WinToastRect {}
+        if WinFullscreen.GetWindowRect(hwnd, mut rect) == 0i32 {
+            return false
+        }
+        // MONITOR_DEFAULTTONEAREST = 2
+        let mon = WinFullscreen.MonitorFromWindow(hwnd, 2u32)
+        if mon == 0u64 {
+            return false
+        }
+        let info = WinMonitorInfo {}
+        if WinFullscreen.GetMonitorInfoW(mon, mut info) == 0i32 {
+            return false
+        }
+        toast_rect_is_fullscreen(rect.left, rect.top, rect.right, rect.bottom, info.mon_left, info.mon_top, info.mon_right, info.mon_bottom)
+    }
+}

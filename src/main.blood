@@ -6,9 +6,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     provide { std.Unsafe } {
         provide {
             ui.WindowHost, std.tasks.PoolTasks, LiveHotkeys, WinHotkey, WinMonitors, UiInbox, LiveNotice, WinNotice, LivePerfCounters, WinPerf, LiveFsAtomic,
-            MemoryLive, LiveComOps, Vt, Ole, LiveApartmentRuntime, WinRt, LiveMsgPump, WinMsgLoop, LiveWinRtOps, WinRtSync, WinRtCbSymbols, LiveShellApi, Shell32, WinErrorApi, WinProbe, LiveHandleApi, WinHandles, LiveLastError, LiveErrorText
+            MemoryLive, LiveComOps, Vt, Ole, LiveApartmentRuntime, WinRt, LiveMsgPump, WinMsgLoop, LiveWinRtOps, WinRtSync, WinRtCbSymbols, LiveShellApi, Shell32, WinErrorApi, WinProbe, LiveHandleApi, WinHandles, LiveLastError, LiveErrorText,
+            LiveToolPipe, WinPipeApi, CHeap, LiveToolProcess, WinChildApi, HostResidentTools, LogToastOverlay, LiveFullscreenProbe, WinFullscreen, LiveRestoreJournal, LiveRestoreUndo
         } {
-            if perf_is_invocation(args) {
+            let is_tool_cli = args.len() > 0u64 && (args[0] == "tool" || args[0] == "--tool")
+            if !is_tool_cli && perf_is_invocation(args) {
                 run_bench_cli(args, entry_ns)
             } else {
                 match selftest_cli_override(args) {

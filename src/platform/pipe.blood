@@ -1,0 +1,673 @@
+namespace bloodtoys
+
+/// Wire-protocol limits for the per-user CLI handover pipe (C8).
+pub const PIPE_MAX_BYTES: u64 = 65_536u64
+
+/// Reply sent back over the pipe: result code plus human message.
+@derive(Eq, Show)
+pub struct PipeReply {
+    pub code: ToolResultCode
+    pub message: str = ""
+}
+
+/// Deterministic per-user pipe name. The hash keeps the name short and avoids
+/// leaking the account name; the owner-only ACL is the actual access control.
+priv fn pipe_name_from(user_key: str, session: u32) -> str {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i: u64 = 0u64
+    while i < user_key.len() {
+        h ^= user_key.byte(i).to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+        i += 1u64
+    }
+    let s = std.text.with_capacity(20u64)
+    std.text.push_u64(mut s, session.to_u64())
+    let j: u64 = 0u64
+    while j < s.len() {
+        h ^= s.byte(j).to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+        j += 1u64
+    }
+    let hex = std.text.with_capacity(16u64)
+    std.text.push_hex_u64(mut hex, h, 16u64)
+    "\\\\.\\pipe\\BloodToys-ipc-$hex"
+}
+
+/// Encodes a CLI request as one JSON line for the running instance.
+priv fn pipe_request_encode(req: ToolCliRequest) -> str {
+    let out = std.text.with_capacity(128u64 + req.tool_id.len() + req.verb.len())
+    out.push("{\"tool_id\":\"")
+    out.push(tool_json_escape(req.tool_id))
+    out.push("\",\"command\":\"")
+    out.push(tool_json_escape(req.verb))
+    out.push("\",\"args\":[")
+    let i: u64 = 0u64
+    while i < req.args.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(tool_json_escape(req.args[i]))
+        out.push("\"")
+        i += 1u64
+    }
+    out.push("],\"json\":")
+    out.push(if req.json { "true" } else { "false" })
+    out.push("}\n")
+    out
+}
+
+/// Encodes a reply as the same JSON shape as `tool ... --json`.
+priv fn pipe_reply_encode(reply: PipeReply) -> str {
+    tool_cli_result_json(reply.code, reply.message)
+}
+
+priv fn pipe_json_root_cursor(bytes: [u8]) -> Option<std.json.Cursor> {
+    let out: Option<Option<std.json.Cursor>> = try {
+        let head = std.json.Cursor.new(bytes)
+        let walk = head
+        walk.skip_value()?
+        if walk.at_end() { .Some(.Some(head)) } else { .Some(.None) }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match out {
+        .Some(.Some(c)) => .Some(c),
+        .Some(.None) => .None,
+        .None => .None,
+    }
+}
+
+priv fn pipe_read_strings(root: std.json.Cursor, key: str, max_len: u64) -> Result<Vec<str>, str> fails { std.json.Bad } {
+    let args: Vec<str> = []
+    match root.get_field(key)? {
+        .Some(arr) => {
+            if !(arr.kind()? is .Array) {
+                return .Err("$key must be an array of strings")
+            }
+            let it = arr
+            while true {
+                match it.next_elem()? {
+                    .Some(e) => {
+                        if !(e.kind()? is .Str) {
+                            return .Err("$key must be an array of strings")
+                        }
+                        let s = e.as_str()?
+                        if s.len() > max_len {
+                            return .Err("$key item is too long")
+                        }
+                        if args.len() >= TOOL_CLI_MAX_ARGS {
+                            return .Err("$key has too many items")
+                        }
+                        args.push(s.clone())
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None => (),
+    }
+    .Ok(args)
+}
+
+/// Decodes a request line from the pipe; bounded and strict.
+priv fn pipe_request_decode(text: str) -> Result<ToolCliRequest, str> {
+    if text.len() > PIPE_MAX_BYTES {
+        return .Err("request too large")
+    }
+    let bytes = std.bytes.of_str(text)
+    let root = match pipe_json_root_cursor(bytes.view_of()) {
+        .Some(c) => c,
+        .None => return .Err("malformed request"),
+    }
+    let kind_res: Option<std.json.Kind> = try {
+        .Some(root.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match kind_res {
+        .Some(k) => if !(k is .Object) { return .Err("request must be a JSON object") },
+        .None => return .Err("malformed request"),
+    }
+    let tid_res: Option<Option<str>> = try {
+        .Some(root.opt_str("tool_id")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let tid = match tid_res {
+        .Some(.Some(s)) => s.clone(),
+        .Some(.None) => return .Err("missing tool_id"),
+        .None => return .Err("malformed tool_id"),
+    }
+    if !tool_cli_ident_ok(tid) {
+        return .Err("invalid tool_id")
+    }
+    let cmd_res: Option<Option<str>> = try {
+        .Some(root.opt_str("command")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let command = match cmd_res {
+        .Some(.Some(s)) => s.clone(),
+        .Some(.None) => return .Err("missing command"),
+        .None => return .Err("malformed command"),
+    }
+    if !tool_cli_ident_ok(command) {
+        return .Err("invalid command")
+    }
+    let args_res: Result<Vec<str>, str> = try {
+        pipe_read_strings(root, "args", TOOL_CLI_MAX_ARG_BYTES)?
+    } catch {
+        std.json.Bad { .. } => .Err("malformed request"),
+    }
+    let args = match args_res {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    let json_res: Option<Option<bool>> = try {
+        .Some(root.opt_bool("json")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let json = match json_res {
+        .Some(.Some(b)) => b,
+        .Some(.None) => false,
+        .None => return .Err("malformed json flag"),
+    }
+    .Ok(ToolCliRequest { tool_id: tid, verb: command, args, json })
+}
+
+/// Decodes a reply line (same JSON shape as `tool ... --json`).
+priv fn pipe_reply_decode(text: str) -> Result<PipeReply, str> {
+    if text.len() > PIPE_MAX_BYTES {
+        return .Err("reply too large")
+    }
+    let bytes = std.bytes.of_str(text)
+    let root = match pipe_json_root_cursor(bytes.view_of()) {
+        .Some(c) => c,
+        .None => return .Err("malformed reply"),
+    }
+    let ok_res: Option<Option<bool>> = try {
+        .Some(root.opt_bool("ok")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let ok = match ok_res {
+        .Some(.Some(b)) => b,
+        .Some(.None) => return .Err("missing ok"),
+        .None => return .Err("malformed ok"),
+    }
+    let ex_res: Option<Option<u64>> = try {
+        .Some(root.opt_u64("exit")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let exit_code = match ex_res {
+        .Some(.Some(v)) => v,
+        .Some(.None) => return .Err("missing exit"),
+        .None => return .Err("malformed exit"),
+    }
+    let msg_res: Option<Option<str>> = try {
+        .Some(root.opt_str("message")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let message = match msg_res {
+        .Some(.Some(s)) => s.clone(),
+        .Some(.None) => return .Err("missing message"),
+        .None => return .Err("malformed message"),
+    }
+    let code: ToolResultCode = match exit_code {
+        0u64 => .Ok,
+        1u64 => .Failed,
+        2u64 => .Usage,
+        3u64 => .ToolOff,
+        _ => return .Err("invalid exit code"),
+    }
+    if (code is .Ok) != ok {
+        return .Err("ok and exit disagree")
+    }
+    .Ok(PipeReply { code, message })
+}
+
+// --- Windows named pipe FFI (owner-only ACL) -------------------------------
+
+@repr(C) @derive(Copy)
+pub struct WinSecurityAttributes {
+    n_length: u32 = 24u32
+    _pad0: u32 = 0u32
+    security_descriptor: u64 = 0u64
+    inherit_handle: i32 = 0i32
+    _pad1: u32 = 0u32
+}
+
+@repr(C) @derive(Copy)
+pub struct PipeServer {
+    pub raw: u64 = 0u64
+}
+
+@repr(C) @derive(Copy)
+pub struct PipeConn {
+    pub raw: u64 = 0u64
+}
+
+shareable extern service WinPipeApi {
+    @target(os = "windows")
+    fn CreateNamedPipeW(@ptr pipe_path: [u16], open_mode: u32, pipe_mode: u32, max_instances: u32, out_buffer: u32, in_buffer: u32, default_timeout: u32, sa: WinSecurityAttributes) -> u64 = "CreateNamedPipeW"
+    @target(os = "windows")
+    fn ConnectNamedPipe(h: u64, overlapped: u64) -> i32 = "ConnectNamedPipe"
+    @target(os = "windows")
+    fn DisconnectNamedPipe(h: u64) -> i32 = "DisconnectNamedPipe"
+    @target(os = "windows")
+    fn WaitNamedPipeW(@ptr pipe_path: [u16], timeout: u32) -> i32 = "WaitNamedPipeW"
+    @target(os = "windows")
+    fn CreateFileW(@ptr pipe_path: [u16], access: u32, share: u32, sa: WinSecurityAttributes, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    @target(os = "windows")
+    fn ReadFile(h: u64, @ptr mut buffer: [u8], to_read: u32, mut bytes_read: u32, overlapped: u64) -> i32 = "ReadFile"
+    @target(os = "windows")
+    fn WriteFile(h: u64, @ptr buffer: [u8], to_write: u32, mut bytes_written: u32, overlapped: u64) -> i32 = "WriteFile"
+    @target(os = "windows")
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(@ptr sddl: [u16], revision: u32, mut sd: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    @target(os = "windows")
+    fn LocalFree(mem: u64) -> u64 = "LocalFree"
+    @target(os = "windows")
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+    @target(os = "windows")
+    fn GetLastError() -> u32 = "GetLastError"
+    @target(os = "windows")
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId"
+    @target(os = "windows")
+    fn ProcessIdToSessionId(pid: u32, mut session: u32) -> i32 = "ProcessIdToSessionId"
+    @target(os = "windows")
+    fn GetUserNameW(@ptr mut buffer: [u16], mut size: u32) -> i32 = "GetUserNameW"
+}
+
+/// Windows named-pipe transport for the CLI handover. Tests use `FakeToolPipe`.
+pub shareable service ToolPipe {
+    fn pipe_name() -> str
+    fn client_request(request: ToolCliRequest, timeout_ms: u32) -> Option<Result<PipeReply, str>>
+    fn server_create() -> Result<PipeServer, str>
+    fn server_accept(server: PipeServer) -> Result<PipeConn, str>
+    fn server_read(conn: PipeConn) -> Result<ToolCliRequest, str>
+    fn server_reply(conn: PipeConn, reply: PipeReply) -> Result<(), str>
+    fn close_conn(conn: PipeConn)
+    fn server_close(server: PipeServer)
+    fn server_wake()
+}
+
+priv fn pipe_err(call: str, code: u32) -> str {
+    "${call}: ${describe_win32(code)} ($code)"
+}
+
+priv fn pipe_live_name() -> str needs { WinPipeApi } {
+    if !(std.os.target() is .Windows) {
+        return pipe_name_from("", 0u32)
+    }
+    let buf = Vec.filled<u16>(256u64, 0u16)
+    let size: u32 = 256u32
+    let ok = WinPipeApi.GetUserNameW(mut buf, mut size)
+    let user = if ok != 0i32 {
+        let n = size.to_u64()
+        let limit = if n > 0u64 && n <= 256u64 { n - 1u64 } else { 0u64 }
+        std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..limit])
+    } else {
+        "user"
+    }
+    let pid = WinPipeApi.GetCurrentProcessId()
+    let session: u32 = 0u32
+    if WinPipeApi.ProcessIdToSessionId(pid, mut session) == 0i32 {
+        session = 0u32
+    }
+    pipe_name_from(user, session)
+}
+
+priv fn pipe_wide_nul(text: str) -> Result<Vec<u16>, str> {
+    match Wide.from_str(text) {
+        .Ok(w) => .Ok(w.to_nul_terminated()),
+        .Err(e) => .Err(wide_error_text(e)),
+    }
+}
+
+priv fn pipe_write_all(h: u64, data: [u8]) -> Result<(), str> needs { WinPipeApi } {
+    let off: u64 = 0u64
+    let total = data.len()
+    if total == 0u64 {
+        return .Ok(())
+    }
+    while off < total {
+        let written: u32 = 0u32
+        let chunk = data[off..total]
+        if WinPipeApi.WriteFile(h, chunk, chunk.len().to_u32(), mut written, 0u64) == 0i32 {
+            return .Err(pipe_err("WriteFile", WinPipeApi.GetLastError()))
+        }
+        if written == 0u32 {
+            return .Err("WriteFile wrote 0 bytes")
+        }
+        off += written.to_u64()
+    }
+    .Ok(())
+}
+
+pub layer LiveToolPipe: ToolPipe needs { WinPipeApi } {
+    fn pipe_name() -> str {
+        pipe_live_name()
+    }
+
+    fn client_request(request: ToolCliRequest, timeout_ms: u32) -> Option<Result<PipeReply, str>> {
+        if !(std.os.target() is .Windows) {
+            return .None
+        }
+        let name = pipe_live_name()
+        let units = match pipe_wide_nul(name) {
+            .Ok(u) => u,
+            .Err(e) => return .Some(.Err(e)),
+        }
+        // OPEN_EXISTING = 3, GENERIC_READ|GENERIC_WRITE = 0xC0000000
+        let invalid = 0xFFFFFFFFFFFFFFFFu64
+        let h = WinPipeApi.CreateFileW(units.view_of(), 0xC0000000u32, 0u32, WinSecurityAttributes {}, 3u32, 0u32, 0u64)
+        if h == invalid {
+            let e = WinPipeApi.GetLastError()
+            if e == 231u32 {
+                // ERROR_PIPE_BUSY: wait for up to our timeout once, then retry.
+                // Still busy means an instance exists but is slow: report busy,
+                // never fall back to a second local process.
+                let _ = WinPipeApi.WaitNamedPipeW(units.view_of(), timeout_ms)
+                h = WinPipeApi.CreateFileW(units.view_of(), 0xC0000000u32, 0u32, WinSecurityAttributes {}, 3u32, 0u32, 0u64)
+                if h == invalid {
+                    let e2 = WinPipeApi.GetLastError()
+                    if e2 == 2u32 || e2 == 3u32 {
+                        return .None
+                    }
+                    if e2 == 231u32 {
+                        return .Some(.Err(strings_text("cli.pipe.busy")))
+                    }
+                    return .Some(.Err(pipe_err("CreateFileW", e2)))
+                }
+            } else if e == 2u32 || e == 3u32 {
+                // No running BloodToys instance owns this pipe.
+                return .None
+            } else {
+                return .Some(.Err(pipe_err("CreateFileW", e)))
+            }
+        }
+        let encoded = pipe_request_encode(request)
+        let bytes = std.bytes.of_str(encoded)
+        match pipe_write_all(h, bytes.view_of()) {
+            .Err(e) => {
+                let _ = WinPipeApi.CloseHandle(h)
+                return .Some(.Err(e))
+            }
+            .Ok(()) => (),
+        }
+        let response = Vec.new<u8>()
+        let buf = Vec.filled<u8>(4096u64, 0u8)
+        let done = false
+        let read_error = ""
+        while !done {
+            let n: u32 = 0u32
+            if WinPipeApi.ReadFile(h, mut buf, 4096u32, mut n, 0u64) == 0i32 {
+                read_error = pipe_err("ReadFile", WinPipeApi.GetLastError())
+                break
+            }
+            if n == 0u32 {
+                break
+            }
+            let count = n.to_u64()
+            let i: u64 = 0u64
+            let newline = false
+            while i < count {
+                let b = buf[i]
+                response.push_byte(b)
+                if b == 10u8 {
+                    newline = true
+                }
+                i += 1u64
+            }
+            if newline || response.len() > PIPE_MAX_BYTES {
+                break
+            }
+        }
+        let _ = WinPipeApi.CloseHandle(h)
+        if read_error.len() > 0u64 {
+            return .Some(.Err(read_error))
+        }
+        if response.len() > PIPE_MAX_BYTES {
+            return .Some(.Err("reply too large"))
+        }
+        let text = try {
+            std.text.from_utf8_slice(response.view_of())?
+        } catch {
+            std.Malformed { .. } => return .Some(.Err("reply is not UTF-8")),
+        }
+        .Some(pipe_reply_decode(text))
+    }
+
+    fn server_create() -> Result<PipeServer, str> {
+        if !(std.os.target() is .Windows) {
+            return .Err("named pipes are only available on Windows")
+        }
+        let name = pipe_live_name()
+        let units = match pipe_wide_nul(name) {
+            .Ok(u) => u,
+            .Err(e) => return .Err(e),
+        }
+        // Owner-only DACL: protected, one full-access ACE for the owner (OW).
+        let sddl = match pipe_wide_nul("D:P(A;;GA;;;OW)") {
+            .Ok(u) => u,
+            .Err(e) => return .Err(e),
+        }
+        let sd: u64 = 0u64
+        if WinPipeApi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.view_of(), 1u32, mut sd, 0u64) == 0i32 {
+            return .Err(pipe_err("ConvertStringSecurityDescriptorToSecurityDescriptorW", WinPipeApi.GetLastError()))
+        }
+        let sa = WinSecurityAttributes { security_descriptor: sd }
+        // PIPE_ACCESS_DUPLEX (3) | FILE_FLAG_FIRST_PIPE_INSTANCE (0x80000) so a
+        // squatter cannot own our name first; pipe mode PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|
+        // PIPE_WAIT (0) | PIPE_REJECT_REMOTE_CLIENTS (8) keeps it local-only.
+        let h = WinPipeApi.CreateNamedPipeW(units.view_of(), 0x00080003u32, 8u32, 255u32, 65536u32, 65536u32, 0u32, sa)
+        let _ = WinPipeApi.LocalFree(sd)
+        let invalid = 0xFFFFFFFFFFFFFFFFu64
+        if h == invalid || h == 0u64 {
+            return .Err(pipe_err("CreateNamedPipeW", WinPipeApi.GetLastError()))
+        }
+        .Ok(PipeServer { raw: h })
+    }
+
+    fn server_accept(server: PipeServer) -> Result<PipeConn, str> {
+        if !(std.os.target() is .Windows) {
+            return .Err("named pipes are only available on Windows")
+        }
+        if WinPipeApi.ConnectNamedPipe(server.raw, 0u64) == 0i32 {
+            let e = WinPipeApi.GetLastError()
+            // ERROR_PIPE_CONNECTED (535): client connected before ConnectNamedPipe.
+            if e != 535u32 {
+                return .Err(pipe_err("ConnectNamedPipe", e))
+            }
+        }
+        .Ok(PipeConn { raw: server.raw })
+    }
+
+    fn server_read(conn: PipeConn) -> Result<ToolCliRequest, str> {
+        if !(std.os.target() is .Windows) {
+            return .Err("named pipes are only available on Windows")
+        }
+        let bytes = Vec.new<u8>()
+        let buf = Vec.filled<u8>(4096u64, 0u8)
+        let done = false
+        while !done {
+            let n: u32 = 0u32
+            if WinPipeApi.ReadFile(conn.raw, mut buf, 4096u32, mut n, 0u64) == 0i32 {
+                return .Err(pipe_err("ReadFile", WinPipeApi.GetLastError()))
+            }
+            if n == 0u32 {
+                break
+            }
+            let count = n.to_u64()
+            let i: u64 = 0u64
+            let newline = false
+            while i < count {
+                let b = buf[i]
+                bytes.push_byte(b)
+                if b == 10u8 {
+                    newline = true
+                }
+                i += 1u64
+            }
+            if newline || bytes.len() > PIPE_MAX_BYTES {
+                break
+            }
+        }
+        if bytes.len() > PIPE_MAX_BYTES {
+            return .Err("request too large")
+        }
+        let text = try {
+            std.text.from_utf8_slice(bytes.view_of())?
+        } catch {
+            std.Malformed { .. } => return .Err("request is not UTF-8"),
+        }
+        pipe_request_decode(text)
+    }
+
+    fn server_reply(conn: PipeConn, reply: PipeReply) -> Result<(), str> {
+        if !(std.os.target() is .Windows) {
+            return .Err("named pipes are only available on Windows")
+        }
+        let encoded = pipe_reply_encode(reply)
+        let bytes = std.bytes.of_str(encoded)
+        pipe_write_all(conn.raw, bytes.view_of())
+    }
+
+    fn close_conn(conn: PipeConn) {
+        if std.os.target() is .Windows {
+            let _ = WinPipeApi.DisconnectNamedPipe(conn.raw)
+        }
+    }
+
+    fn server_close(server: PipeServer) {
+        if std.os.target() is .Windows {
+            let _ = WinPipeApi.CloseHandle(server.raw)
+        }
+    }
+
+    fn server_wake() {
+        if !(std.os.target() is .Windows) {
+            return
+        }
+        let name = pipe_live_name()
+        let units = match pipe_wide_nul(name) {
+            .Ok(u) => u,
+            .Err(_) => return,
+        }
+        let invalid = 0xFFFFFFFFFFFFFFFFu64
+        let h = WinPipeApi.CreateFileW(units.view_of(), 0xC0000000u32, 0u32, WinSecurityAttributes {}, 3u32, 0u32, 0u64)
+        if h != invalid && h != 0u64 {
+            let _ = WinPipeApi.CloseHandle(h)
+        }
+    }
+}
+
+/// Test double: scripted client reply (None simulates no running instance).
+pub layer FakeToolPipe(reply: Option<PipeReply>): ToolPipe {
+    fn pipe_name() -> str { "\\\\.\\pipe\\BloodToys-test" }
+
+    fn client_request(request: ToolCliRequest, timeout_ms: u32) -> Option<Result<PipeReply, str>> {
+        let _ = request
+        let _ = timeout_ms
+        match reply {
+            .Some(r) => .Some(.Ok(PipeReply { code: r.code, message: r.message.clone() })),
+            .None => .None,
+        }
+    }
+
+    fn server_create() -> Result<PipeServer, str> { .Err("fake tool pipe has no server") }
+    fn server_accept(server: PipeServer) -> Result<PipeConn, str> {
+        let _ = server
+        .Err("fake tool pipe has no server")
+    }
+    fn server_read(conn: PipeConn) -> Result<ToolCliRequest, str> {
+        let _ = conn
+        .Err("fake tool pipe has no server")
+    }
+    fn server_reply(conn: PipeConn, reply: PipeReply) -> Result<(), str> {
+        let _ = conn
+        let _ = reply
+        .Err("fake tool pipe has no server")
+    }
+    fn close_conn(conn: PipeConn) { let _ = conn }
+    fn server_close(server: PipeServer) { let _ = server }
+    fn server_wake() {}
+}
+
+/// C heap bridge for one-slot thread hand-off of request/reply JSON between the
+/// pipe listener task and the UI loop. Memory is freed by the receiver.
+pub shareable extern service CHeap {
+    fn alloc(size: u64) -> u64 = "malloc"
+    fn release(ptr: u64) = "free"
+}
+
+priv fn bridge_alloc_text(text: str) -> u64 needs { CHeap, Memory } {
+    let n = text.len()
+    if n > PIPE_MAX_BYTES {
+        return 0u64
+    }
+    let words = (n + 3u64) / 4u64
+    let total = 8u64 + words * 4u64
+    let p = CHeap.alloc(total)
+    if p == 0u64 {
+        return 0u64
+    }
+    Memory.write_u64(p, n)
+    let i: u64 = 0u64
+    while i < words {
+        let base = i * 4u64
+        let b0 = if base < n { text.byte(base).to_u32() } else { 0u32 }
+        let b1 = if base + 1u64 < n { text.byte(base + 1u64).to_u32() } else { 0u32 }
+        let b2 = if base + 2u64 < n { text.byte(base + 2u64).to_u32() } else { 0u32 }
+        let b3 = if base + 3u64 < n { text.byte(base + 3u64).to_u32() } else { 0u32 }
+        let word = b0 + b1 * 256u32 + b2 * 65536u32 + b3 * 16777216u32
+        Memory.write_u32(p + 8u64 + base, word)
+        i += 1u64
+    }
+    p
+}
+
+priv fn bridge_take_text(ptr: u64) -> str needs { CHeap, Memory } {
+    if ptr == 0u64 {
+        return ""
+    }
+    let n = Memory.read_u64(ptr)
+    let count = if n > PIPE_MAX_BYTES { 0u64 } else { n }
+    let bytes = Vec.with_capacity<u8>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let word = Memory.read_u32(ptr + 8u64 + i)
+        let b0 = (word % 256u32).to_u8()
+        bytes.push(b0)
+        if i + 1u64 < count {
+            let b1 = ((word / 256u32) % 256u32).to_u8()
+            bytes.push(b1)
+        }
+        if i + 2u64 < count {
+            let b2 = ((word / 65536u32) % 256u32).to_u8()
+            bytes.push(b2)
+        }
+        if i + 3u64 < count {
+            let b3 = (word / 16777216u32).to_u8()
+            bytes.push(b3)
+        }
+        i += 4u64
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => strings_text("cli.child.err.not_utf8"),
+    }
+    CHeap.release(ptr)
+    text
+}
+
+priv fn bridge_free_text(ptr: u64) needs { CHeap } {
+    if ptr != 0u64 {
+        CHeap.release(ptr)
+    }
+}

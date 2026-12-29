@@ -1,0 +1,54 @@
+namespace bloodtoys
+
+fn lt_configs(text: Option<str>) -> Vec<ToolStateConfig> {
+    let entries = tool_registry()
+    match tools_config_resolve(entries.view_of(), text, .None) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            tools_config_defaults(entries.view_of(), .None)
+        }
+    }
+}
+
+test "launch plan reads enabled and hotkey from the registry and tool config" {
+    let entries = tool_registry()
+    let defaults = lt_configs(.None)
+    let p0 = launch_plan(entries.view_of(), defaults.view_of())
+    assert p0.valid
+    assert p0.enabled
+    assert p0.hotkey is .Some(_)
+    let .Some(h0) = p0.hotkey else { return }
+    assert h0 == default_combo()
+
+    let offs = lt_configs(.Some("[tools.launch]\nenabled = false\n"))
+    let p1 = launch_plan(entries.view_of(), offs.view_of())
+    assert p1.valid
+    assert !p1.enabled
+
+    let custom = lt_configs(.Some("[tools.launch.hotkeys]\nshow = \"Ctrl+Alt+L\"\n"))
+    let p2 = launch_plan(entries.view_of(), custom.view_of())
+    assert p2.enabled
+    let want = match parse_combo("Ctrl+Alt+L") { .Ok(c) => c, .Err(_) => default_combo() }
+    let .Some(h2) = p2.hotkey else { assert false; return }
+    assert h2 == want
+
+    let cleared = lt_configs(.Some("[tools.launch.hotkeys]\nshow = \"\"\n"))
+    let p3 = launch_plan(entries.view_of(), cleared.view_of())
+    assert p3.valid
+    assert p3.enabled
+    assert p3.hotkey is .None
+}
+
+test "launch plan rejects an invalid registry at startup" {
+    let entries = tool_registry()
+    entries[0].default_enabled = false
+    let p = launch_plan(entries.view_of(), tools_config_defaults(entries.view_of(), .None).view_of())
+    assert !p.valid
+    assert p.error.contains("launch")
+    let entries2 = tool_registry()
+    entries2[1].id = "Bad Id!"
+    let p2 = launch_plan(entries2.view_of(), tools_config_defaults(entries2.view_of(), .None).view_of())
+    assert !p2.valid
+    assert p2.error.contains("Bad Id!")
+}

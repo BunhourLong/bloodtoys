@@ -1,0 +1,373 @@
+namespace bloodtoys
+
+/// One visible string. Plain entries fill `text`; plural entries fill `one` and
+/// `other` and are rendered with `strings_plural`. `{name}` placeholders are
+/// filled by `strings_format` / `strings_plural`.
+@derive(Eq, Show)
+pub struct StringEntry {
+    pub key: str
+    pub text: str = ""
+    pub one: str = ""
+    pub other: str = ""
+}
+
+priv fn StringEntry.is_plural(e: StringEntry) -> bool { e.one.len() > 0u64 || e.other.len() > 0u64 }
+
+/// A named value for `{name}` placeholders.
+@derive(Eq, Show)
+pub struct StringArg {
+    pub name: str
+    pub value: str
+}
+
+/// The English string table (v1 ships English; task 80 adds more languages).
+pub const EN_STRING_COUNT: u64 = 274
+pub const EN_STRINGS: [StringEntry; 274] = [
+    StringEntry { key: "group.launch", text: "Launch" },
+    StringEntry { key: "group.windows", text: "Windows" },
+    StringEntry { key: "group.mouse", text: "Mouse" },
+    StringEntry { key: "group.keyboard", text: "Keyboard" },
+    StringEntry { key: "group.screen", text: "Screen" },
+    StringEntry { key: "group.clipboard", text: "Clipboard" },
+    StringEntry { key: "group.files", text: "Files" },
+    StringEntry { key: "group.system", text: "System" },
+    StringEntry { key: "group.sharing", text: "Sharing" },
+    StringEntry { key: "tool.launch.name", text: "Launch" },
+    StringEntry { key: "tool.launch.desc", text: "Apps, files, math and commands from one Alt + Space panel." },
+    StringEntry { key: "tool.launch.command.show", text: "show launcher" },
+    StringEntry { key: "tool.launch.setting.results", text: "Result count" },
+    StringEntry { key: "tool.launch.setting.clear", text: "Clear the query when opened" },
+    StringEntry { key: "tool.launch.setting.recent", text: "Show recent apps when empty" },
+    StringEntry { key: "tool.zones.name", text: "Zones" },
+    StringEntry { key: "tool.zones.desc", text: "Snap windows into saved layouts by drag or hotkey." },
+    StringEntry { key: "tool.zones.command.layout", text: "open layout picker" },
+    StringEntry { key: "tool.zones.command.relayout", text: "apply last layout" },
+    StringEntry { key: "tool.zones.setting.outerGap", text: "Outer gap" },
+    StringEntry { key: "tool.zones.setting.innerGap", text: "Inner gap" },
+    StringEntry { key: "tool.zones.setting.showNumbers", text: "Show zone numbers while dragging" },
+    StringEntry { key: "tool.zones.setting.wrap", text: "Wrap across monitors" },
+    StringEntry { key: "tool.autotile.name", text: "Auto-tiling" },
+    StringEntry { key: "tool.autotile.desc", text: "Tile new windows automatically as you open them." },
+    StringEntry { key: "tool.autotile.command.arrange", text: "tile the next window" },
+    StringEntry { key: "tool.autotile.setting.layout", text: "Tile layout" },
+    StringEntry { key: "tool.autotile.setting.gap", text: "Gap between windows" },
+    StringEntry { key: "tool.autotile.setting.newOnly", text: "Only tile new windows" },
+    StringEntry { key: "tool.grab.name", text: "Grab & Move" },
+    StringEntry { key: "tool.grab.desc", text: "Move and resize a window from anywhere inside it." },
+    StringEntry { key: "tool.grab.command.grab", text: "grab a window" },
+    StringEntry { key: "tool.grab.setting.magnetic", text: "Magnetic edges" },
+    StringEntry { key: "tool.grab.setting.resize", text: "Resize from any edge" },
+    StringEntry { key: "tool.topmost.name", text: "Always On Top" },
+    StringEntry { key: "tool.topmost.desc", text: "Pin a window above others, with a border or dimmer." },
+    StringEntry { key: "tool.topmost.command.pin", text: "pin the focused window" },
+    StringEntry { key: "tool.topmost.setting.border", text: "Focus border" },
+    StringEntry { key: "tool.topmost.setting.dim", text: "Dim inactive windows" },
+    StringEntry { key: "tool.hopper.name", text: "Window Hopper" },
+    StringEntry { key: "tool.hopper.desc", text: "Switch, move and park windows across virtual desktops." },
+    StringEntry { key: "tool.hopper.command.switch", text: "open window switcher" },
+    StringEntry { key: "tool.hopper.setting.minimized", text: "Include minimized windows" },
+    StringEntry { key: "tool.hopper.setting.thumbs", text: "Show window previews" },
+    StringEntry { key: "tool.hopper.setting.desks", text: "Allow moving across desktops" },
+    StringEntry { key: "tool.workspaces.name", text: "Workspaces" },
+    StringEntry { key: "tool.workspaces.desc", text: "Open a whole set of apps where they belong." },
+    StringEntry { key: "tool.workspaces.command.open", text: "open a workspace" },
+    StringEntry { key: "tool.workspaces.setting.restore", text: "Restore window positions" },
+    StringEntry { key: "tool.workspaces.setting.delay", text: "Launch delay" },
+    StringEntry { key: "tool.findmouse.name", text: "Find My Mouse" },
+    StringEntry { key: "tool.findmouse.desc", text: "Spot the pointer instantly with a spotlight." },
+    StringEntry { key: "tool.findmouse.command.spot", text: "spot the pointer" },
+    StringEntry { key: "tool.findmouse.setting.size", text: "Spotlight size" },
+    StringEntry { key: "tool.findmouse.setting.dim", text: "Dim the rest" },
+    StringEntry { key: "tool.highlighter.name", text: "Mouse Highlighter" },
+    StringEntry { key: "tool.highlighter.desc", text: "Show clicks and drags on screen for demos." },
+    StringEntry { key: "tool.highlighter.command.highlight", text: "toggle click highlighting" },
+    StringEntry { key: "tool.highlighter.setting.color", text: "Click color" },
+    StringEntry { key: "tool.highlighter.setting.fade", text: "Fade after" },
+    StringEntry { key: "tool.mousemove.name", text: "Mouse Movement" },
+    StringEntry { key: "tool.mousemove.desc", text: "Jump across screens, wrap edges, lock a button or use hot corners." },
+    StringEntry { key: "tool.mousemove.command.jump", text: "jump to a screen edge" },
+    StringEntry { key: "tool.mousemove.setting.wrap", text: "Wrap at screen edges" },
+    StringEntry { key: "tool.mousemove.setting.jump", text: "Jump distance" },
+    StringEntry { key: "tool.mousemove.setting.hide", text: "Hide pointer while typing" },
+    StringEntry { key: "tool.keys.name", text: "Keys" },
+    StringEntry { key: "tool.keys.desc", text: "Remap keys and shortcuts, globally or in one app." },
+    StringEntry { key: "tool.keys.command.pause", text: "pause or resume remapping" },
+    StringEntry { key: "tool.keys.setting.elevated", text: "Remap in elevated apps" },
+    StringEntry { key: "tool.keys.setting.pause", text: "Pause when a game is focused" },
+    StringEntry { key: "tool.accent.name", text: "Quick Accent" },
+    StringEntry { key: "tool.accent.desc", text: "Type accents and symbols by holding a letter." },
+    StringEntry { key: "tool.accent.command.type", text: "type an accent" },
+    StringEntry { key: "tool.accent.setting.hold", text: "Hold time" },
+    StringEntry { key: "tool.accent.setting.layout", text: "Keyboard layout" },
+    StringEntry { key: "tool.snippets.name", text: "Text Snippets" },
+    StringEntry { key: "tool.snippets.desc", text: "Expand short words into text anywhere." },
+    StringEntry { key: "tool.snippets.command.expand", text: "expand a snippet" },
+    StringEntry { key: "tool.snippets.setting.space", text: "Expand on Space or Enter" },
+    StringEntry { key: "tool.snippets.setting.case", text: "Match case" },
+    StringEntry { key: "tool.guide.name", text: "Shortcut Guide" },
+    StringEntry { key: "tool.guide.desc", text: "Show the shortcuts that work in the app in front." },
+    StringEntry { key: "tool.guide.command.guide", text: "show shortcut guide" },
+    StringEntry { key: "tool.guide.setting.mode", text: "Open with" },
+    StringEntry { key: "tool.guide.setting.opacity", text: "Overlay opacity" },
+    StringEntry { key: "tool.colorpicker.name", text: "Color Picker" },
+    StringEntry { key: "tool.colorpicker.desc", text: "Pick a color, check contrast and keep palettes." },
+    StringEntry { key: "tool.colorpicker.command.pick", text: "pick a colour" },
+    StringEntry { key: "tool.colorpicker.setting.format", text: "Copy as" },
+    StringEntry { key: "tool.colorpicker.setting.average", text: "Average area" },
+    StringEntry { key: "tool.colorpicker.setting.copy", text: "Copy the color on click" },
+    StringEntry { key: "tool.ruler.name", text: "Screen Ruler" },
+    StringEntry { key: "tool.ruler.desc", text: "Measure anything on screen in pixels or percent." },
+    StringEntry { key: "tool.ruler.command.measure", text: "measure the screen" },
+    StringEntry { key: "tool.ruler.setting.unit", text: "Unit" },
+    StringEntry { key: "tool.ruler.setting.freeze", text: "Measure a frozen frame" },
+    StringEntry { key: "tool.textextract.name", text: "Text Extractor" },
+    StringEntry { key: "tool.textextract.desc", text: "Copy text and QR codes from anywhere on screen." },
+    StringEntry { key: "tool.textextract.command.extract", text: "extract text from screen" },
+    StringEntry { key: "tool.textextract.setting.language", text: "Recognise" },
+    StringEntry { key: "tool.textextract.setting.qr", text: "Read QR codes" },
+    StringEntry { key: "tool.zoomdraw.name", text: "Zoom & Draw" },
+    StringEntry { key: "tool.zoomdraw.desc", text: "Zoom in, draw and keep a room on time while presenting." },
+    StringEntry { key: "tool.zoomdraw.command.zoom", text: "start zoom and draw" },
+    StringEntry { key: "tool.zoomdraw.setting.step", text: "Zoom step" },
+    StringEntry { key: "tool.zoomdraw.setting.color", text: "Pen color" },
+    StringEntry { key: "tool.screenshots.name", text: "Screenshots" },
+    StringEntry { key: "tool.screenshots.desc", text: "Capture a region, window or long page, then mark it up." },
+    StringEntry { key: "tool.screenshots.command.capture", text: "capture a region" },
+    StringEntry { key: "tool.screenshots.setting.editor", text: "Open the editor after capture" },
+    StringEntry { key: "tool.screenshots.setting.ask", text: "Ask where to save" },
+    StringEntry { key: "tool.screenshots.setting.copy", text: "Copy to clipboard" },
+    StringEntry { key: "tool.recorder.name", text: "Screen Recorder" },
+    StringEntry { key: "tool.recorder.desc", text: "Record MP4 or GIF with a countdown and pill toolbar." },
+    StringEntry { key: "tool.recorder.command.record", text: "start or stop recording" },
+    StringEntry { key: "tool.recorder.setting.format", text: "Format" },
+    StringEntry { key: "tool.recorder.setting.fps", text: "Frame rate" },
+    StringEntry { key: "tool.recorder.setting.mic", text: "Microphone" },
+    StringEntry { key: "tool.recorder.setting.countdown", text: "Countdown" },
+    StringEntry { key: "tool.clippy.name", text: "Clipboard History" },
+    StringEntry { key: "tool.clippy.desc", text: "Find anything you copied, pin favourites and skip secrets." },
+    StringEntry { key: "tool.clippy.command.history", text: "open clipboard history" },
+    StringEntry { key: "tool.clippy.setting.size", text: "Entries to keep" },
+    StringEntry { key: "tool.clippy.setting.skip", text: "Skip password managers" },
+    StringEntry { key: "tool.clippy.setting.images", text: "Keep images" },
+    StringEntry { key: "tool.advpaste.name", text: "Advanced Paste" },
+    StringEntry { key: "tool.advpaste.desc", text: "Paste as plain text, Markdown, JSON or files." },
+    StringEntry { key: "tool.advpaste.command.paste", text: "paste as another format" },
+    StringEntry { key: "tool.advpaste.setting.format", text: "Default format" },
+    StringEntry { key: "tool.advpaste.setting.keep", text: "Keep the clipboard after paste" },
+    StringEntry { key: "tool.aipaste.name", text: "AI Paste" },
+    StringEntry { key: "tool.aipaste.desc", text: "Rewrite or explain text with a local model first." },
+    StringEntry { key: "tool.aipaste.command.rewrite", text: "rewrite clipboard text" },
+    StringEntry { key: "tool.aipaste.setting.endpoint", text: "Model endpoint" },
+    StringEntry { key: "tool.aipaste.setting.only", text: "Send only the selected text" },
+    StringEntry { key: "tool.peek.name", text: "Peek" },
+    StringEntry { key: "tool.peek.desc", text: "Preview files instantly without opening an app." },
+    StringEntry { key: "tool.peek.command.preview", text: "preview the selected file" },
+    StringEntry { key: "tool.peek.setting.cloud", text: "Cloud-only files" },
+    StringEntry { key: "tool.peek.setting.size", text: "Preview size" },
+    StringEntry { key: "tool.explorerprev.name", text: "Explorer Preview" },
+    StringEntry { key: "tool.explorerprev.desc", text: "Preview and thumbnail files inside File Explorer." },
+    StringEntry { key: "tool.explorerprev.command.thumbnails", text: "toggle Explorer thumbnails" },
+    StringEntry { key: "tool.explorerprev.setting.space", text: "Preview with Space" },
+    StringEntry { key: "tool.explorerprev.setting.hex", text: "Show hex for unknown files" },
+    StringEntry { key: "tool.rename.name", text: "Power Rename" },
+    StringEntry { key: "tool.rename.desc", text: "Bulk rename with a live preview and full undo." },
+    StringEntry { key: "tool.rename.command.rename", text: "rename selected files" },
+    StringEntry { key: "tool.rename.setting.ext", text: "Keep file extensions" },
+    StringEntry { key: "tool.rename.setting.journal", text: "Keep undo journal" },
+    StringEntry { key: "tool.imagetools.name", text: "Image Tools" },
+    StringEntry { key: "tool.imagetools.desc", text: "Resize, convert and shrink images to a target size." },
+    StringEntry { key: "tool.imagetools.command.resize", text: "resize selected images" },
+    StringEntry { key: "tool.imagetools.setting.format", text: "Output format" },
+    StringEntry { key: "tool.imagetools.setting.width", text: "Max width" },
+    StringEntry { key: "tool.locksmith.name", text: "File Locksmith" },
+    StringEntry { key: "tool.locksmith.desc", text: "See which process is holding a file open." },
+    StringEntry { key: "tool.locksmith.command.locks", text: "find what locks a file" },
+    StringEntry { key: "tool.locksmith.setting.services", text: "Include services" },
+    StringEntry { key: "tool.locksmith.setting.copy", text: "Copy the process path" },
+    StringEntry { key: "tool.fileactions.name", text: "File Actions" },
+    StringEntry { key: "tool.fileactions.desc", text: "New from template, checksums, links and more." },
+    StringEntry { key: "tool.fileactions.command.checksum", text: "checksum the selected file" },
+    StringEntry { key: "tool.fileactions.setting.hash", text: "Checksum" },
+    StringEntry { key: "tool.disktools.name", text: "Disk Tools" },
+    StringEntry { key: "tool.disktools.desc", text: "Folder sizes and duplicate files without the wait." },
+    StringEntry { key: "tool.disktools.command.sizes", text: "map folder sizes" },
+    StringEntry { key: "tool.disktools.setting.min", text: "Smallest duplicate to report" },
+    StringEntry { key: "tool.disktools.setting.junctions", text: "Skip junctions and symlinks" },
+    StringEntry { key: "tool.awake.name", text: "Awake & Theme" },
+    StringEntry { key: "tool.awake.desc", text: "Keep the PC awake and switch light or dark on schedule." },
+    StringEntry { key: "tool.awake.command.awake", text: "keep the PC awake" },
+    StringEntry { key: "tool.awake.setting.keep", text: "Keep awake" },
+    StringEntry { key: "tool.awake.setting.theme", text: "Theme schedule" },
+    StringEntry { key: "tool.display.name", text: "Display Control" },
+    StringEntry { key: "tool.display.desc", text: "Brightness and settings for every monitor." },
+    StringEntry { key: "tool.display.command.brightness", text: "adjust monitor brightness" },
+    StringEntry { key: "tool.display.setting.brightness", text: "Brightness" },
+    StringEntry { key: "tool.display.setting.night", text: "Night light" },
+    StringEntry { key: "tool.audio.name", text: "Audio Controls" },
+    StringEntry { key: "tool.audio.desc", text: "Volume, mute and microphone from anywhere." },
+    StringEntry { key: "tool.audio.command.mute", text: "toggle output mute" },
+    StringEntry { key: "tool.audio.setting.step", text: "Volume step" },
+    StringEntry { key: "tool.audio.setting.mic", text: "Mute microphone by default" },
+    StringEntry { key: "tool.cmdnf.name", text: "Command Not Found" },
+    StringEntry { key: "tool.cmdnf.desc", text: "Suggest the missing tool when a terminal command fails." },
+    StringEntry { key: "tool.cmdnf.command.diagnose", text: "suggest a missing command's tool" },
+    StringEntry { key: "tool.cmdnf.setting.winget", text: "Suggest WinGet installs" },
+    StringEntry { key: "tool.hosts.name", text: "Hosts Editor" },
+    StringEntry { key: "tool.hosts.desc", text: "Edit the hosts file with a diff before every save." },
+    StringEntry { key: "tool.hosts.command.hosts", text: "edit the hosts file" },
+    StringEntry { key: "tool.hosts.setting.backup", text: "Keep a backup before saving" },
+    StringEntry { key: "tool.hosts.setting.diff", text: "Show a diff before saving" },
+    StringEntry { key: "tool.env.name", text: "Environment Editor" },
+    StringEntry { key: "tool.env.desc", text: "Edit user and system variables with profiles." },
+    StringEntry { key: "tool.env.command.env", text: "edit environment variables" },
+    StringEntry { key: "tool.env.setting.user", text: "Edit user variables by default" },
+    StringEntry { key: "tool.env.setting.restart", text: "Offer to restart Explorer" },
+    StringEntry { key: "tool.registry.name", text: "Registry Preview" },
+    StringEntry { key: "tool.registry.desc", text: "View .reg files safely and import with a diff." },
+    StringEntry { key: "tool.registry.command.reg", text: "preview a registry file" },
+    StringEntry { key: "tool.registry.setting.diff", text: "Show a diff before importing" },
+    StringEntry { key: "tool.registry.setting.backup", text: "Back up keys before importing" },
+    StringEntry { key: "tool.perfdock.name", text: "Performance Dock" },
+    StringEntry { key: "tool.perfdock.desc", text: "A light monitor for CPU, memory, disk and network." },
+    StringEntry { key: "tool.perfdock.command.perf", text: "toggle performance dock" },
+    StringEntry { key: "tool.perfdock.setting.opacity", text: "Opacity" },
+    StringEntry { key: "tool.perfdock.setting.top", text: "Always on top" },
+    StringEntry { key: "tool.perfdock.setting.rate", text: "Refresh" },
+    StringEntry { key: "tool.extensions.name", text: "Extensions" },
+    StringEntry { key: "tool.extensions.desc", text: "Run small scripts in a sandbox when you ask." },
+    StringEntry { key: "tool.extensions.command.extensions", text: "open extensions" },
+    StringEntry { key: "tool.extensions.setting.sandbox", text: "Run in a sandbox" },
+    StringEntry { key: "tool.extensions.setting.network", text: "Allow network by default" },
+    StringEntry { key: "tool.sharedpcs.name", text: "Shared PCs" },
+    StringEntry { key: "tool.sharedpcs.desc", text: "Use one mouse, keyboard and clipboard across your PCs." },
+    StringEntry { key: "tool.sharedpcs.command.pair", text: "pair a shared PC" },
+    StringEntry { key: "tool.sharedpcs.setting.port", text: "Port" },
+    StringEntry { key: "tool.sharedpcs.setting.clip", text: "Share clipboard" },
+    StringEntry { key: "tool.sharedpcs.setting.lock", text: "Lock when the cursor leaves" },
+    StringEntry { key: "tool.sample.name", text: "Tool Host Sample" },
+    StringEntry { key: "tool.sample.desc", text: "Checks that a child tool starts, reports and stops correctly." },
+    StringEntry { key: "tool.sample.command.echo", text: "echo a request" },
+    StringEntry { key: "tool.sample.command.hold", text: "hold open until stopped" },
+    StringEntry { key: "tool.sample.setting.linger", text: "Linger time" },
+    StringEntry { key: "lifecycle.failed.start", text: "failed to start: {reason}" },
+    StringEntry { key: "lifecycle.failed.crashes", text: "stopped after {count} crashes in {seconds} s" },
+    StringEntry { key: "lifecycle.failed.command", text: "failed: {reason}" },
+    StringEntry { key: "lifecycle.failed.unavailable", text: "not available yet" },
+    StringEntry { key: "lifecycle.running.already", text: "already running" },
+    StringEntry { key: "lifecycle.crash.restart", text: "crashed (exit {code}); restart {count} of {limit}" },
+    StringEntry { key: "toast.tool_failed", text: "{tool} failed: {reason}" },
+    StringEntry { key: "toast.tool_stopped", text: "{tool} stopped after {count} crashes in {seconds} s" },
+    StringEntry { key: "toast.restore_replayed", one: "Restored 1 change for {tool}", other: "Restored {count} changes for {tool}" },
+    StringEntry { key: "cli.tool.usage", text: "usage: BloodToys tool ID COMMAND [--json]" },
+    StringEntry { key: "cli.tool.unknown_tool", text: "unknown tool: {id}" },
+    StringEntry { key: "cli.tool.unknown_command", text: "unknown command for {id}: {verb}" },
+    StringEntry { key: "cli.tool.off", text: "tool is off: {id}" },
+    StringEntry { key: "cli.tool.ok", text: "ok" },
+    StringEntry { key: "cli.tool.failed", text: "failed" },
+    StringEntry { key: "cli.child.usage", text: "usage: BloodToys --tool ID" },
+    StringEntry { key: "cli.child.unknown_request", text: "invalid child tool request: {reason}" },
+    StringEntry { key: "pipecode.duplicate_tool", text: "duplicate tool id: {id}" },
+    StringEntry { key: "pipecode.bad_id", text: "invalid tool id: {id}" },
+    StringEntry { key: "pipecode.duplicate_command", text: "duplicate CLI verb: {verb}" },
+    StringEntry { key: "pipecode.bad_command", text: "invalid CLI verb: {verb}" },
+    StringEntry { key: "pipecode.bad_hotkey", text: "invalid default hotkey for {id}: {reason}" },
+    StringEntry { key: "pipecode.duplicate_hotkey", text: "duplicate default hotkey: {combo}" },
+    StringEntry { key: "pipecode.missing_string", text: "missing string key: {key}" },
+    StringEntry { key: "pipecode.bad_setting", text: "invalid setting {setting} for {id}: {reason}" },
+    StringEntry { key: "pipecode.bad_launch", text: "launch must be the first entry, resident and on by default" },
+    StringEntry { key: "restore.replayed_failed", text: "could not undo {tool} change {change}: {reason}" },
+    StringEntry { key: "lifecycle.child_exit", text: "tool {tool} exited with code {code}" },
+    StringEntry { key: "lifecycle.child_crash", text: "tool {tool} crashed with code {code}" },
+    StringEntry { key: "lifecycle.failed.reconfigure", text: "failed to apply settings: {reason}" },
+    StringEntry { key: "lifecycle.failed.spawn", text: "failed to start: {reason}" },
+    StringEntry { key: "restore.undo_unavailable", text: "no undo handler for {tool}" },
+    StringEntry { key: "cli.tool.parse.missing_id", text: "missing tool id" },
+    StringEntry { key: "cli.tool.parse.missing_command", text: "missing command" },
+    StringEntry { key: "cli.tool.parse.unknown_option", text: "unknown option" },
+    StringEntry { key: "cli.tool.parse.duplicate_json", text: "duplicate --json" },
+    StringEntry { key: "cli.tool.parse.too_many_args", text: "too many arguments" },
+    StringEntry { key: "cli.tool.parse.arg_too_long", text: "argument is too long" },
+    StringEntry { key: "cli.tool.parse.bad_id", text: "invalid tool id" },
+    StringEntry { key: "cli.child.err.request_too_large", text: "request too large" },
+    StringEntry { key: "cli.child.err.not_utf8", text: "request is not UTF-8" },
+    StringEntry { key: "cli.child.err.empty_stdin", text: "empty stdin" },
+    StringEntry { key: "cli.child.err.id_mismatch", text: "tool id does not match --tool" },
+    StringEntry { key: "cli.child.err.read_failed", text: "cannot read request: {reason}" },
+    StringEntry { key: "cli.child.holding", text: "holding" },
+    StringEntry { key: "lifecycle.child_exit_code", text: "exit code {code}" },
+    StringEntry { key: "cli.pipe.busy", text: "running instance did not accept the request in time" },
+    StringEntry { key: "cli.pipe.timeout", text: "request timed out" },
+]
+
+/// Looks up one entry by key.
+priv fn strings_lookup(key: str) -> Option<StringEntry> {
+    let i: u64 = 0u64
+    while i < EN_STRING_COUNT {
+        let e = EN_STRINGS[i]
+        if e.key == key {
+            return .Some(StringEntry { key: e.key.clone(), text: e.text.clone(), one: e.one.clone(), other: e.other.clone() })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn strings_has(key: str) -> bool {
+    let i: u64 = 0u64
+    while i < EN_STRING_COUNT {
+        if EN_STRINGS[i].key == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Replaces every `{name}` placeholder with `arg.value`. Unknown placeholders are
+/// left visible so a validation failure shows up instead of vanishing.
+priv fn strings_render_text(template: str, args: [StringArg]) -> str {
+    let out = template.clone()
+    for a in args {
+        let needle = std.text.with_capacity(a.name.len() + 2u64)
+        needle.push("{")
+        needle.push(a.name)
+        needle.push("}")
+        out = std.text.replace(out, needle, a.value)
+    }
+    out
+}
+
+/// Visible text for `key`; a missing key returns the key itself so it is visible.
+priv fn strings_text(key: str) -> str {
+    match strings_lookup(key) {
+        .Some(e) => e.text.clone(),
+        .None => key.clone(),
+    }
+}
+
+/// Formatted visible text for a plain string key.
+priv fn strings_format(key: str, args: [StringArg]) -> str {
+    strings_render_text(strings_text(key), args)
+}
+
+/// Formatted visible text for a plural key; `count` picks one/other and fills `{count}`.
+priv fn strings_plural(key: str, count: u64, args: [StringArg]) -> str {
+    let count_arg = Vec.with_capacity<StringArg>(args.len() + 1u64)
+    let count_text = std.text.with_capacity(20u64)
+    std.text.push_u64(mut count_text, count)
+    count_arg.push(StringArg { name: "count", value: count_text })
+    for a in args {
+        count_arg.push(StringArg { name: a.name.clone(), value: a.value.clone() })
+    }
+    match strings_lookup(key) {
+        .Some(e) => {
+            if e.is_plural() {
+                let template = if count == 1u64 { e.one } else { e.other }
+                strings_render_text(template, count_arg.view_of())
+            } else {
+                strings_render_text(e.text, count_arg.view_of())
+            }
+        }
+        .None => key.clone(),
+    }
+}

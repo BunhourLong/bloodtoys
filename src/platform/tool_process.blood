@@ -1,0 +1,622 @@
+namespace bloodtoys
+
+/// Handle pair for one spawned child tool process (`BloodToys.exe --tool ID`).
+@derive(Copy, Eq, Show)
+pub struct ToolChildHandle {
+    pub process: u64 = 0u64
+    pub job: u64 = 0u64
+    pub pid: u32 = 0u32
+    /// Parent read end of the child's combined stdout/stderr capture pipe (0 on fakes).
+    pub stdout: u64 = 0u64
+}
+
+/// Live process APIs behind `ToolProcess` (Windows only).
+pub shareable extern service WinChildApi {
+    @target(os = "windows")
+    fn CreateProcessW(
+        @ptr app: [u16],
+        @ptr mut cmdline: [u16],
+        process_attrs: u64,
+        thread_attrs: u64,
+        inherit_handles: i32,
+        flags: u32,
+        env: u64,
+        cwd: u64,
+        mut startup: WinChildStartup,
+        mut info: WinChildProcessInfo,
+    ) -> i32 = "CreateProcessW"
+    @target(os = "windows")
+    fn CreatePipe(mut read_pipe: u64, mut write_pipe: u64, sa: WinSecurityAttributes, size: u32) -> i32 = "CreatePipe"
+    @target(os = "windows")
+    fn SetHandleInformation(h: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation"
+    @target(os = "windows")
+    fn ResumeThread(thread: u64) -> u32 = "ResumeThread"
+    @target(os = "windows")
+    fn CreateJobObjectW(attrs: u64, name: u64) -> u64 = "CreateJobObjectW"
+    @target(os = "windows")
+    fn SetInformationJobObject(job: u64, info_class: u32, info: WinJobLimitInfo, length: u32) -> i32 = "SetInformationJobObject"
+    @target(os = "windows")
+    fn AssignProcessToJobObject(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    @target(os = "windows")
+    fn TerminateProcess(process: u64, exit_code: u32) -> i32 = "TerminateProcess"
+    @target(os = "windows")
+    fn GetExitCodeProcess(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    @target(os = "windows")
+    fn WaitForSingleObject(h: u64, wait_ms: u32) -> u32 = "WaitForSingleObject"
+    @target(os = "windows")
+    fn GetWindow(hwnd: u64, cmd: u32) -> u64 = "GetWindow"
+    @target(os = "windows")
+    fn GetTopWindow(hwnd: u64) -> u64 = "GetTopWindow"
+    @target(os = "windows")
+    fn GetWindowThreadProcessId(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    @target(os = "windows")
+    fn IsWindowVisible(hwnd: u64) -> i32 = "IsWindowVisible"
+    @target(os = "windows")
+    fn ShowWindow(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    @target(os = "windows")
+    fn SetForegroundWindow(hwnd: u64) -> i32 = "SetForegroundWindow"
+}
+
+/// Win32 `STARTUPINFOW` (104 bytes on x64).
+@repr(C)
+pub struct WinChildStartup {
+    cb: u32 = 104u32
+    _pad0: u32 = 0u32
+    reserved: u64 = 0u64
+    desktop: u64 = 0u64
+    title: u64 = 0u64
+    x: u32 = 0u32
+    y: u32 = 0u32
+    x_size: u32 = 0u32
+    y_size: u32 = 0u32
+    x_count_chars: u32 = 0u32
+    y_count_chars: u32 = 0u32
+    fill_attribute: u32 = 0u32
+    flags: u32 = 0u32
+    show_window: u16 = 0u16
+    cb_reserved2: u16 = 0u16
+    _pad1: u32 = 0u32
+    reserved2: u64 = 0u64
+    std_input: u64 = 0u64
+    std_output: u64 = 0u64
+    std_error: u64 = 0u64
+}
+
+/// Win32 `PROCESS_INFORMATION` (24 bytes on x64).
+@repr(C) @derive(Copy)
+pub struct WinChildProcessInfo {
+    process: u64 = 0u64
+    thread: u64 = 0u64
+    pid: u32 = 0u32
+    tid: u32 = 0u32
+}
+
+/// Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` (144 bytes on x64).
+@repr(C)
+pub struct WinJobLimitInfo {
+    per_process_user_time: i64 = 0i64
+    per_job_user_time: i64 = 0i64
+    limit_flags: u32 = 0u32
+    _pad0: u32 = 0u32
+    minimum_working_set: u64 = 0u64
+    maximum_working_set: u64 = 0u64
+    active_process_limit: u32 = 0u32
+    _pad1: u32 = 0u32
+    affinity: u64 = 0u64
+    priority_class: u32 = 0u32
+    scheduling_class: u32 = 0u32
+    read_operations: u64 = 0u64
+    write_operations: u64 = 0u64
+    other_operations: u64 = 0u64
+    read_bytes: u64 = 0u64
+    write_bytes: u64 = 0u64
+    other_bytes: u64 = 0u64
+    process_memory_limit: u64 = 0u64
+    job_memory_limit: u64 = 0u64
+    peak_process_memory: u64 = 0u64
+    peak_job_memory: u64 = 0u64
+}
+
+/// Quotes one argument using the Windows `CreateProcessW` rules (no shell).
+priv fn win_child_quote_arg(arg: str) -> str {
+    let needs_quotes = arg.len() == 0u64
+    let i: u64 = 0u64
+    while i < arg.len() {
+        let b = arg.byte(i)
+        if b == ' ' || b == '\t' || b == '"' || b == '\n' || b == '\r' {
+            needs_quotes = true
+        }
+        i += 1u64
+    }
+    if !needs_quotes {
+        return arg.clone()
+    }
+    let out = std.text.with_capacity(arg.len() + 8u64)
+    out.push("\"")
+    let backslashes: u64 = 0u64
+    let k: u64 = 0u64
+    while k < arg.len() {
+        let b = arg.byte(k)
+        if b == '\\' {
+            backslashes += 1u64
+        } else if b == '"' {
+            let j: u64 = 0u64
+            while j < backslashes {
+                out.push("\\")
+                out.push("\\")
+                j += 1u64
+            }
+            backslashes = 0u64
+            out.push("\\\"")
+        } else {
+            let j: u64 = 0u64
+            while j < backslashes {
+                out.push("\\")
+                j += 1u64
+            }
+            backslashes = 0u64
+            out.push(arg[k..k + 1u64])
+        }
+        k += 1u64
+    }
+    // Backslashes before the closing quote must be doubled.
+    let j: u64 = 0u64
+    while j < backslashes {
+        out.push("\\")
+        out.push("\\")
+        j += 1u64
+    }
+    out.push("\"")
+    out
+}
+
+/// Builds the command line for `BloodToys.exe --tool ID`; request data never
+/// travels on the command line, only tool id and fixed flags.
+priv fn win_child_command_line(exe_path: str, tool_id: str) -> str {
+    let out = std.text.with_capacity(exe_path.len() + tool_id.len() + 32u64)
+    out.push(win_child_quote_arg(exe_path))
+    out.push(" --tool ")
+    out.push(win_child_quote_arg(tool_id))
+    out
+}
+
+/// Child process service. Live layer is Windows-only; tests inject a fake.
+pub shareable service ToolProcess {
+    fn spawn_child(tool_id: str, command: str, args: [str], request: str, survive_parent: bool) -> Result<ToolChildHandle, str>
+    fn poll_exit(child: ToolChildHandle) -> Option<i32>
+    fn take_output(child: ToolChildHandle) -> str
+    fn close_child(child: ToolChildHandle)
+    fn terminate_child(child: ToolChildHandle)
+    fn focus_child(child: ToolChildHandle) -> bool
+}
+
+/// Resident tool lifecycle backend (tool host glue). The app's live layer wires
+/// Launch to the panel/hotkey; tests inject `FakeResidentTools`.
+pub service ResidentTools {
+    fn start(id: str, config: ToolStateConfig) -> Result<(), str>
+    fn reconfigure(id: str, config: ToolStateConfig) -> Result<(), str>
+    fn stop(id: str)
+    fn invoke(id: str, command: str, args: [str]) -> Result<str, str>
+}
+
+/// Scripted resident backend for runtime tests.
+pub layer FakeResidentTools(start_fail: str, invoke_fail: str): ResidentTools {
+    fn start(id: str, config: ToolStateConfig) -> Result<(), str> {
+        let _ = id
+        let _ = config
+        if start_fail.len() > 0u64 { .Err(start_fail.clone()) } else { .Ok(()) }
+    }
+    fn reconfigure(id: str, config: ToolStateConfig) -> Result<(), str> {
+        let _ = id
+        let _ = config
+        if start_fail.len() > 0u64 { .Err(start_fail.clone()) } else { .Ok(()) }
+    }
+    fn stop(id: str) { let _ = id }
+    fn invoke(id: str, command: str, args: [str]) -> Result<str, str> {
+        let _ = id
+        let _ = command
+        let _ = args
+        if invoke_fail.len() > 0u64 {
+            .Err(invoke_fail.clone())
+        } else {
+            .Ok(strings_text("cli.tool.ok"))
+        }
+    }
+}
+
+/// Live resident backend before other resident tools are implemented: Launch
+/// commands are accepted (the panel app reacts to `show`); anything else is
+/// reported as not available yet. Failed tools never stop the others.
+pub layer HostResidentTools: ResidentTools {
+    fn start(id: str, config: ToolStateConfig) -> Result<(), str> {
+        let _ = config
+        if id == "launch" { .Ok(()) } else { .Err(strings_text("lifecycle.failed.unavailable")) }
+    }
+    fn reconfigure(id: str, config: ToolStateConfig) -> Result<(), str> {
+        let _ = config
+        if id == "launch" { .Ok(()) } else { .Err(strings_text("lifecycle.failed.unavailable")) }
+    }
+    fn stop(id: str) { let _ = id }
+    fn invoke(id: str, command: str, args: [str]) -> Result<str, str> {
+        let _ = args
+        if id == "launch" && command == "show" {
+            .Ok(strings_text("cli.tool.ok"))
+        } else {
+            .Err(strings_text("lifecycle.failed.unavailable"))
+        }
+    }
+}
+
+/// Fake layer: spawn succeeds with a fixed handle (or fails when `fail_reason`
+/// is non-empty); poll_exit reports `.None` until the caller drives host events.
+pub layer FakeToolProcess(fail_reason: str): ToolProcess {
+    fn spawn_child(tool_id: str, command: str, args: [str], request: str, survive_parent: bool) -> Result<ToolChildHandle, str> {
+        let _ = tool_id
+        let _ = command
+        let _ = args
+        let _ = request
+        let _ = survive_parent
+        if fail_reason.len() > 0u64 {
+            return .Err(fail_reason.clone())
+        }
+        .Ok(ToolChildHandle { process: 1u64, job: 0u64, pid: 100u32 })
+    }
+    fn poll_exit(child: ToolChildHandle) -> Option<i32> {
+        let _ = child
+        .None
+    }
+    fn take_output(child: ToolChildHandle) -> str {
+        let _ = child
+        ""
+    }
+    fn close_child(child: ToolChildHandle) { let _ = child }
+    fn terminate_child(child: ToolChildHandle) { let _ = child }
+    fn focus_child(child: ToolChildHandle) -> bool {
+        let _ = child
+        true
+    }
+}
+
+/// Fake layer that reports a finished child on the first poll (exit code given).
+pub layer FakeToolProcessExits(fail_reason: str, exit_code: i32): ToolProcess {
+    fn spawn_child(tool_id: str, command: str, args: [str], request: str, survive_parent: bool) -> Result<ToolChildHandle, str> {
+        let _ = tool_id
+        let _ = command
+        let _ = args
+        let _ = request
+        let _ = survive_parent
+        if fail_reason.len() > 0u64 {
+            return .Err(fail_reason.clone())
+        }
+        .Ok(ToolChildHandle { process: 1u64, job: 0u64, pid: 100u32 })
+    }
+    fn poll_exit(child: ToolChildHandle) -> Option<i32> {
+        let _ = child
+        .Some(exit_code)
+    }
+    fn take_output(child: ToolChildHandle) -> str {
+        let _ = child
+        ""
+    }
+    fn close_child(child: ToolChildHandle) { let _ = child }
+    fn terminate_child(child: ToolChildHandle) { let _ = child }
+    fn focus_child(child: ToolChildHandle) -> bool {
+        let _ = child
+        true
+    }
+}
+
+/// Fake layer with scripted exit code and captured output for CLI/runtime tests.
+pub layer FakeToolProcessScripted(fail_reason: str, exit_code: i32, output: str): ToolProcess {
+    fn spawn_child(tool_id: str, command: str, args: [str], request: str, survive_parent: bool) -> Result<ToolChildHandle, str> {
+        let _ = tool_id
+        let _ = command
+        let _ = args
+        let _ = request
+        let _ = survive_parent
+        if fail_reason.len() > 0u64 {
+            return .Err(fail_reason.clone())
+        }
+        .Ok(ToolChildHandle { process: 2u64, job: 0u64, pid: 101u32 })
+    }
+    fn poll_exit(child: ToolChildHandle) -> Option<i32> {
+        let _ = child
+        .Some(exit_code)
+    }
+    fn take_output(child: ToolChildHandle) -> str {
+        let _ = child
+        output.clone()
+    }
+    fn close_child(child: ToolChildHandle) { let _ = child }
+    fn terminate_child(child: ToolChildHandle) { let _ = child }
+    fn focus_child(child: ToolChildHandle) -> bool {
+        let _ = child
+        true
+    }
+}
+
+priv fn child_wide_nul(text: str) -> Result<Vec<u16>, str> {
+    match Wide.from_str(text) {
+        .Ok(w) => .Ok(w.to_nul_terminated()),
+        .Err(e) => .Err(wide_error_text(e)),
+    }
+}
+
+priv fn child_win_err(call: str, code: u32) -> str {
+    "${call}: ${describe_win32(code)} ($code)"
+}
+
+priv fn child_write_and_close(write_handle: u64, request: str) -> Result<(), str> needs { WinPipeApi } {
+    if request.len() > TOOL_REQUEST_MAX_BYTES {
+        return .Err("request too large")
+    }
+    let bytes = std.bytes.of_str(request)
+    let off: u64 = 0u64
+    let total = bytes.len()
+    while off < total {
+        let written: u32 = 0u32
+        let chunk = bytes.view_of()[off..total]
+        if WinPipeApi.WriteFile(write_handle, chunk, chunk.len().to_u32(), mut written, 0u64) == 0i32 {
+            return .Err(child_win_err("WriteFile", WinPipeApi.GetLastError()))
+        }
+        if written == 0u32 {
+            return .Err("WriteFile wrote 0 bytes to child request pipe")
+        }
+        off += written.to_u64()
+    }
+    .Ok(())
+}
+
+pub layer LiveToolProcess: ToolProcess needs { WinChildApi, WinPipeApi, std.sys.Process } {
+    fn spawn_child(tool_id: str, command: str, args: [str], request: str, survive_parent: bool) -> Result<ToolChildHandle, str> {
+        let _ = command
+        let _ = args
+        if !(std.os.target() is .Windows) {
+            return .Err("child tool processes are only available on Windows")
+        }
+        if !tool_cli_ident_ok(tool_id) {
+            return .Err("invalid tool id")
+        }
+        if request.len() > TOOL_REQUEST_MAX_BYTES {
+            return .Err("request too large")
+        }
+        let exe_res: Option<str> = try {
+            Option.Some(std.sys.Process.self_path()?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let exe = match exe_res {
+            .Some(p) => p,
+            .None => return .Err("cannot resolve BloodToys.exe path"),
+        }
+        let sa_inherit = WinSecurityAttributes { inherit_handle: 1i32 }
+        // Private stdin pipe: parent writes the request JSON; child inherits read end.
+        let read_end: u64 = 0u64
+        let write_end: u64 = 0u64
+        if WinChildApi.CreatePipe(mut read_end, mut write_end, sa_inherit, 65536u32) == 0i32 {
+            return .Err(child_win_err("CreatePipe", WinPipeApi.GetLastError()))
+        }
+        if WinChildApi.SetHandleInformation(write_end, 1u32, 0u32) == 0i32 {
+            let e = child_win_err("SetHandleInformation", WinPipeApi.GetLastError())
+            let _ = WinPipeApi.CloseHandle(read_end)
+            let _ = WinPipeApi.CloseHandle(write_end)
+            return .Err(e)
+        }
+        // Private stdout/stderr capture pipe: child inherits write end; parent reads results.
+        let out_read: u64 = 0u64
+        let out_write: u64 = 0u64
+        if WinChildApi.CreatePipe(mut out_read, mut out_write, sa_inherit, 65536u32) == 0i32 {
+            let e = child_win_err("CreatePipe(stdout)", WinPipeApi.GetLastError())
+            let _ = WinPipeApi.CloseHandle(read_end)
+            let _ = WinPipeApi.CloseHandle(write_end)
+            return .Err(e)
+        }
+        if WinChildApi.SetHandleInformation(out_read, 1u32, 0u32) == 0i32 {
+            let e = child_win_err("SetHandleInformation(stdout)", WinPipeApi.GetLastError())
+            let _ = WinPipeApi.CloseHandle(read_end)
+            let _ = WinPipeApi.CloseHandle(write_end)
+            let _ = WinPipeApi.CloseHandle(out_read)
+            let _ = WinPipeApi.CloseHandle(out_write)
+            return .Err(e)
+        }
+        let app_wide = match child_wide_nul(exe) {
+            .Ok(u) => u,
+            .Err(e) => {
+                let _ = WinPipeApi.CloseHandle(read_end)
+                let _ = WinPipeApi.CloseHandle(write_end)
+                let _ = WinPipeApi.CloseHandle(out_read)
+                let _ = WinPipeApi.CloseHandle(out_write)
+                return .Err(e)
+            }
+        }
+        let cmd_text = win_child_command_line(exe, tool_id)
+        let cmd_wide = match child_wide_nul(cmd_text) {
+            .Ok(u) => u,
+            .Err(e) => {
+                let _ = WinPipeApi.CloseHandle(read_end)
+                let _ = WinPipeApi.CloseHandle(write_end)
+                let _ = WinPipeApi.CloseHandle(out_read)
+                let _ = WinPipeApi.CloseHandle(out_write)
+                return .Err(e)
+            }
+        }
+        let si = WinChildStartup {
+            flags: 0x00000100u32,
+            std_input: read_end,
+            std_output: out_write,
+            std_error: out_write,
+        }
+        let pi = WinChildProcessInfo {}
+        // CREATE_NO_WINDOW (0x08000000) | CREATE_SUSPENDED (0x4): no console
+        // window, and the process starts suspended so the job is assigned before
+        // it can spawn any helper outside KILL_ON_JOB_CLOSE.
+        let flags = 0x08000004u32
+        let created = WinChildApi.CreateProcessW(app_wide.view_of(), mut cmd_wide, 0u64, 0u64, 1i32, flags, 0u64, 0u64, mut si, mut pi)
+        let _ = WinPipeApi.CloseHandle(read_end)
+        let _ = WinPipeApi.CloseHandle(out_write)
+        if created == 0i32 {
+            let e = child_win_err("CreateProcessW", WinPipeApi.GetLastError())
+            let _ = WinPipeApi.CloseHandle(write_end)
+            let _ = WinPipeApi.CloseHandle(out_read)
+            return .Err(e)
+        }
+        if pi.process == 0u64 {
+            let _ = WinPipeApi.CloseHandle(write_end)
+            let _ = WinPipeApi.CloseHandle(out_read)
+            return .Err("CreateProcessW returned no process handle")
+        }
+        let job_handle: u64 = 0u64
+        if !survive_parent {
+            let job = WinChildApi.CreateJobObjectW(0u64, 0u64)
+            if job == 0u64 {
+                let e = child_win_err("CreateJobObjectW", WinPipeApi.GetLastError())
+                let _ = WinChildApi.TerminateProcess(pi.process, 1u32)
+                let _ = WinPipeApi.CloseHandle(write_end)
+                let _ = WinPipeApi.CloseHandle(out_read)
+                let _ = WinPipeApi.CloseHandle(pi.thread)
+                let _ = WinPipeApi.CloseHandle(pi.process)
+                return .Err(e)
+            }
+            let limits = WinJobLimitInfo { limit_flags: 0x00002000u32 }
+            if WinChildApi.SetInformationJobObject(job, 9u32, limits, 144u32) == 0i32 {
+                let e = child_win_err("SetInformationJobObject", WinPipeApi.GetLastError())
+                let _ = WinChildApi.TerminateProcess(pi.process, 1u32)
+                let _ = WinPipeApi.CloseHandle(job)
+                let _ = WinPipeApi.CloseHandle(write_end)
+                let _ = WinPipeApi.CloseHandle(out_read)
+                let _ = WinPipeApi.CloseHandle(pi.thread)
+                let _ = WinPipeApi.CloseHandle(pi.process)
+                return .Err(e)
+            }
+            if WinChildApi.AssignProcessToJobObject(job, pi.process) == 0i32 {
+                let e = child_win_err("AssignProcessToJobObject", WinPipeApi.GetLastError())
+                let _ = WinChildApi.TerminateProcess(pi.process, 1u32)
+                let _ = WinPipeApi.CloseHandle(job)
+                let _ = WinPipeApi.CloseHandle(write_end)
+                let _ = WinPipeApi.CloseHandle(out_read)
+                let _ = WinPipeApi.CloseHandle(pi.thread)
+                let _ = WinPipeApi.CloseHandle(pi.process)
+                return .Err(e)
+            }
+            job_handle = job
+        }
+        if WinChildApi.ResumeThread(pi.thread) == 0xFFFFFFFFu32 {
+            let e = child_win_err("ResumeThread", WinPipeApi.GetLastError())
+            let _ = WinChildApi.TerminateProcess(pi.process, 1u32)
+            let _ = WinPipeApi.CloseHandle(write_end)
+            let _ = WinPipeApi.CloseHandle(out_read)
+            let _ = WinPipeApi.CloseHandle(pi.thread)
+            let _ = WinPipeApi.CloseHandle(pi.process)
+            if job_handle != 0u64 {
+                let _ = WinPipeApi.CloseHandle(job_handle)
+            }
+            return .Err(e)
+        }
+        let _ = WinPipeApi.CloseHandle(pi.thread)
+        let write_res = child_write_and_close(write_end, request)
+        let _ = WinPipeApi.CloseHandle(write_end)
+        match write_res {
+            .Err(e) => {
+                let _ = WinChildApi.TerminateProcess(pi.process, 1u32)
+                let _ = WinPipeApi.CloseHandle(out_read)
+                let _ = WinPipeApi.CloseHandle(pi.process)
+                if job_handle != 0u64 {
+                    let _ = WinPipeApi.CloseHandle(job_handle)
+                }
+                return .Err(e)
+            }
+            .Ok(()) => (),
+        }
+        .Ok(ToolChildHandle { process: pi.process, job: job_handle, pid: pi.pid, stdout: out_read })
+    }
+
+    fn poll_exit(child: ToolChildHandle) -> Option<i32> {
+        if !(std.os.target() is .Windows) || child.process == 0u64 {
+            return .None
+        }
+        let waited = WinChildApi.WaitForSingleObject(child.process, 0u32)
+        if waited != 0u32 {
+            return .None
+        }
+        let code: u32 = 0u32
+        if WinChildApi.GetExitCodeProcess(child.process, mut code) == 0i32 {
+            return .None
+        }
+        .Some(code.to_i32())
+    }
+
+    fn take_output(child: ToolChildHandle) -> str {
+        if !(std.os.target() is .Windows) || child.stdout == 0u64 {
+            return ""
+        }
+        let bytes = Vec.new<u8>()
+        let buf = Vec.filled<u8>(4096u64, 0u8)
+        let done = false
+        while !done {
+            let n: u32 = 0u32
+            if WinPipeApi.ReadFile(child.stdout, mut buf, 4096u32, mut n, 0u64) == 0i32 {
+                break
+            }
+            if n == 0u32 {
+                break
+            }
+            let count = n.to_u64()
+            let i: u64 = 0u64
+            while i < count && bytes.len() < TOOL_REQUEST_MAX_BYTES {
+                bytes.push_byte(buf[i])
+                i += 1u64
+            }
+            if bytes.len() >= TOOL_REQUEST_MAX_BYTES {
+                break
+            }
+        }
+        let text: str = try {
+            std.text.from_utf8_slice(bytes.view_of())?
+        } catch {
+            std.Malformed { .. } => std.text.from_utf8_lossy(bytes.view_of()),
+        }
+        text
+    }
+
+    fn close_child(child: ToolChildHandle) {
+        if std.os.target() is .Windows {
+            if child.process != 0u64 {
+                let _ = WinPipeApi.CloseHandle(child.process)
+            }
+            if child.job != 0u64 {
+                let _ = WinPipeApi.CloseHandle(child.job)
+            }
+            if child.stdout != 0u64 {
+                let _ = WinPipeApi.CloseHandle(child.stdout)
+            }
+        }
+    }
+
+    fn terminate_child(child: ToolChildHandle) {
+        if std.os.target() is .Windows && child.process != 0u64 {
+            let _ = WinChildApi.TerminateProcess(child.process, 1u32)
+        }
+    }
+
+    fn focus_child(child: ToolChildHandle) -> bool {
+        if !(std.os.target() is .Windows) || child.pid == 0u32 {
+            return false
+        }
+        // Walk top-level windows in Z order and focus the first visible one of the child.
+        let first = WinChildApi.GetTopWindow(0u64)
+        let cur = first
+        let steps: u64 = 0u64
+        while cur != 0u64 && steps < 4096u64 {
+            let pid: u32 = 0u32
+            let _ = WinChildApi.GetWindowThreadProcessId(cur, mut pid)
+            if pid == child.pid && WinChildApi.IsWindowVisible(cur) != 0i32 {
+                let _ = WinChildApi.ShowWindow(cur, 9i32)
+                let _ = WinChildApi.SetForegroundWindow(cur)
+                return true
+            }
+            cur = WinChildApi.GetWindow(cur, 2u32)
+            steps += 1u64
+        }
+        false
+    }
+}

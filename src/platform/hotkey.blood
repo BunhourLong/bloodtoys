@@ -2,6 +2,12 @@ namespace bloodtoys
 
 /// Hotkey ID registered with Win32 `RegisterHotKey`.
 pub const HOTKEY_ID: u32 = 1u32
+/// Synthetic inbox event id used by the CLI hand-over (`tool launch show`):
+/// routed to `PanelMsg.OpenInitial` without registering a second global hotkey.
+pub const SHOW_COMMAND_HOTKEY_ID: u32 = 2u32
+/// Synthetic inbox event id used by the CLI hand-over bridge to wake the UI
+/// loop for a queued pipe request (never registered as a global hotkey).
+pub const HOST_PIPE_WAKE_HOTKEY_ID: u32 = 3u32
 
 const WM_HOTKEY: u32 = 0x0312u32
 const WM_QUIT: u32 = 0x0012u32

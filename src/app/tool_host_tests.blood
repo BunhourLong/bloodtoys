@@ -1,0 +1,231 @@
+namespace bloodtoys
+
+fn thr_configs(text: str) -> Vec<ToolStateConfig> {
+    let entries = tool_registry()
+    match tools_config_resolve(entries.view_of(), .Some(text.clone()), .None) {
+        .Ok(c) => c,
+        .Err(e) => {
+            assert config_error_text(e) == ""
+            tools_config_defaults(entries.view_of(), .None)
+        }
+    }
+}
+
+fn thr_runtime(text: str) -> ToolHostRuntime {
+    let entries = tool_registry()
+    let configs = thr_configs(text)
+    tool_host_runtime_new(entries, configs)
+}
+
+test "runtime starts Launch resident, applies a command and stops with zero resources" {
+    provide { FakeResidentTools("", ""), FakeToolProcess(""), SilentToastOverlay, FakeFullscreenProbe(false) } {
+        let rt = thr_runtime("[tools.launch]\nenabled = true\n")
+        let err = tool_host_runtime_start(mut rt, 100u64)
+        assert err == ""
+        let s = tool_host_status(rt.state, "launch")
+        let .Some(ls) = s else { assert false; return }
+        assert ls.phase is .Running
+        assert ls.resources.hotkeys == 1u64
+        assert tool_host_runtime_next_deadline_ms(rt, 100u64) is .None
+        let plan = tool_host_runtime_command(mut rt, "launch", "show", [], 200u64)
+        assert plan.code is .Ok
+        assert plan.message == "ok"
+        let off = tool_host_runtime_set_enabled(mut rt, "launch", false, 300u64)
+        assert off == ""
+        assert tool_resources_zero(tool_host_resource_totals(rt.state))
+        let s2 = tool_host_status(rt.state, "launch")
+        let .Some(ls2) = s2 else { return }
+        assert ls2.phase is .Off
+    }
+}
+
+test "runtime start failure shows failed with reason and keeps other tools running" {
+    provide { FakeResidentTools("hotkey taken", ""), FakeToolProcess(""), SilentToastOverlay, FakeFullscreenProbe(false) } {
+        let rt = thr_runtime("[tools.launch]\nenabled = true\n")
+        let err = tool_host_runtime_start(mut rt, 100u64)
+        assert err == ""
+        let s = tool_host_status(rt.state, "launch")
+        let .Some(ls) = s else { assert false; return }
+        assert ls.phase is .Failed
+        assert ls.reason == "failed to start: hotkey taken"
+        assert rt.logs.len() >= 1u64
+        assert rt.logs[0].contains("hotkey taken")
+        let t = toast_visible(rt.toasts)
+        let .Some(toast) = t else { assert false; return }
+        assert toast.message.contains("Launch")
+        assert toast.message.contains("hotkey taken")
+        assert toast.kind is .Error
+    }
+}
+
+test "runtime child spawn failure is failed, logged and toasted; fullscreen holds the toast" {
+    provide { FakeResidentTools("", ""), FakeToolProcess("exe missing"), SilentToastOverlay, FakeFullscreenProbe(false) } {
+        let rt = thr_runtime("[tools.sample]\nenabled = true\n")
+        let _ = tool_host_runtime_start(mut rt, 100u64)
+        let plan = tool_host_runtime_command(mut rt, "sample", "hold", [], 200u64)
+        assert plan.code is .Failed
+        assert plan.message == "failed to start: exe missing"
+        let s = tool_host_status(rt.state, "sample")
+        let .Some(st) = s else { assert false; return }
+        assert st.phase is .Failed
+        assert st.reason == "failed to start: exe missing"
+        assert rt.children.len() == 0u64
+        assert rt.logs.len() >= 1u64
+        assert rt.logs[0].contains("exe missing")
+        assert toast_visible(rt.toasts) is .Some(_)
+    }
+    provide { FakeResidentTools("", ""), FakeToolProcess("exe missing"), SilentToastOverlay, FakeFullscreenProbe(true) } {
+        let rt = thr_runtime("[tools.sample]\nenabled = true\n")
+        let _ = tool_host_runtime_start(mut rt, 100u64)
+        let plan = tool_host_runtime_command(mut rt, "sample", "hold", [], 200u64)
+        assert plan.code is .Failed
+        // A full-screen app is active: the toast is queued, never drawn over it.
+        assert toast_visible(rt.toasts) is .None
+        assert toast_queued_count(rt.toasts) == 1u64
+    }
+}
+
+test "runtime polls child exit code 0 and removes the finished process" {
+    provide { FakeResidentTools("", ""), FakeToolProcessExits("", 0i32), SilentToastOverlay, FakeFullscreenProbe(false) } {
+        let rt = thr_runtime("[tools.sample]\nenabled = true\n")
+        let _ = tool_host_runtime_start(mut rt, 100u64)
+        let plan = tool_host_runtime_command(mut rt, "sample", "echo", ["hi"], 200u64)
+        assert plan.code is .Ok
+        assert rt.children.len() == 1u64
+        // While a child exists a timer is requested.
+        match tool_host_runtime_next_deadline_ms(rt, 200u64) {
+            .Some(d) => assert d == 200u64 + TOOL_RUNTIME_POLL_MS,
+            .None => assert false,
+        }
+        tool_host_runtime_tick(mut rt, 300u64)
+        assert rt.children.len() == 0u64
+        let s = tool_host_status(rt.state, "sample")
+        let .Some(st) = s else { assert false; return }
+        assert st.phase is .Running
+        assert st.crash_count == 0u64
+        assert rt.logs.len() >= 1u64
+        assert rt.logs[rt.logs.len() - 1u64].contains("exited with code 0")
+        assert tool_host_runtime_next_deadline_ms(rt, 300u64) is .None
+    }
+}
+
+test "runtime stops after three child crashes in 60 s and shows the failure" {
+    provide { FakeResidentTools("", ""), FakeToolProcessExits("", 9i32), SilentToastOverlay, FakeFullscreenProbe(false) } {
+        let rt = thr_runtime("[tools.sample]\nenabled = true\n")
+        let _ = tool_host_runtime_start(mut rt, 0u64)
+        let plan = tool_host_runtime_command(mut rt, "sample", "hold", [], 100u64)
+        assert plan.code is .Ok
+        assert rt.children.len() == 1u64
+        // Tick 1: crash -> auto-restart spawns a new child through the fake process layer.
+        tool_host_runtime_tick(mut rt, 1000u64)
+        let s1 = tool_host_status(rt.state, "sample")
+        let .Some(st1) = s1 else { return }
+        assert st1.crash_count == 1u64
+        assert !st1.auto_restart_suppressed
+        assert rt.children.len() == 1u64
+        // Tick 2: second crash -> restart again.
+        tool_host_runtime_tick(mut rt, 2000u64)
+        let s2 = tool_host_status(rt.state, "sample")
+        let .Some(st2) = s2 else { return }
+        assert st2.crash_count == 2u64
+        assert rt.children.len() == 1u64
+        // Tick 3: third crash -> failed, no restart, notice queued.
+        tool_host_runtime_tick(mut rt, 3000u64)
+        let s3 = tool_host_status(rt.state, "sample")
+        let .Some(st3) = s3 else { return }
+        assert st3.phase is .Failed
+        assert st3.auto_restart_suppressed
+        assert st3.reason == "stopped after 3 crashes in 60 s"
+        assert rt.children.len() == 0u64
+        assert toast_visible(rt.toasts) is .Some(_)
+        match tool_host_runtime_next_deadline_ms(rt, 3000u64) {
+            .Some(d) => assert d == 3000u64 + TOOL_RUNTIME_POLL_MS,
+            .None => assert false,
+        }
+        // After the toast duration, the runtime goes idle again (no timer).
+        tool_host_runtime_tick(mut rt, 3000u64 + TOAST_DEFAULT_MS + 1u64)
+        assert toast_visible(rt.toasts) is .None
+        assert tool_host_runtime_next_deadline_ms(rt, 3000u64 + TOAST_DEFAULT_MS + 1u64) is .None
+    }
+}
+
+test "runtime logs flush to the bounded log file" {
+    let m = std.sys.EnvMap.from([("BLOODTOYS_LOG_FILE", "test.log")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move m) } {
+        let rt = thr_runtime("[tools.launch]\nenabled = false\n")
+        rt.logs.push("one line")
+        assert rt.logs.len() == 1u64
+        tool_host_runtime_flush_logs(mut rt)
+        assert rt.logs.len() == 0u64
+        assert std.sys.Fs.read_text("test.log")? == "one line\n"
+    }
+}
+
+test "restore replay notice uses the plural toast strings" {
+    provide { FakeResidentTools("", ""), FakeToolProcess(""), SilentToastOverlay, FakeFullscreenProbe(false) } {
+        let rt = thr_runtime("[tools.launch]\nenabled = true\n")
+        tool_host_runtime_restore_notice(mut rt, "zones", 1u64, 10u64)
+        let one = toast_visible(rt.toasts)
+        let .Some(t1) = one else { assert false; return }
+        assert t1.message == "Restored 1 change for Zones"
+        tool_host_runtime_tick(mut rt, 10u64 + TOAST_DEFAULT_MS)
+        tool_host_runtime_restore_notice(mut rt, "zones", 3u64, 20u64)
+        let many = toast_visible(rt.toasts)
+        let .Some(t3) = many else { assert false; return }
+        assert t3.message == "Restored 3 changes for Zones"
+    }
+}
+
+test "queued toast during fullscreen keeps the host tick alive and appears when fullscreen ends" {
+    provide { FakeResidentTools("", ""), FakeToolProcess("exe missing"), SilentToastOverlay, FakeFullscreenProbe(true) } {
+        let rt = thr_runtime("[tools.sample]\nenabled = true\n")
+        let _ = tool_host_runtime_start(mut rt, 100u64)
+        let plan = tool_host_runtime_command(mut rt, "sample", "old", [], 200u64)
+        // Unknown command removed from registry: use a real child command and force spawn failure instead.
+        assert plan.code is .Usage
+        let plan2 = tool_host_runtime_command(mut rt, "sample", "hold", [], 200u64)
+        assert plan2.code is .Failed
+        assert toast_visible(rt.toasts) is .None
+        assert toast_queued_count(rt.toasts) == 1u64
+        assert tool_host_runtime_has_work(rt)
+        match tool_host_runtime_next_deadline_ms(rt, 200u64) {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        // Simulate the fullscreen app closing: the held toast becomes visible.
+        let show_eff = toast_set_fullscreen(mut rt.toasts, false, 450u64)
+        assert show_eff.len() == 1u64
+        assert toast_visible(rt.toasts) is .Some(_)
+        assert toast_queued_count(rt.toasts) == 0u64
+    }
+}
+
+test "one-shot child output and exit code are captured without auto-restart" {
+    provide { FakeResidentTools("", ""), FakeToolProcessScripted("", 7i32, "child failed\n"), SilentToastOverlay, FakeFullscreenProbe(false) } {
+        let rt = thr_runtime("[tools.sample]\nenabled = true\n")
+        let _ = tool_host_runtime_start(mut rt, 0u64)
+        let plan = tool_host_runtime_command(mut rt, "sample", "echo", ["hi"], 100u64)
+        assert plan.code is .Ok
+        let handle = 0u64
+        for eff in plan.effects {
+            match eff {
+                .SpawnChild { handle: h, .. } => handle = h,
+                _ => (),
+            }
+        }
+        assert handle != 0u64
+        tool_host_runtime_tick(mut rt, 300u64)
+        let ex = rt.last_exit
+        let .Some(e) = ex else { assert false; return }
+        assert e.host_handle == handle
+        assert e.exit_code == 7i32
+        assert e.output == "child failed\n"
+        assert rt.children.len() == 0u64
+        // One-shot failure is reported, not restarted; the tool stays ready.
+        let s = tool_host_status(rt.state, "sample")
+        let .Some(st) = s else { return }
+        assert st.phase is .Running
+        assert !st.auto_restart_suppressed
+        assert st.reason.contains("exit code 7")
+    }
+}

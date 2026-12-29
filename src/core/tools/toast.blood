@@ -1,0 +1,242 @@
+namespace bloodtoys
+
+/// How urgent a toast is (visual style comes from the approved overlay tokens).
+@derive(Copy, Eq, Show)
+pub enum ToastKind {
+    Info
+    Warning
+    Error
+}
+
+/// Default lifetime of a toast; it never stays forever.
+pub const TOAST_DEFAULT_MS: u64 = 4_000u64
+/// Bounded queue so many errors cannot grow memory without limit (C8).
+pub const TOAST_MAX_QUEUE: u64 = 8u64
+
+/// One queued or visible toast.
+@derive(Eq, Show)
+pub struct ToastItem {
+    pub id: u64
+    pub tool: str = ""
+    pub message: str = ""
+    pub kind: ToastKind = .Info
+    pub duration_ms: u64 = TOAST_DEFAULT_MS
+    pub shown_at_ms: u64 = 0u64
+}
+
+/// Effects the overlay presenter must perform. At most one Show is current.
+@derive(Eq, Show)
+pub enum ToastEffect {
+    Show { id: u64, message: str, kind: ToastKind, duration_ms: u64 }
+    Hide { id: u64 }
+}
+
+/// Pure toast state: at most one toast visible, others queued in order, nothing
+/// shown while a full-screen app is active (E7). No clock or service calls.
+@derive(Eq, Show)
+pub struct ToastState {
+    pub current: Option<ToastItem> = .None
+    pub queue: Vec<ToastItem> = []
+    pub next_id: u64 = 1u64
+    pub fullscreen: bool = false
+}
+
+priv fn toast_push_bounded(mut queue: Vec<ToastItem>, move item: ToastItem) {
+    if queue.len() >= TOAST_MAX_QUEUE {
+        // Drop the oldest queued item; the newest message is usually the useful one.
+        let kept: Vec<ToastItem> = Vec.with_capacity<ToastItem>(TOAST_MAX_QUEUE)
+        let i: u64 = 1u64
+        while i < queue.len() {
+            let e = queue[i]
+            kept.push(ToastItem {
+                id: e.id, tool: e.tool.clone(), message: e.message.clone(), kind: e.kind,
+                duration_ms: e.duration_ms, shown_at_ms: e.shown_at_ms,
+            })
+            i += 1u64
+        }
+        queue = kept
+    }
+    queue.push(item)
+}
+
+/// Requests a toast. While full-screen the request is held in the queue and no
+/// overlay is shown; otherwise it shows at once when nothing is visible, or
+/// waits behind the current toast (at most one at a time).
+priv fn toast_request(mut state: ToastState, tool: str, message: str, kind: ToastKind, duration_ms: u64, now_ms: u64) -> Vec<ToastEffect> {
+    let effects: Vec<ToastEffect> = []
+    let dur = if duration_ms == 0u64 { TOAST_DEFAULT_MS } else { duration_ms }
+    let item = ToastItem {
+        id: state.next_id,
+        tool: tool.clone(),
+        message: message.clone(),
+        kind,
+        duration_ms: dur,
+        shown_at_ms: 0u64,
+    }
+    state.next_id += 1u64
+    if state.fullscreen || state.current is .Some(_) {
+        toast_push_bounded(mut state.queue, move item)
+        return effects
+    }
+    item.shown_at_ms = now_ms
+    let id = item.id
+    let shown_message = item.message.clone()
+    state.current = .Some(item)
+    effects.push(ToastEffect.Show { id, message: shown_message, kind: kind, duration_ms: dur })
+    effects
+}
+
+/// Full-screen app started or ended. Going full-screen hides the visible toast
+/// at once and holds it with the rest of the queue; ending full-screen resumes
+/// the queue with one toast.
+priv fn toast_set_fullscreen(mut state: ToastState, fullscreen: bool, now_ms: u64) -> Vec<ToastEffect> {
+    let effects: Vec<ToastEffect> = []
+    if state.fullscreen == fullscreen {
+        return effects
+    }
+    state.fullscreen = fullscreen
+    if fullscreen {
+        match state.current {
+            .Some(cur) => {
+                effects.push(ToastEffect.Hide { id: cur.id })
+                // Put the interrupted toast back at the front of the queue.
+                let next: Vec<ToastItem> = Vec.with_capacity<ToastItem>(state.queue.len() + 1u64)
+                let restored = ToastItem {
+                    id: cur.id, tool: cur.tool.clone(), message: cur.message.clone(), kind: cur.kind,
+                    duration_ms: cur.duration_ms, shown_at_ms: 0u64,
+                }
+                next.push(restored)
+                for q in state.queue {
+                    next.push(ToastItem {
+                        id: q.id, tool: q.tool.clone(), message: q.message.clone(), kind: q.kind,
+                        duration_ms: q.duration_ms, shown_at_ms: q.shown_at_ms,
+                    })
+                }
+                state.queue = next
+                state.current = .None
+            }
+            .None => (),
+        }
+    } else {
+        if state.current is .None && state.queue.len() > 0u64 {
+            let first = state.queue[0]
+            let item = ToastItem {
+                id: first.id, tool: first.tool.clone(), message: first.message.clone(), kind: first.kind,
+                duration_ms: first.duration_ms, shown_at_ms: now_ms,
+            }
+            let rest: Vec<ToastItem> = Vec.with_capacity<ToastItem>(state.queue.len() - 1u64)
+            let i: u64 = 1u64
+            while i < state.queue.len() {
+                let q = state.queue[i]
+                rest.push(ToastItem {
+                    id: q.id, tool: q.tool.clone(), message: q.message.clone(), kind: q.kind,
+                    duration_ms: q.duration_ms, shown_at_ms: q.shown_at_ms,
+                })
+                i += 1u64
+            }
+            state.queue = rest
+            let id = item.id
+            let kind = item.kind
+            let dur = item.duration_ms
+            let shown_message = item.message.clone()
+            state.current = .Some(item)
+            effects.push(ToastEffect.Show { id, message: shown_message, kind, duration_ms: dur })
+        }
+    }
+    effects
+}
+
+/// Advances time: hides an expired toast and shows the next queued one if
+/// allowed. Safe to call with any monotonic millisecond clock.
+priv fn toast_tick(mut state: ToastState, now_ms: u64) -> Vec<ToastEffect> {
+    let effects: Vec<ToastEffect> = []
+    let expired = match state.current {
+        .Some(cur) => now_ms >= cur.shown_at_ms + cur.duration_ms,
+        .None => false,
+    }
+    if expired {
+        match state.current {
+            .Some(cur) => {
+                effects.push(ToastEffect.Hide { id: cur.id })
+                state.current = .None
+            }
+            .None => (),
+        }
+    }
+    if state.current is .None && !state.fullscreen && state.queue.len() > 0u64 {
+        let first = state.queue[0]
+        let item = ToastItem {
+            id: first.id, tool: first.tool.clone(), message: first.message.clone(), kind: first.kind,
+            duration_ms: first.duration_ms, shown_at_ms: now_ms,
+        }
+        let rest: Vec<ToastItem> = Vec.with_capacity<ToastItem>(state.queue.len() - 1u64)
+        let i: u64 = 1u64
+        while i < state.queue.len() {
+            let q = state.queue[i]
+            rest.push(ToastItem {
+                id: q.id, tool: q.tool.clone(), message: q.message.clone(), kind: q.kind,
+                duration_ms: q.duration_ms, shown_at_ms: q.shown_at_ms,
+            })
+            i += 1u64
+        }
+        state.queue = rest
+        let id = item.id
+        let kind = item.kind
+        let dur = item.duration_ms
+        let shown_message = item.message.clone()
+        state.current = .Some(item)
+        effects.push(ToastEffect.Show { id, message: shown_message, kind, duration_ms: dur })
+    }
+    effects
+}
+
+/// Dismisses one toast by id (click/keyboard). Returns hide/show effects.
+priv fn toast_dismiss(mut state: ToastState, id: u64, now_ms: u64) -> Vec<ToastEffect> {
+    let effects: Vec<ToastEffect> = []
+    match state.current {
+        .Some(cur) => if cur.id == id {
+            effects.push(ToastEffect.Hide { id: cur.id })
+            state.current = .None
+            let next_eff = toast_tick(mut state, now_ms)
+            for e in move next_eff {
+                effects.push(e)
+            }
+        },
+        .None => (),
+    }
+    // Remove a queued toast if it was dismissed while waiting.
+    let kept: Vec<ToastItem> = Vec.with_capacity<ToastItem>(state.queue.len())
+    for q in state.queue {
+        if q.id != id {
+            kept.push(ToastItem {
+                id: q.id, tool: q.tool.clone(), message: q.message.clone(), kind: q.kind,
+                duration_ms: q.duration_ms, shown_at_ms: q.shown_at_ms,
+            })
+        }
+    }
+    state.queue = kept
+    effects
+}
+
+/// Next time a timer must wake for expiry, or `.None` when idle (no timer while
+/// hidden or empty — R2).
+priv fn toast_next_deadline_ms(state: ToastState) -> Option<u64> {
+    match state.current {
+        .Some(cur) => .Some(cur.shown_at_ms + cur.duration_ms),
+        .None => .None,
+    }
+}
+
+priv fn toast_visible(state: ToastState) -> Option<ToastItem> {
+    match state.current {
+        .Some(cur) => .Some(ToastItem {
+            id: cur.id, tool: cur.tool.clone(), message: cur.message.clone(), kind: cur.kind,
+            duration_ms: cur.duration_ms, shown_at_ms: cur.shown_at_ms,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn toast_queued_count(state: ToastState) -> u64 {
+    state.queue.len()
+}

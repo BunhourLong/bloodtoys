@@ -1,0 +1,140 @@
+namespace bloodtoys
+
+fn tc_env(config_dir: str) -> std.sys.EnvMap {
+    let m = std.sys.EnvMap.from([("BLOODTOYS_CONFIG_DIR", config_dir.clone())]) ?? std.sys.EnvMap.empty()
+    m
+}
+
+fn tc_write_config(text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.make_dir_all("cfg")?
+        std.sys.write_text("cfg/config.toml", text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+test "tool CLI parse errors print a strict usage message and exit 2" {
+    let env = tc_env("cfg")
+    let no_pipe: Option<PipeReply> = .None
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(no_pipe) } {
+        assert run_tool_cli([]).exit_code == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing tool id")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: BloodToys tool ID COMMAND [--json]")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_tool_cli(["sample"]).exit_code == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing command")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_tool_cli(["sample", "echo", "--bogus"]).exit_code == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown option")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_tool_cli(["Bad!", "show"]).exit_code == 2u8
+    }
+}
+
+test "tool CLI reports unknown tools and commands as usage errors (exit 2)" {
+    let env = tc_env("cfg")
+    let no_pipe: Option<PipeReply> = .None
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(no_pipe) } {
+        assert run_tool_cli(["nope", "show"]).exit_code == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "unknown tool: nope\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_tool_cli(["colorpicker", "nope"]).exit_code == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "unknown command for colorpicker: nope\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_tool_cli(["colorpicker", "nope", "--json"]).exit_code == 2u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("{\"ok\":false,\"exit\":2,\"message\":\"unknown command for colorpicker: nope\"}")
+        assert out.ends_with("}\n")
+    }
+}
+
+test "tool CLI refuses a tool that is off with exit 3 and honours --json" {
+    let env = tc_env("cfg")
+    let no_pipe: Option<PipeReply> = .None
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(no_pipe) } {
+        // Defaults: only Launch is on (D2); sample is off.
+        assert run_tool_cli(["sample", "echo", "hi"]).exit_code == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "tool is off: sample\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_tool_cli(["sample", "echo", "hi", "--json"]).exit_code == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":false,\"exit\":3,\"message\":\"tool is off: sample\"}\n"
+    }
+}
+
+test "tool CLI runs an enabled child tool locally and prints its result" {
+    let env = tc_env("cfg")
+    let no_pipe: Option<PipeReply> = .None
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(no_pipe) } {
+        assert tc_write_config("[tools.sample]\nenabled = true\n")
+        assert run_tool_cli(["sample", "echo", "hello", "world"]).exit_code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "hello world\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_tool_cli(["sample", "hold"]).exit_code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "holding\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_tool_cli(["sample", "echo", "a b", "--json"]).exit_code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"exit\":0,\"message\":\"a b\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        // A tool whose handler does not exist yet fails with exit 1 and a reason.
+        assert tc_write_config("[tools.sample]\nenabled = true\n[tools.colorpicker]\nenabled = true\n")
+        assert run_tool_cli(["colorpicker", "pick"]).exit_code == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "not available yet\n"
+    }
+}
+
+test "tool CLI hands the request to a running instance and prints its reply" {
+    let env = tc_env("cfg")
+    let reply = PipeReply { code: .Ok, message: "from running app" }
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(Option.Some(reply)) } {
+        // No config is needed: the running instance owns the live host state.
+        assert run_tool_cli(["launch", "show"]).exit_code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "from running app\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_tool_cli(["launch", "show", "--json"]).exit_code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"ok\":true,\"exit\":0,\"message\":\"from running app\"}\n"
+    }
+    let env2 = tc_env("cfg")
+    let fail_reply = PipeReply { code: .ToolOff, message: "tool is off: launch" }
+    provide { std.sys.Env.Fixed(move env2), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(Option.Some(fail_reply)) } {
+        assert run_tool_cli(["launch", "show"]).exit_code == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "tool is off: launch\n"
+    }
+}
+
+test "tool CLI local launch show asks the app to start the launcher" {
+    let env = tc_env("cfg")
+    let no_pipe: Option<PipeReply> = .None
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(no_pipe) } {
+        let out = run_tool_cli(["launch", "show"])
+        assert out.exit_code == 0u8
+        assert out.launch_show
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let out2 = run_tool_cli(["sample", "echo"])
+        assert out2.exit_code == 3u8
+        assert !out2.launch_show
+    }
+    let env3 = tc_env("cfg")
+    let no_pipe3: Option<PipeReply> = .None
+    provide { std.sys.Env.Fixed(move env3), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(no_pipe3) } {
+        assert tc_write_config("[tools.launch]\nenabled = false\n")
+        let out = run_tool_cli(["launch", "show"])
+        assert out.exit_code == 3u8
+        assert !out.launch_show
+        assert std.sys.Stdio.Capture.stdout_text()? == "tool is off: launch\n"
+    }
+}
+
+test "tool CLI reports invalid config as a failed command (exit 1)" {
+    let env = tc_env("cfg")
+    let no_pipe: Option<PipeReply> = .None
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs, LiveFsAtomic, std.sys.Stdio.Capture, FakeToolPipe(no_pipe) } {
+        assert tc_write_config("[tools.zones]\nouterGap = \"bad\"\n")
+        assert run_tool_cli(["zones", "layout"]).exit_code == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("failed:")
+        assert out.contains("tools.zones.outerGap")
+    }
+}

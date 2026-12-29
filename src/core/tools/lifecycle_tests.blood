@@ -1,0 +1,546 @@
+namespace bloodtoys
+
+fn lc_host() -> ToolHostState {
+    let entries = tool_registry()
+    let configs = tools_config_defaults(entries.view_of(), .None)
+    tool_host_new(entries.view_of(), configs.view_of())
+}
+
+fn lc_host_with(text: str) -> ToolHostState {
+    let entries = tool_registry()
+    let configs = match tools_config_resolve(entries.view_of(), .Some(text.clone()), .None) {
+        .Ok(c) => c,
+        .Err(e) => {
+            assert config_error_text(e) == ""
+            tools_config_defaults(entries.view_of(), .None)
+        }
+    }
+    tool_host_new(entries.view_of(), configs.view_of())
+}
+
+fn lc_start_token(effects: [HostEffect], id: str) -> Option<u64> {
+    for e in effects {
+        match e {
+            .StartResident { id: eid, token } => if eid == id { return .Some(token) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn lc_reconfig_token(effects: [HostEffect], id: str) -> Option<u64> {
+    for e in effects {
+        match e {
+            .ReconfigureResident { id: eid, token } => if eid == id { return .Some(token) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn lc_spawn_handle(effects: [HostEffect], id: str) -> Option<u64> {
+    for e in effects {
+        match e {
+            .SpawnChild { id: eid, handle, .. } => if eid == id { return .Some(handle) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn lc_has_stop(effects: [HostEffect], id: str) -> bool {
+    for e in effects {
+        match e {
+            .StopResident { id: eid } => if eid == id { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn lc_has_terminate(effects: [HostEffect], id: str, handle: u64) -> bool {
+    for e in effects {
+        match e {
+            .TerminateChild { id: eid, handle: h } => if eid == id && h == handle { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn lc_has_focus(effects: [HostEffect], id: str) -> bool {
+    for e in effects {
+        match e {
+            .FocusChild { id: eid, .. } => if eid == id { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn lc_has_invoke(effects: [HostEffect], id: str, command: str) -> bool {
+    for e in effects {
+        match e {
+            .InvokeResident { id: eid, command: cmd, .. } => if eid == id && cmd == command { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn lc_has_notify(effects: [HostEffect], tool: str) -> bool {
+    for e in effects {
+        match e {
+            .Notify { tool: tid, .. } => if tid == tool { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn lc_log_count(effects: [HostEffect]) -> u64 {
+    let n: u64 = 0u64
+    for e in effects {
+        match e {
+            .Log { .. } => n += 1u64,
+            _ => (),
+        }
+    }
+    n
+}
+
+fn lc_status_phase(host: ToolHostState, id: str) -> Option<ToolPhase> {
+    match tool_host_status(host, id) {
+        .Some(s) => .Some(s.phase),
+        .None => .None,
+    }
+}
+
+fn lc_entries() -> Vec<ToolEntry> {
+    tool_registry()
+}
+
+test "initial host is silent: only launch on and nothing running yet" {
+    let host = lc_host()
+    let launch = tool_host_status(host, "launch")
+    let .Some(l) = launch else { assert false; return }
+    assert l.enabled
+    assert l.phase is .Off
+    assert tool_resources_zero(tool_host_resource_totals(host))
+    let zones = tool_host_status(host, "zones")
+    let .Some(z) = zones else { assert false; return }
+    assert !z.enabled
+    assert z.phase is .Off
+    assert tool_host_index(host, "missing") is .None
+    assert tool_host_status(host, "missing") is .None
+}
+
+test "start_all starts enabled tools only and collector counts resources" {
+    let host = lc_host()
+    let effects = tool_host_start_all(mut host)
+    let token = match lc_start_token(effects.view_of(), "launch") {
+        .Some(t) => t,
+        .None => { assert false; 0u64 },
+    }
+    assert lc_start_token(effects.view_of(), "zones") is .None
+    assert lc_status_phase(host, "launch") is .Some(.Starting)
+    let totals = tool_host_resource_totals(host)
+    assert totals.hotkeys == 1u64
+    assert totals.threads == 1u64
+    assert totals.windows == 1u64
+    assert totals.timers == 0u64
+    // A second start_all while starting does not duplicate effects.
+    let again = tool_host_start_all(mut host)
+    assert again.len() == 0u64
+    let started = tool_host_resident_started(mut host, "launch", token)
+    assert started.len() == 0u64
+    assert lc_status_phase(host, "launch") is .Some(.Running)
+    // Every other tool stays off with zero resources.
+    let z = tool_host_status(host, "zones")
+    let .Some(zones) = z else { return }
+    assert tool_resources_zero(zones.resources)
+}
+
+test "turning every tool off leaves zero hotkeys, threads, windows and timers" {
+    let host = lc_host()
+    // Enable every resident tool and start them all so the ledger is non-zero.
+    let entries = lc_entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].kind is .Resident {
+            let _ = tool_host_set_enabled(mut host, entries[i].id, true)
+        }
+        i += 1u64
+    }
+    let _ = tool_host_start_all(mut host)
+    let before = tool_host_resource_totals(host)
+    assert before.threads > 0u64
+    assert before.hotkeys > 0u64
+    assert before.windows > 0u64
+    // Trigger a child so its status timer is counted too.
+    let _ = tool_host_set_enabled(mut host, "sample", true)
+    let plan = tool_host_trigger(mut host, entries.view_of(), "sample", "hold", [])
+    assert plan.code is .Ok
+    let handle = match lc_spawn_handle(plan.effects.view_of(), "sample") {
+        .Some(h) => h,
+        .None => { assert false; 0u64 },
+    }
+    let _ = tool_host_child_spawned(mut host, "sample", handle)
+    let before2 = tool_host_resource_totals(host)
+    assert before2.timers == 1u64
+    // Now disable every tool.
+    let j: u64 = 0u64
+    while j < entries.len() {
+        let _ = tool_host_set_enabled(mut host, entries[j].id, false)
+        j += 1u64
+    }
+    let after = tool_host_resource_totals(host)
+    assert tool_resources_zero(after)
+    assert after.hotkeys == 0u64 && after.threads == 0u64 && after.windows == 0u64 && after.timers == 0u64
+    // And starting again with everything off produces no work.
+    let idle = tool_host_start_all(mut host)
+    assert idle.len() == 0u64
+}
+
+test "a tool that fails to start shows failed with a reason while others keep running" {
+    let host = lc_host_with("[tools.launch]\nenabled = true\n[tools.zones]\nenabled = true\n")
+    let effects = tool_host_start_all(mut host)
+    let launch_token = match lc_start_token(effects.view_of(), "launch") {
+        .Some(t) => t,
+        .None => { assert false; 0u64 },
+    }
+    let zones_token = match lc_start_token(effects.view_of(), "zones") {
+        .Some(t) => t,
+        .None => { assert false; 0u64 },
+    }
+    let _ = tool_host_resident_started(mut host, "launch", launch_token)
+    let failed = tool_host_resident_failed(mut host, "zones", zones_token, "hotkey taken")
+    assert lc_has_notify(failed.view_of(), "zones")
+    assert lc_log_count(failed.view_of()) >= 1u64
+    let z = tool_host_status(host, "zones")
+    let .Some(zones) = z else { return }
+    assert zones.phase is .Failed
+    assert zones.reason == "failed to start: hotkey taken"
+    assert tool_resources_zero(zones.resources)
+    let l = tool_host_status(host, "launch")
+    let .Some(launch) = l else { return }
+    assert launch.phase is .Running
+    // Reconfiguring the failed tool later retries cleanly.
+    let re = tool_host_reconfigure(mut host, match tools_config_resolve(lc_entries().view_of(), .Some("[tools.launch]\nenabled = true\n[tools.zones]\nenabled = true\nouterGap = 20\n"), .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; Vec.new<ToolStateConfig>() },
+    })
+    let token2 = match lc_reconfig_token(re.view_of(), "zones") {
+        .Some(t) => t,
+        .None => { assert false; 0u64 },
+    }
+    let _ = tool_host_resident_reconfigured(mut host, "zones", token2)
+    let z2 = tool_host_status(host, "zones")
+    let .Some(zones2) = z2 else { return }
+    assert zones2.phase is .Running
+}
+
+test "stop is safe mid-start and stale start events are cleaned up" {
+    let host = lc_host()
+    let effects = tool_host_start_all(mut host)
+    let token = match lc_start_token(effects.view_of(), "launch") {
+        .Some(t) => t,
+        .None => { assert false; 0u64 },
+    }
+    let stop = tool_host_set_enabled(mut host, "launch", false)
+    assert lc_has_stop(stop.view_of(), "launch")
+    assert tool_resources_zero(tool_host_resource_totals(host))
+    assert lc_status_phase(host, "launch") is .Some(.Off)
+    // Late Started for the cancelled token must not revive the tool.
+    let late = tool_host_resident_started(mut host, "launch", token)
+    assert lc_has_stop(late.view_of(), "launch")
+    let l = tool_host_status(host, "launch")
+    let .Some(launch) = l else { return }
+    assert launch.phase is .Off
+    assert !launch.enabled
+    // Stopping an already stopped tool is a no-op.
+    let noop = tool_host_set_enabled(mut host, "launch", false)
+    assert noop.len() == 0u64
+}
+
+test "reconfigure changes hotkeys live and disabling via config stops the tool" {
+    let host = lc_host()
+    let effects = tool_host_start_all(mut host)
+    let token = match lc_start_token(effects.view_of(), "launch") {
+        .Some(t) => t,
+        .None => { assert false; 0u64 },
+    }
+    let _ = tool_host_resident_started(mut host, "launch", token)
+    let configs = match tools_config_resolve(lc_entries().view_of(), .Some("[tools.launch]\nenabled = true\n[tools.launch.hotkeys]\nshow = \"Ctrl+Alt+L\"\n"), .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; Vec.new<ToolStateConfig>() },
+    }
+    let re = tool_host_reconfigure(mut host, configs.view_of())
+    let token2 = match lc_reconfig_token(re.view_of(), "launch") {
+        .Some(t) => t,
+        .None => { assert false; 0u64 },
+    }
+    assert lc_status_phase(host, "launch") is .Some(.Starting)
+    // No duplicate start effect; reconfigure replaces the old hotkey.
+    assert lc_start_token(re.view_of(), "launch") is .None
+    let _ = tool_host_resident_reconfigured(mut host, "launch", token2)
+    assert lc_status_phase(host, "launch") is .Some(.Running)
+    // Same config again is a no-op.
+    let again = tool_host_reconfigure(mut host, configs.view_of())
+    assert again.len() == 0u64
+    // Clearing the hotkey drops the hotkey count but keeps launch's window.
+    let cleared = match tools_config_resolve(lc_entries().view_of(), .Some("[tools.launch]\nenabled = true\n[tools.launch.hotkeys]\nshow = \"\"\n"), .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; Vec.new<ToolStateConfig>() },
+    }
+    let re2 = tool_host_reconfigure(mut host, cleared.view_of())
+    let token3 = match lc_reconfig_token(re2.view_of(), "launch") {
+        .Some(t) => t,
+        .None => { assert false; 0u64 },
+    }
+    let _ = tool_host_resident_reconfigured(mut host, "launch", token3)
+    let totals = tool_host_resource_totals(host)
+    assert totals.hotkeys == 0u64
+    assert totals.windows == 1u64
+    // Disabling through config stops it and releases everything.
+    let off = match tools_config_resolve(lc_entries().view_of(), .Some("[tools.launch]\nenabled = false\n"), .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; Vec.new<ToolStateConfig>() },
+    }
+    let re3 = tool_host_reconfigure(mut host, off.view_of())
+    assert lc_has_stop(re3.view_of(), "launch")
+    assert tool_resources_zero(tool_host_resource_totals(host))
+    assert lc_status_phase(host, "launch") is .Some(.Off)
+}
+
+test "reconfigure failure keeps the reason and other tools running" {
+    let host = lc_host_with("[tools.launch]\nenabled = true\n[tools.zones]\nenabled = true\n")
+    let effects = tool_host_start_all(mut host)
+    let lt = match lc_start_token(effects.view_of(), "launch") { .Some(t) => t, .None => 0u64 }
+    let zt = match lc_start_token(effects.view_of(), "zones") { .Some(t) => t, .None => 0u64 }
+    let _ = tool_host_resident_started(mut host, "launch", lt)
+    let _ = tool_host_resident_started(mut host, "zones", zt)
+    let configs = match tools_config_resolve(lc_entries().view_of(), .Some("[tools.launch]\nenabled = true\n[tools.zones]\nenabled = true\nouterGap = 30\n"), .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; Vec.new<ToolStateConfig>() },
+    }
+    let re = tool_host_reconfigure(mut host, configs.view_of())
+    let zt2 = match lc_reconfig_token(re.view_of(), "zones") { .Some(t) => t, .None => 0u64 }
+    let fail = tool_host_resident_failed(mut host, "zones", zt2, "bad geometry")
+    assert fail.len() >= 2u64
+    let z = tool_host_status(host, "zones")
+    let .Some(zones) = z else { return }
+    assert zones.phase is .Failed
+    assert zones.reason == "failed to apply settings: bad geometry"
+    let l = tool_host_status(host, "launch")
+    let .Some(launch) = l else { return }
+    assert launch.phase is .Running
+}
+
+test "trigger validates the registry, refuses off tools and dispatches resident commands" {
+    let host = lc_host()
+    let entries = lc_entries()
+    let unknown = tool_host_trigger(mut host, entries.view_of(), "nope", "show", [])
+    assert unknown.code is .Usage
+    assert tool_result_exit_code(unknown.code) == 2u8
+    assert unknown.message.contains("nope")
+    let unknown_cmd = tool_host_trigger(mut host, entries.view_of(), "launch", "nope", [])
+    assert unknown_cmd.code is .Usage
+    assert unknown_cmd.message.contains("launch")
+    assert tool_result_exit_code(unknown_cmd.code) == 2u8
+    let off = tool_host_trigger(mut host, entries.view_of(), "zones", "layout", [])
+    assert off.code is .ToolOff
+    assert tool_result_exit_code(off.code) == 3u8
+    assert off.message.contains("zones")
+    // Launch is still starting until its Started event.
+    let starting = tool_host_trigger(mut host, entries.view_of(), "launch", "show", [])
+    assert starting.code is .Failed
+    let effects = tool_host_start_all(mut host)
+    let token = match lc_start_token(effects.view_of(), "launch") { .Some(t) => t, .None => 0u64 }
+    let _ = tool_host_resident_started(mut host, "launch", token)
+    let ok = tool_host_trigger(mut host, entries.view_of(), "launch", "show", [])
+    assert ok.code is .Ok
+    assert tool_result_exit_code(ok.code) == 0u8
+    assert lc_has_invoke(ok.effects.view_of(), "launch", "show")
+}
+
+test "child trigger spawns once, focuses a second start, and reports spawn failure" {
+    let host = lc_host_with("[tools.sample]\nenabled = true\n")
+    let entries = lc_entries()
+    let plan = tool_host_trigger(mut host, entries.view_of(), "sample", "hold", ["--demo"])
+    assert plan.code is .Ok
+    let handle = match lc_spawn_handle(plan.effects.view_of(), "sample") { .Some(h) => h, .None => { assert false; 0u64 } }
+    assert lc_status_phase(host, "sample") is .Some(.Starting)
+    // Second press while spawn is in flight focuses instead of spawning a duplicate (E18).
+    let second = tool_host_trigger(mut host, entries.view_of(), "sample", "hold", [])
+    assert second.code is .Ok
+    assert second.message == "already running"
+    assert lc_has_focus(second.effects.view_of(), "sample")
+    assert lc_spawn_handle(second.effects.view_of(), "sample") is .None
+    let spawned = tool_host_child_spawned(mut host, "sample", handle)
+    assert spawned.len() == 0u64
+    assert lc_status_phase(host, "sample") is .Some(.Running)
+    let third = tool_host_trigger(mut host, entries.view_of(), "sample", "hold", [])
+    assert third.code is .Ok
+    assert lc_has_focus(third.effects.view_of(), "sample")
+    assert lc_spawn_handle(third.effects.view_of(), "sample") is .None
+    // Stop between spawn and exit: expected exit is logged, not counted as a crash.
+    let stop = tool_host_set_enabled(mut host, "sample", false)
+    assert lc_has_terminate(stop.view_of(), "sample", handle)
+    assert tool_resources_zero(tool_host_resource_totals(host))
+    let ended = tool_host_child_exited(mut host, "sample", handle, 1i32, 1000u64)
+    assert lc_log_count(ended.view_of()) == 1u64
+    assert !lc_has_notify(ended.view_of(), "sample")
+    let status = tool_host_status(host, "sample")
+    let .Some(s) = status else { return }
+    assert s.phase is .Off
+    assert s.crash_count == 0u64
+    assert s.resources.timers == 0u64
+    // Spawn failure marks failed with a reason and others stay untouched.
+    let p2 = tool_host_set_enabled(mut host, "sample", true)
+    assert p2.len() == 0u64
+    let plan2 = tool_host_trigger(mut host, entries.view_of(), "sample", "echo", [])
+    let h2 = match lc_spawn_handle(plan2.effects.view_of(), "sample") { .Some(h) => h, .None => 0u64 }
+    let fail = tool_host_child_spawn_failed(mut host, "sample", h2, "exe missing")
+    assert lc_has_notify(fail.view_of(), "sample")
+    let failed = tool_host_status(host, "sample")
+    let .Some(f) = failed else { return }
+    assert f.phase is .Failed
+    assert f.reason == "failed to start: exe missing"
+    assert tool_host_resource_totals(host).timers == 0u64
+}
+
+test "child exit code 0 is logged and leaves the child tool ready" {
+    let host = lc_host_with("[tools.sample]\nenabled = true\n")
+    let entries = lc_entries()
+    let plan = tool_host_trigger(mut host, entries.view_of(), "sample", "echo", ["hi"])
+    let handle = match lc_spawn_handle(plan.effects.view_of(), "sample") { .Some(h) => h, .None => 0u64 }
+    let _ = tool_host_child_spawned(mut host, "sample", handle)
+    let out = tool_host_child_exited(mut host, "sample", handle, 0i32, 500u64)
+    assert lc_log_count(out.view_of()) == 1u64
+    let s = tool_host_status(host, "sample")
+    let .Some(st) = s else { return }
+    assert st.phase is .Running
+    assert st.reason == ""
+    assert st.crash_count == 0u64
+    assert st.resources.timers == 0u64
+    // Another trigger starts a fresh process successfully.
+    let again = tool_host_trigger(mut host, entries.view_of(), "sample", "echo", [])
+    assert again.code is .Ok
+    assert lc_spawn_handle(again.effects.view_of(), "sample") is .Some(_)
+}
+
+test "three crashes in 60 s stop automatic restarts and show the failure" {
+    let host = lc_host_with("[tools.sample]\nenabled = true\n")
+    let entries = lc_entries()
+    let plan = tool_host_trigger(mut host, entries.view_of(), "sample", "hold", [])
+    let first = lc_spawn_handle(plan.effects.view_of(), "sample")
+    let handle = match first { .Some(h) => h, .None => 0u64 }
+    let _ = tool_host_child_spawned(mut host, "sample", handle)
+
+    // First crash at 1 s: logged, counted, restarted with a new handle.
+    let c1 = tool_host_child_exited(mut host, "sample", handle, 7i32, 1000u64)
+    assert lc_log_count(c1.view_of()) >= 2u64
+    let next1 = match lc_spawn_handle(c1.view_of(), "sample") { .Some(h) => h, .None => { assert false; 0u64 } }
+    assert next1 != handle
+    let s1 = tool_host_status(host, "sample")
+    let .Some(st1) = s1 else { return }
+    assert st1.crash_count == 1u64
+    assert st1.phase is .Starting
+    assert !st1.auto_restart_suppressed
+    assert lc_status_phase(host, "sample") is .Some(.Starting)
+    let _ = tool_host_child_spawned(mut host, "sample", next1)
+    assert lc_status_phase(host, "sample") is .Some(.Running)
+
+    // Second crash at 2 s: restarted again.
+    let c2 = tool_host_child_exited(mut host, "sample", next1, 7i32, 2000u64)
+    let next2 = match lc_spawn_handle(c2.view_of(), "sample") { .Some(h) => h, .None => { assert false; 0u64 } }
+    let _ = tool_host_child_spawned(mut host, "sample", next2)
+    let s2 = tool_host_status(host, "sample")
+    let .Some(st2) = s2 else { return }
+    assert st2.crash_count == 2u64
+    assert !st2.auto_restart_suppressed
+
+    // Third crash at 3 s: no restart, failed with reason and notice.
+    let c3 = tool_host_child_exited(mut host, "sample", next2, 7i32, 3000u64)
+    assert lc_spawn_handle(c3.view_of(), "sample") is .None
+    assert lc_has_notify(c3.view_of(), "sample")
+    let s3 = tool_host_status(host, "sample")
+    let .Some(st3) = s3 else { return }
+    assert st3.phase is .Failed
+    assert st3.auto_restart_suppressed
+    assert st3.reason == "stopped after 3 crashes in 60 s"
+    assert st3.crash_count == 3u64
+    assert st3.resources.timers == 0u64
+    // Triggering manually after the limit retries once and clears the crash window.
+    let retry = tool_host_trigger(mut host, entries.view_of(), "sample", "hold", [])
+    assert retry.code is .Ok
+    assert lc_spawn_handle(retry.effects.view_of(), "sample") is .Some(_)
+    let s4 = tool_host_status(host, "sample")
+    let .Some(st4) = s4 else { return }
+    assert st4.crash_count == 0u64
+    assert !st4.auto_restart_suppressed
+}
+
+test "crash window rolls: an old crash drops out before the third within 60 s" {
+    let host = lc_host_with("[tools.sample]\nenabled = true\n")
+    let entries = lc_entries()
+    let plan = tool_host_trigger(mut host, entries.view_of(), "sample", "hold", [])
+    let h0 = match lc_spawn_handle(plan.effects.view_of(), "sample") { .Some(h) => h, .None => 0u64 }
+    let _ = tool_host_child_spawned(mut host, "sample", h0)
+    let c1 = tool_host_child_exited(mut host, "sample", h0, 2i32, 1000u64)
+    let h1 = match lc_spawn_handle(c1.view_of(), "sample") { .Some(h) => h, .None => 0u64 }
+    let _ = tool_host_child_spawned(mut host, "sample", h1)
+    let c2 = tool_host_child_exited(mut host, "sample", h1, 2i32, 30000u64)
+    let h2 = match lc_spawn_handle(c2.view_of(), "sample") { .Some(h) => h, .None => 0u64 }
+    let _ = tool_host_child_spawned(mut host, "sample", h2)
+    // Third crash at 61.5 s: first crash (1 s) is older than 60 s and pruned.
+    let c3 = tool_host_child_exited(mut host, "sample", h2, 2i32, 61500u64)
+    let h3 = match lc_spawn_handle(c3.view_of(), "sample") { .Some(h) => h, .None => { assert false; 0u64 } }
+    let s = tool_host_status(host, "sample")
+    let .Some(st) = s else { return }
+    assert st.crash_count == 2u64
+    assert !st.auto_restart_suppressed
+    assert lc_status_phase(host, "sample") is .Some(.Starting)
+    let _ = tool_host_child_spawned(mut host, "sample", h3)
+}
+
+test "stopping while a child spawn is in flight terminates the late process" {
+    let host = lc_host_with("[tools.sample]\nenabled = true\n")
+    let entries = lc_entries()
+    let plan = tool_host_trigger(mut host, entries.view_of(), "sample", "hold", [])
+    let handle = match lc_spawn_handle(plan.effects.view_of(), "sample") { .Some(h) => h, .None => 0u64 }
+    let stop = tool_host_set_enabled(mut host, "sample", false)
+    assert stop.len() == 0u64
+    assert lc_status_phase(host, "sample") is .Some(.Off)
+    assert tool_resources_zero(tool_host_resource_totals(host))
+    let late = tool_host_child_spawned(mut host, "sample", handle)
+    assert lc_has_terminate(late.view_of(), "sample", handle)
+    assert lc_status_phase(host, "sample") is .Some(.Off)
+    assert !tool_host_has_child_process(host)
+}
+
+test "stale resident start after a newer reconfigure does not stop the newer activation" {
+    let host = lc_host()
+    let effects = tool_host_start_all(mut host)
+    let token1 = match lc_start_token(effects.view_of(), "launch") { .Some(t) => t, .None => { assert false; 0u64 } }
+    let configs = match tools_config_resolve(lc_entries().view_of(), .Some("[tools.launch]\nenabled = true\n[tools.launch.hotkeys]\nshow = \"Ctrl+Alt+L\"\n"), .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; Vec.new<ToolStateConfig>() },
+    }
+    let re = tool_host_reconfigure(mut host, configs.view_of())
+    let token2 = match lc_reconfig_token(re.view_of(), "launch") { .Some(t) => t, .None => { assert false; 0u64 } }
+    assert token2 != token1
+    // Late success of the superseded start: ignored, no StopResident for the newer activation.
+    let stale = tool_host_resident_started(mut host, "launch", token1)
+    assert stale.len() == 0u64
+    let mid = tool_host_status(host, "launch")
+    let .Some(ms) = mid else { return }
+    assert ms.phase is .Starting
+    // Newer reconfigure success completes normally.
+    let ok = tool_host_resident_reconfigured(mut host, "launch", token2)
+    assert ok.len() == 0u64
+    let done = tool_host_status(host, "launch")
+    let .Some(fs) = done else { return }
+    assert fs.phase is .Running
+}

@@ -1,0 +1,301 @@
+namespace bloodtoys
+
+/// Time between runtime checks while a child process or toast is active. No
+/// timer exists when the runtime is idle (R2).
+pub const TOOL_RUNTIME_POLL_MS: u64 = 250u64
+
+/// One live child process tracked by the runtime, keyed by the pure host handle.
+@derive(Eq, Show)
+pub struct HostChild {
+    pub host_handle: u64
+    pub tool_id: str
+    pub child: ToolChildHandle
+}
+
+/// Runtime wrapper around the pure host state plus process handles, toasts and
+/// logs. Lives on the UI thread; pipe/tray/CLI events enter through it.
+/// Captured completion of one child process (used to answer a CLI hand-over).
+@derive(Eq, Show)
+pub struct RuntimeChildExit {
+    pub tool_id: str
+    pub host_handle: u64
+    pub exit_code: i32
+    pub output: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ToolHostRuntime {
+    pub state: ToolHostState = ToolHostState {}
+    pub entries: Vec<ToolEntry> = []
+    pub configs: Vec<ToolStateConfig> = []
+    pub children: Vec<HostChild> = []
+    pub toasts: ToastState = ToastState {}
+    pub logs: Vec<str> = []
+    pub last_exit: Option<RuntimeChildExit> = .None
+}
+
+priv fn tool_host_runtime_new(entries: Vec<ToolEntry>, configs: Vec<ToolStateConfig>) -> ToolHostRuntime {
+    let rt = ToolHostRuntime {}
+    rt.state = tool_host_new(entries.view_of(), configs.view_of())
+    rt.entries = entries.clone()
+    rt.configs = configs.clone()
+    rt
+}
+
+priv fn tool_host_runtime_has_work(rt: ToolHostRuntime) -> bool {
+    if rt.children.len() > 0u64 {
+        return true
+    }
+    // Queued toasts also need the tick while full-screen so they can appear
+    // once the full-screen app ends.
+    if rt.toasts.queue.len() > 0u64 {
+        return true
+    }
+    match toast_visible(rt.toasts) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Next time the UI timer must call `tool_host_runtime_tick`; `.None` when idle.
+priv fn tool_host_runtime_next_deadline_ms(rt: ToolHostRuntime, now_ms: u64) -> Option<u64> {
+    if tool_host_runtime_has_work(rt) {
+        return .Some(now_ms + TOOL_RUNTIME_POLL_MS)
+    }
+    .None
+}
+
+priv fn runtime_emit_toast_effects(effects: [ToastEffect]) needs { ToastOverlay } {
+    for e in effects {
+        match e {
+            .Show { id, message, kind, duration_ms } => ToastOverlay.show(id, message, kind, duration_ms),
+            .Hide { id } => ToastOverlay.hide(id),
+        }
+    }
+}
+
+priv fn runtime_show_toast(mut rt: ToolHostRuntime, tool: str, message: str, kind: ToastKind, now_ms: u64) needs { ToastOverlay, FullscreenProbe } {
+    let fs = FullscreenProbe.active()
+    let fs_effects = toast_set_fullscreen(mut rt.toasts, fs, now_ms)
+    runtime_emit_toast_effects(fs_effects.view_of())
+    let eff = toast_request(mut rt.toasts, tool, message, kind, TOAST_DEFAULT_MS, now_ms)
+    runtime_emit_toast_effects(eff.view_of())
+}
+
+priv fn runtime_tick_toasts(mut rt: ToolHostRuntime, now_ms: u64) needs { ToastOverlay, FullscreenProbe } {
+    let fs = FullscreenProbe.active()
+    let fs_effects = toast_set_fullscreen(mut rt.toasts, fs, now_ms)
+    runtime_emit_toast_effects(fs_effects.view_of())
+    let tick_effects = toast_tick(mut rt.toasts, now_ms)
+    runtime_emit_toast_effects(tick_effects.view_of())
+}
+
+priv fn runtime_child_index(rt: ToolHostRuntime, host_handle: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rt.children.len() {
+        if rt.children[i].host_handle == host_handle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Outcome of applying effects: first command failure and any backend message.
+@derive(Eq, Show)
+pub struct RuntimeApplyOutcome {
+    pub error: str = ""
+    pub message: str = ""
+}
+
+/// Applies host effects (including chained effects from backend results).
+priv fn tool_host_runtime_apply_outcome(mut rt: ToolHostRuntime, effects: Vec<HostEffect>, now_ms: u64) -> RuntimeApplyOutcome needs { ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe } {
+    let out = RuntimeApplyOutcome {}
+    let queue: Vec<HostEffect> = effects.clone()
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let eff = queue[qi].clone()
+        qi += 1u64
+        let more: Vec<HostEffect> = []
+        match eff {
+            .StartResident { id, token } => {
+                let cfg = match tool_state_find(rt.configs.view_of(), id) {
+                    .Some(c) => c,
+                    .None => ToolStateConfig { id: id.clone() },
+                }
+                match ResidentTools.start(id, cfg) {
+                    .Ok(()) => {
+                        let e = tool_host_resident_started(mut rt.state, id, token)
+                        for x in move e { more.push(x) }
+                    }
+                    .Err(reason) => {
+                        let e = tool_host_resident_failed(mut rt.state, id, token, reason)
+                        for x in move e { more.push(x) }
+                    }
+                }
+            }
+            .ReconfigureResident { id, token } => {
+                let cfg = match tool_state_find(rt.configs.view_of(), id) {
+                    .Some(c) => c,
+                    .None => ToolStateConfig { id: id.clone() },
+                }
+                match ResidentTools.reconfigure(id, cfg) {
+                    .Ok(()) => {
+                        let e = tool_host_resident_reconfigured(mut rt.state, id, token)
+                        for x in move e { more.push(x) }
+                    }
+                    .Err(reason) => {
+                        let e = tool_host_resident_failed(mut rt.state, id, token, reason)
+                        for x in move e { more.push(x) }
+                    }
+                }
+            }
+            .StopResident { id } => ResidentTools.stop(id),
+            .InvokeResident { id, command, args } => match ResidentTools.invoke(id, command, args) {
+                .Ok(msg) => if out.message.len() == 0u64 { out.message = msg },
+                .Err(reason) => if out.error.len() == 0u64 { out.error = reason },
+            },
+            .SpawnChild { id, command, args, handle } => {
+                let survive = match tool_find(rt.entries.view_of(), id) {
+                    .Some(entry) => entry.survive_parent,
+                    .None => false,
+                };
+                let req = ToolChildRequest { tool_id: id.clone(), command: command.clone(), args: args.clone() }
+                let encoded = tool_child_request_encode(req)
+                match ToolProcess.spawn_child(id, command, args, encoded, survive) {
+                    .Ok(child) => {
+                        rt.children.push(HostChild { host_handle: handle, tool_id: id.clone(), child })
+                        let e = tool_host_child_spawned(mut rt.state, id, handle)
+                        for x in move e { more.push(x) }
+                    }
+                    .Err(reason) => {
+                        if out.error.len() == 0u64 { out.error = reason.clone() }
+                        let e = tool_host_child_spawn_failed(mut rt.state, id, handle, reason)
+                        for x in move e { more.push(x) }
+                    }
+                }
+            }
+            .FocusChild { id, handle } => {
+                let _ = id
+                match runtime_child_index(rt, handle) {
+                    .Some(i) => {
+                        let child = rt.children[i].child
+                        let _ = ToolProcess.focus_child(child)
+                    }
+                    .None => (),
+                }
+            }
+            .TerminateChild { id, handle } => {
+                let _ = id
+                match runtime_child_index(rt, handle) {
+                    .Some(i) => {
+                        let child = rt.children[i].child
+                        ToolProcess.terminate_child(child)
+                    }
+                    .None => (),
+                }
+            }
+            .Log { text } => rt.logs.push(text),
+            .Notify { tool, message } => runtime_show_toast(mut rt, tool, message, .Error, now_ms),
+        }
+        for x in move more {
+            queue.push(x)
+        }
+    }
+    out
+}
+
+/// Applies host effects and returns only the first failure reason.
+priv fn tool_host_runtime_apply(mut rt: ToolHostRuntime, effects: Vec<HostEffect>, now_ms: u64) -> str needs { ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe } {
+    tool_host_runtime_apply_outcome(mut rt, effects, now_ms).error
+}
+
+/// Triggers one tool command: pure validation/plan → backend effects → result.
+priv fn tool_host_runtime_command(mut rt: ToolHostRuntime, id: str, verb: str, args: [str], now_ms: u64) -> TriggerPlan needs { ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe } {
+    let plan = tool_host_trigger(mut rt.state, rt.entries.view_of(), id, verb, args)
+    if plan.code is .Ok && plan.effects.len() > 0u64 {
+        let outcome = tool_host_runtime_apply_outcome(mut rt, plan.effects, now_ms)
+        if outcome.error.len() > 0u64 {
+            plan.code = .Failed
+            let status_reason = match tool_host_status(rt.state, id) {
+                .Some(st) => st.reason.clone(),
+                .None => "",
+            }
+            if status_reason.len() > 0u64 {
+                plan.message = status_reason
+            } else {
+                plan.message = strings_format("lifecycle.failed.command", [StringArg { name: "reason", value: outcome.error }])
+            }
+        } else if plan.message.len() == 0u64 && outcome.message.len() > 0u64 {
+            plan.message = outcome.message
+        }
+    }
+    plan
+}
+
+/// Polls child exits and advances toast/full-screen state. Called from the UI
+/// timer only while `tool_host_runtime_has_work` is true.
+priv fn tool_host_runtime_tick(mut rt: ToolHostRuntime, now_ms: u64) needs { ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe } {
+    let exits: Vec<RuntimeChildExit> = []
+    let kept: Vec<HostChild> = []
+    let i: u64 = 0u64
+    while i < rt.children.len() {
+        let c = rt.children[i]
+        match ToolProcess.poll_exit(c.child) {
+            .Some(code) => {
+                let output = ToolProcess.take_output(c.child)
+                ToolProcess.close_child(c.child)
+                exits.push(RuntimeChildExit { tool_id: c.tool_id.clone(), host_handle: c.host_handle, exit_code: code, output })
+            }
+            .None => kept.push(HostChild { host_handle: c.host_handle, tool_id: c.tool_id.clone(), child: c.child }),
+        }
+        i += 1u64
+    }
+    rt.children = kept
+    for e in exits {
+        let tid = e.tool_id.clone()
+        let handle = e.host_handle
+        let code = e.exit_code
+        let output = e.output.clone()
+        let effects = tool_host_child_exited(mut rt.state, tid, handle, code, now_ms)
+        let _ = tool_host_runtime_apply(mut rt, effects, now_ms)
+        rt.last_exit = .Some(RuntimeChildExit { tool_id: tid, host_handle: handle, exit_code: code, output })
+    }
+    runtime_tick_toasts(mut rt, now_ms)
+}
+
+/// Queues the plural restore-replay toast ("Restored 1 change" / "Restored N changes").
+priv fn tool_host_runtime_restore_notice(mut rt: ToolHostRuntime, tool_id: str, replayed: u64, now_ms: u64) needs { ToastOverlay, FullscreenProbe } {
+    if replayed == 0u64 {
+        return
+    }
+    let name = tool_id_name(rt.entries.view_of(), tool_id)
+    let message = strings_plural("toast.restore_replayed", replayed, [StringArg { name: "tool", value: name }])
+    runtime_show_toast(mut rt, tool_id, message, .Info, now_ms)
+}
+
+/// Turns helpers: start every enabled tool through the backend, and reconfigure
+/// with a fresh config snapshot. Returns the first backend failure reason ("" ok).
+priv fn tool_host_runtime_start(mut rt: ToolHostRuntime, now_ms: u64) -> str needs { ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe } {
+    let effects = tool_host_start_all(mut rt.state)
+    tool_host_runtime_apply(mut rt, effects, now_ms)
+}
+
+priv fn tool_host_runtime_set_enabled(mut rt: ToolHostRuntime, id: str, enabled: bool, now_ms: u64) -> str needs { ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe } {
+    let effects = tool_host_set_enabled(mut rt.state, id, enabled)
+    tool_host_runtime_apply(mut rt, effects, now_ms)
+}
+
+priv fn tool_host_runtime_reconfigure(mut rt: ToolHostRuntime, configs: Vec<ToolStateConfig>, now_ms: u64) -> str needs { ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe } {
+    let effects = tool_host_reconfigure(mut rt.state, configs.view_of())
+    rt.configs = configs.clone()
+    tool_host_runtime_apply(mut rt, effects, now_ms)
+}
+
+/// Emits collected log lines to the bounded diagnostic log and clears them.
+priv fn tool_host_runtime_flush_logs(mut rt: ToolHostRuntime) needs { std.sys.Env, std.sys.Fs } {
+    for line in rt.logs {
+        log(line)
+    }
+    rt.logs.clear()
+}

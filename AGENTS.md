@@ -1,6 +1,6 @@
 # AGENTS.md — `bloodtoys`
 
-Open-source native Windows power tools written in Blood: a fast launcher (PowerToys Run / Command Palette replacement) and keyboard remapping (Keyboard Manager replacement), shipped as one portable `BloodToys.exe`. v1 scope is Launch + Keys + tray/settings. Performance is the product: every change must respect `plan/spec.md#4-performance-budgets`.
+Open-source native Windows power tools written in Blood: the complete PowerToys-style suite (Launch, Keys, windows, mouse, screen, clipboard, files, system, sharing; spec A13), shipped as one portable `BloodToys.exe`. Every tool is one registry entry and runs resident or as a short-lived child `BloodToys.exe --tool ID` (spec A14, C1). Performance is the product: every change must respect `plan/spec.md#4-performance-budgets`.
 
 ## Stack
 - Blood 0.0.25, pinned in `package.blood` (`toolchain: "0.0.25"`); `pkg/ui` + `ui.app` for native UI (Win32 + Direct3D 12 + DirectWrite on Windows); Win32 FFI behind services; first-party Blood packages (`toml`, `fuzzy`, …) where they fit. No .NET, WebView2, Electron or JS runtime.
@@ -15,11 +15,12 @@ Open-source native Windows power tools written in Blood: a fast launcher (PowerT
 
 ## Layout
 - `src/main.blood` — entry `bloodtoys.main`; CLI flags (`--version`, `--selftest`, `--bench`) and app bootstrap.
-- `src/core/` — pure, platform-free logic: keys/remap model, query parsing, ranking, calculator, config model.
-- `src/platform/` — platform service interfaces, Win32 FFI layers, fakes.
-- `src/providers/` — launcher providers (apps, files, windows, calculator, commands, history).
+- `src/core/` — pure, platform-free logic: keys/remap model, query parsing, ranking, calculator, config model, tool registry/lifecycle (`src/core/tools/`), string table (`src/core/strings/en.blood`).
+- `src/platform/` — platform service interfaces, Win32 FFI layers, fakes; tool process/pipe/restore/toast services (`tool_process*.blood`, `pipe*.blood`, `restore_journal*.blood`, `toast.blood`).
+- `src/app/` — startup/flags, launcher resident tool (`launcher_tool.blood`), tool host runtime (`tool_host.blood`), tool CLI and child entry (`tool_cli.blood`, `child_tool.blood`), panel app.
+- `src/tools/ID/` (glue), `src/core/ID/` (pure logic) and `src/platform/ID*` (Win32) per tool task (C1). Launcher providers live in `src/core/launch/`.
 - `src/ui/` — `pkg/ui` screens: launcher panel, settings, tray.
-- `assets/` — `icon.ico` and static assets. `.github/workflows/` — CI and release. `docs/` — performance record, QA checklist. `design/` — disposable prototypes (task 05).
+- `assets/` — `icon.ico` and static assets. `.github/workflows/` — CI and release. `docs/` — performance record, QA checklist, `docs/interop.md`. `design/` — approved prototypes and approvals.
 - `plan/` — `spec.md`, `PLAN.md`, `tasks/` — local-only and gitignored; never stage, commit or push it.
 
 ## Model
@@ -30,7 +31,8 @@ Open-source native Windows power tools written in Blood: a fast launcher (PowerT
 - Never block the UI thread on disk, network, process spawns or indexing; no periodic timers while hidden; no blank frame on hotkey show.
 - TDD: tests first for behaviour; headless UI tests (`ui.FakeShell` / `Window.headless`) for UI logic; a real check through the normal entry point.
 - Win32 hooks/injection: never react to our own injected input; the hook callback only queues and returns; pass through when unsure.
-- Config writes are atomic with a last-good backup; never lose the user's `config.toml`.
+- Config writes are atomic with a last-good backup; never lose the user's `config.toml`. Tool settings live in `[tools.ID]`; disabled means zero hooks, hotkeys, threads, windows, timers or verbs (C2).
+- Tool commands appear in the launcher and as `BloodToys tool ID COMMAND [--json]` (exit 0 ok, 1 failed, 2 usage, 3 tool off); child request data goes over a private pipe, never a shared temp file.
 - No telemetry; no network calls except explicit user actions (web search or URI opens); no secrets in the repo.
 - Do not edit `plan/PLAN.md` outside closing your own task.
 

@@ -1,0 +1,641 @@
+namespace bloodtoys
+
+/// Runtime phase of one enabled tool.
+@derive(Copy, Eq, Show)
+pub enum ToolPhase {
+    Off
+    Starting
+    Running
+    Stopping
+    Failed
+}
+
+/// Resources a tool holds while active in the main process (C2). A disabled
+/// tool must hold zero of each.
+@derive(Copy, Eq, Show)
+pub struct ToolResources {
+    pub hotkeys: u64 = 0u64
+    pub threads: u64 = 0u64
+    pub windows: u64 = 0u64
+    pub timers: u64 = 0u64
+}
+
+priv fn tool_resources_zero(r: ToolResources) -> bool {
+    r.hotkeys == 0u64 && r.threads == 0u64 && r.windows == 0u64 && r.timers == 0u64
+}
+
+priv fn tool_resources_add(a: ToolResources, b: ToolResources) -> ToolResources {
+    ToolResources {
+        hotkeys: a.hotkeys + b.hotkeys,
+        threads: a.threads + b.threads,
+        windows: a.windows + b.windows,
+        timers: a.timers + b.timers,
+    }
+}
+
+/// One tool tracked by the host. Pure state; no services, clocks or IO.
+@derive(Eq, Show)
+pub struct ToolRuntime {
+    pub id: str
+    pub tool_name: str
+    pub kind: ToolKind
+    pub config: ToolStateConfig
+    pub enabled: bool = false
+    pub phase: ToolPhase = .Off
+    pub reason: str = ""
+    pub token: u64 = 0u64
+    pub child_handle: u64 = 0u64
+    pub pending_handle: u64 = 0u64
+    pub stopping_handle: u64 = 0u64
+    pub last_command: str = ""
+    pub last_args: Vec<str> = []
+    pub crash_times_ms: Vec<u64> = []
+    pub restart_count: u64 = 0u64
+    pub auto_restart_suppressed: bool = false
+    pub reconfiguring: bool = false
+    pub command_long_running: bool = true
+    pub resources: ToolResources = ToolResources {}
+    pub last_exit_code: i32 = 0i32
+}
+
+/// Whole-host pure state: every registry tool, its config and runtime state.
+/// The side-effect runtime in `src/app/tool_host.blood` applies the effects it
+/// returns; tests drive it with fakes or inspect effects directly.
+@derive(Eq, Show)
+pub struct ToolHostState {
+    pub tools: Vec<ToolRuntime> = []
+    pub next_handle: u64 = 1u64
+    pub next_token: u64 = 1u64
+    pub crash_limit: u64 = 3u64
+    pub crash_window_ms: u64 = 60_000u64
+}
+
+/// Side effects the runtime must perform for a state transition.
+@derive(Eq, Show)
+pub enum HostEffect {
+    StartResident { id: str, token: u64 }
+    ReconfigureResident { id: str, token: u64 }
+    StopResident { id: str }
+    InvokeResident { id: str, command: str, args: Vec<str> }
+    SpawnChild { id: str, command: str, args: Vec<str>, handle: u64 }
+    FocusChild { id: str, handle: u64 }
+    TerminateChild { id: str, handle: u64 }
+    Log { text: str }
+    Notify { tool: str, message: str }
+}
+
+/// CLI/trigger outcome codes mapped to the documented process exit codes.
+@derive(Copy, Eq, Show)
+pub enum ToolResultCode {
+    Ok
+    Failed
+    Usage
+    ToolOff
+}
+
+priv fn tool_result_exit_code(c: ToolResultCode) -> u8 {
+    match c {
+        .Ok => 0u8,
+        .Failed => 1u8,
+        .Usage => 2u8,
+        .ToolOff => 3u8,
+    }
+}
+
+/// Result of one trigger: a code/message plus effects still to apply.
+@derive(Eq, Show)
+pub struct TriggerPlan {
+    pub code: ToolResultCode
+    pub message: str = ""
+    pub effects: Vec<HostEffect> = []
+}
+
+/// Status view shown by Settings/tray and checked by tests.
+@derive(Eq, Show)
+pub struct ToolStatus {
+    pub id: str
+    pub enabled: bool
+    pub phase: ToolPhase
+    pub reason: str
+    pub child_handle: u64
+    pub crash_count: u64
+    pub auto_restart_suppressed: bool
+    pub resources: ToolResources
+}
+
+priv fn tool_host_new(entries: [ToolEntry], configs: [ToolStateConfig]) -> ToolHostState {
+    let state = ToolHostState {}
+    for e in entries {
+        let cfg = match tool_state_find(configs, e.id) {
+            .Some(c) => c,
+            .None => ToolStateConfig { id: e.id.clone(), enabled: e.default_enabled },
+        }
+        let enabled = cfg.enabled
+        let phase = if enabled && e.kind is .Child { ToolPhase.Running } else { ToolPhase.Off }
+        state.tools.push(ToolRuntime {
+            id: e.id.clone(),
+            tool_name: tool_name(e),
+            kind: e.kind,
+            config: cfg,
+            enabled,
+            phase,
+        })
+    }
+    state
+}
+
+priv fn tool_host_index(state: ToolHostState, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.tools.len() {
+        if state.tools[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tool_host_status(state: ToolHostState, id: str) -> Option<ToolStatus> {
+    match tool_host_index(state, id) {
+        .Some(i) => {
+            let t = state.tools[i]
+            .Some(ToolStatus {
+                id: t.id.clone(),
+                enabled: t.enabled,
+                phase: t.phase,
+                reason: t.reason.clone(),
+                child_handle: t.child_handle,
+                crash_count: t.crash_times_ms.len(),
+                auto_restart_suppressed: t.auto_restart_suppressed,
+                resources: t.resources,
+            })
+        }
+        .None => .None,
+    }
+}
+
+priv fn tool_host_resource_totals(state: ToolHostState) -> ToolResources {
+    let total = ToolResources {}
+    for t in state.tools {
+        total = tool_resources_add(total, t.resources)
+    }
+    total
+}
+
+priv fn tool_host_has_child_process(state: ToolHostState) -> bool {
+    for t in state.tools {
+        if t.child_handle != 0u64 || t.pending_handle != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn host_compute_resident_resources(t: ToolRuntime) -> ToolResources {
+    let hotkeys: u64 = 0u64
+    for h in t.config.hotkeys {
+        if h.combo is .Some(_) {
+            hotkeys += 1u64
+        }
+    }
+    let windows: u64 = if t.id == "launch" { 1u64 } else { 0u64 }
+    let threads: u64 = 1u64
+    ToolResources { hotkeys, threads, windows, timers: 0u64 }
+}
+
+priv fn host_reset_crashes(mut state: ToolHostState, idx: u64) {
+    state.tools[idx].crash_times_ms.clear()
+    state.tools[idx].restart_count = 0u64
+    state.tools[idx].auto_restart_suppressed = false
+}
+
+priv fn host_start_at(mut state: ToolHostState, idx: u64, mut out: Vec<HostEffect>) {
+    let id = state.tools[idx].id.clone()
+    state.tools[idx].reason = ""
+    state.tools[idx].reconfiguring = false
+    state.tools[idx].phase = .Starting
+    match state.tools[idx].kind {
+        .Resident => {
+            state.tools[idx].token = state.next_token
+            state.next_token += 1u64
+            let token = state.tools[idx].token
+            let resources = host_compute_resident_resources(state.tools[idx])
+            state.tools[idx].resources = resources
+            out.push(HostEffect.StartResident { id, token })
+        }
+        .Child => {
+            state.tools[idx].phase = .Running
+            state.tools[idx].resources = ToolResources {}
+        }
+    }
+}
+
+priv fn host_stop_at(mut state: ToolHostState, idx: u64, mut out: Vec<HostEffect>) {
+    let id = state.tools[idx].id.clone()
+    let kind = state.tools[idx].kind
+    let phase = state.tools[idx].phase
+    let handle = state.tools[idx].child_handle
+    let had_activity = phase != .Off || handle != 0u64 || state.tools[idx].pending_handle != 0u64 || state.tools[idx].token != 0u64
+    state.tools[idx].enabled = false
+    state.tools[idx].phase = .Off
+    state.tools[idx].reason = ""
+    state.tools[idx].token = 0u64
+    state.tools[idx].reconfiguring = false
+    state.tools[idx].child_handle = 0u64
+    state.tools[idx].pending_handle = 0u64
+    state.tools[idx].last_command = ""
+    state.tools[idx].last_args.clear()
+    state.tools[idx].resources = ToolResources {}
+    host_reset_crashes(mut state, idx)
+    if had_activity {
+        match kind {
+            .Resident => if phase == .Starting || phase == .Running {
+                out.push(HostEffect.StopResident { id: id.clone() })
+            },
+            .Child => if handle != 0u64 {
+                state.tools[idx].stopping_handle = handle
+                out.push(HostEffect.TerminateChild { id: id.clone(), handle })
+            },
+        }
+    }
+}
+
+/// Starts every enabled tool that is not running yet (initial startup, or after
+/// enabling). Returns the effects in registry order.
+priv fn tool_host_start_all(mut state: ToolHostState) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    let i: u64 = 0u64
+    while i < state.tools.len() {
+        if state.tools[i].enabled && state.tools[i].phase == .Off {
+            host_start_at(mut state, i, mut out)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Turns one tool on or off live without a restart. Stopping is always safe,
+/// including while a start or spawn is still in flight (E17).
+priv fn tool_host_set_enabled(mut state: ToolHostState, id: str, enabled: bool) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    let .Some(idx) = tool_host_index(state, id) else {
+        return out
+    }
+    if enabled {
+        if state.tools[idx].enabled && state.tools[idx].phase != .Failed && state.tools[idx].phase != .Off {
+            return out
+        }
+        state.tools[idx].enabled = true
+        state.tools[idx].stopping_handle = 0u64
+        host_reset_crashes(mut state, idx)
+        host_start_at(mut state, idx, mut out)
+    } else {
+        if !state.tools[idx].enabled && state.tools[idx].phase == .Off && tool_resources_zero(state.tools[idx].resources) {
+            return out
+        }
+        host_stop_at(mut state, idx, mut out)
+    }
+    out
+}
+
+/// Applies new effective tool settings: enable/disable diffs, resident
+/// reconfigures and child config updates. A failed reconfigure only fails that
+/// tool; every other tool stays as it was.
+priv fn tool_host_reconfigure(mut state: ToolHostState, configs: [ToolStateConfig]) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    for cfg in configs {
+        let .Some(idx) = tool_host_index(state, cfg.id) else {
+            continue
+        }
+        let old = state.tools[idx].config.clone()
+        let was_enabled = state.tools[idx].enabled
+        state.tools[idx].config = cfg.clone()
+        if cfg.enabled != was_enabled {
+            if cfg.enabled {
+                state.tools[idx].enabled = true
+                host_reset_crashes(mut state, idx)
+                host_start_at(mut state, idx, mut out)
+            } else {
+                host_stop_at(mut state, idx, mut out)
+            }
+        } else if cfg.enabled {
+            if tool_state_config_equal(old, cfg) {
+                continue
+            }
+            let id = state.tools[idx].id.clone()
+            match state.tools[idx].kind {
+                .Resident => {
+                    state.tools[idx].token = state.next_token
+                    state.next_token += 1u64
+                    let token = state.tools[idx].token
+                    state.tools[idx].phase = .Starting
+                    state.tools[idx].reconfiguring = true
+                    state.tools[idx].reason = ""
+                    let resources = host_compute_resident_resources(state.tools[idx])
+                    state.tools[idx].resources = resources
+                    out.push(HostEffect.ReconfigureResident { id, token })
+                }
+                .Child => {
+                    // A running child keeps its process; new spawns use the new settings.
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Starts a command. `entries` is the registry (for id/verb validation and
+/// omission of unknown tools). Returns the result code/message and any effects.
+priv fn tool_host_trigger(mut state: ToolHostState, entries: [ToolEntry], id: str, verb: str, args: [str]) -> TriggerPlan {
+    let plan = TriggerPlan { code: .Ok }
+    let .Some(entry) = tool_find(entries, id) else {
+        plan.code = .Usage
+        plan.message = strings_format("cli.tool.unknown_tool", [StringArg { name: "id", value: id.clone() }])
+        return plan
+    }
+    let .Some(_) = tool_find_command(entry, verb) else {
+        plan.code = .Usage
+        plan.message = strings_format("cli.tool.unknown_command", [StringArg { name: "id", value: id.clone() }, StringArg { name: "verb", value: verb.clone() }])
+        return plan
+    }
+    let .Some(idx) = tool_host_index(state, id) else {
+        plan.code = .Usage
+        plan.message = strings_format("cli.tool.unknown_tool", [StringArg { name: "id", value: id.clone() }])
+        return plan
+    }
+    if !state.tools[idx].enabled {
+        plan.code = .ToolOff
+        plan.message = strings_format("cli.tool.off", [StringArg { name: "id", value: id.clone() }])
+        return plan
+    }
+    match state.tools[idx].kind {
+        .Resident => {
+            if state.tools[idx].phase == .Running {
+                let owned_args: Vec<str> = Vec.with_capacity<str>(args.len())
+                for a in args {
+                    owned_args.push(a.clone())
+                }
+                plan.code = .Ok
+                plan.effects.push(HostEffect.InvokeResident { id: id.clone(), command: verb.clone(), args: owned_args })
+            } else if state.tools[idx].phase == .Failed {
+                plan.code = .Failed
+                plan.message = state.tools[idx].reason.clone()
+            } else {
+                plan.code = .Failed
+                plan.message = strings_text("lifecycle.failed.unavailable")
+            }
+        }
+        .Child => {
+            let long_running = match tool_find_command(entry, verb) {
+                .Some(c) => c.long_running,
+                .None => false,
+            }
+            state.tools[idx].command_long_running = long_running
+            if state.tools[idx].phase == .Failed {
+                host_reset_crashes(mut state, idx)
+                state.tools[idx].phase = .Starting
+                state.tools[idx].reason = ""
+            }
+            if state.tools[idx].child_handle != 0u64 || state.tools[idx].pending_handle != 0u64 {
+                let handle = if state.tools[idx].child_handle != 0u64 { state.tools[idx].child_handle } else { state.tools[idx].pending_handle }
+                plan.code = .Ok
+                plan.message = strings_text("lifecycle.running.already")
+                plan.effects.push(HostEffect.FocusChild { id: id.clone(), handle })
+                return plan
+            }
+            let handle = state.next_handle
+            state.next_handle += 1u64
+            let owned_args: Vec<str> = Vec.with_capacity<str>(args.len())
+            for a in args {
+                owned_args.push(a.clone())
+            }
+            state.tools[idx].pending_handle = handle
+            state.tools[idx].phase = .Starting
+            state.tools[idx].last_command = verb.clone()
+            state.tools[idx].last_args = owned_args.clone()
+            state.tools[idx].reason = ""
+            state.tools[idx].resources = ToolResources { timers: 1u64 }
+            plan.code = .Ok
+            plan.effects.push(HostEffect.SpawnChild { id: id.clone(), command: verb.clone(), args: owned_args, handle })
+        }
+    }
+    plan
+}
+
+/// Resident backend reports a successful start/reconfigure for `token`.
+priv fn tool_host_resident_started(mut state: ToolHostState, id: str, token: u64) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    let .Some(idx) = tool_host_index(state, id) else {
+        return out
+    }
+    if state.tools[idx].enabled && state.tools[idx].token == token && state.tools[idx].phase == .Starting {
+        state.tools[idx].phase = .Running
+        state.tools[idx].reconfiguring = false
+        state.tools[idx].reason = ""
+    } else if !state.tools[idx].enabled || state.tools[idx].phase == .Off {
+        // Late event after a stop: clean up the orphaned activation. A stale
+        // token alongside a newer enabled activation is ignored (E17); the newer
+        // activation owns the backend, so stopping it by id would be wrong.
+        out.push(HostEffect.StopResident { id: id.clone() })
+    }
+    out
+}
+
+/// Resident backend reports a configure failure for `token`.
+priv fn tool_host_resident_failed(mut state: ToolHostState, id: str, token: u64, reason: str) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    let .Some(idx) = tool_host_index(state, id) else {
+        return out
+    }
+    if !state.tools[idx].enabled || state.tools[idx].token != token {
+        return out
+    }
+    let was_reconfig = state.tools[idx].reconfiguring
+    let message = if was_reconfig {
+        strings_format("lifecycle.failed.reconfigure", [StringArg { name: "reason", value: reason.clone() }])
+    } else {
+        strings_format("lifecycle.failed.start", [StringArg { name: "reason", value: reason.clone() }])
+    }
+    state.tools[idx].phase = .Failed
+    state.tools[idx].reason = message.clone()
+    state.tools[idx].reconfiguring = false
+    state.tools[idx].resources = ToolResources {}
+    out.push(HostEffect.Log { text: "${id}: ${message}" })
+    out.push(HostEffect.Notify {
+        tool: id.clone(),
+        message: strings_format("toast.tool_failed", [StringArg { name: "tool", value: state.tools[idx].tool_name.clone() }, StringArg { name: "reason", value: message }]),
+    })
+    out
+}
+
+/// Resident backend reports a successful reconfigure for `token`.
+priv fn tool_host_resident_reconfigured(mut state: ToolHostState, id: str, token: u64) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    let .Some(idx) = tool_host_index(state, id) else {
+        return out
+    }
+    if state.tools[idx].enabled && state.tools[idx].token == token && state.tools[idx].phase == .Starting {
+        state.tools[idx].phase = .Running
+        state.tools[idx].reconfiguring = false
+        state.tools[idx].reason = ""
+    } else if !state.tools[idx].enabled || state.tools[idx].phase == .Off {
+        out.push(HostEffect.StopResident { id: id.clone() })
+    }
+    out
+}
+
+/// Child process started for `handle`.
+priv fn tool_host_child_spawned(mut state: ToolHostState, id: str, handle: u64) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    let .Some(idx) = tool_host_index(state, id) else {
+        out.push(HostEffect.TerminateChild { id: id.clone(), handle })
+        return out
+    }
+    if state.tools[idx].enabled && state.tools[idx].phase == .Starting && state.tools[idx].pending_handle == handle {
+        state.tools[idx].child_handle = handle
+        state.tools[idx].pending_handle = 0u64
+        state.tools[idx].phase = .Running
+    } else {
+        // Stopped or superseded while the spawn was in flight (E17).
+        if state.tools[idx].pending_handle == handle {
+            state.tools[idx].pending_handle = 0u64
+        }
+        state.tools[idx].stopping_handle = handle
+        out.push(HostEffect.TerminateChild { id: id.clone(), handle })
+    }
+    out
+}
+
+/// Child spawn failed; the tool shows failed with the reason and others keep running.
+priv fn tool_host_child_spawn_failed(mut state: ToolHostState, id: str, handle: u64, reason: str) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    let .Some(idx) = tool_host_index(state, id) else {
+        return out
+    }
+    if state.tools[idx].pending_handle != handle && state.tools[idx].child_handle != handle {
+        return out
+    }
+    if state.tools[idx].pending_handle == handle {
+        state.tools[idx].pending_handle = 0u64
+    }
+    if state.tools[idx].child_handle == handle {
+        state.tools[idx].child_handle = 0u64
+    }
+    let message = strings_format("lifecycle.failed.spawn", [StringArg { name: "reason", value: reason.clone() }])
+    state.tools[idx].reason = message.clone()
+    state.tools[idx].resources = ToolResources {}
+    if state.tools[idx].enabled {
+        state.tools[idx].phase = .Failed
+        out.push(HostEffect.Log { text: "${id}: ${message}" })
+        out.push(HostEffect.Notify {
+            tool: id.clone(),
+            message: strings_format("toast.tool_failed", [StringArg { name: "tool", value: state.tools[idx].tool_name.clone() }, StringArg { name: "reason", value: message }]),
+        })
+    } else {
+        state.tools[idx].phase = .Off
+    }
+    out
+}
+
+/// A child process exited. Exit code is always logged. A non-zero exit counts as
+/// a crash; three crashes inside 60 s stop automatic restarts, mark the tool
+/// failed and show a notice. A normal exit (code 0) leaves the tool ready.
+priv fn tool_host_child_exited(mut state: ToolHostState, id: str, handle: u64, exit_code: i32, now_ms: u64) -> Vec<HostEffect> {
+    let out: Vec<HostEffect> = []
+    let .Some(idx) = tool_host_index(state, id) else {
+        return out
+    }
+    let was_stopping = state.tools[idx].stopping_handle == handle
+    let matches = state.tools[idx].child_handle == handle || state.tools[idx].pending_handle == handle || was_stopping
+    if !matches {
+        return out
+    }
+    let name = state.tools[idx].tool_name.clone()
+    state.tools[idx].last_exit_code = exit_code
+    if was_stopping {
+        state.tools[idx].stopping_handle = 0u64
+    }
+    let was_active = state.tools[idx].child_handle == handle || state.tools[idx].pending_handle == handle
+    if state.tools[idx].pending_handle == handle {
+        state.tools[idx].pending_handle = 0u64
+    }
+    if state.tools[idx].child_handle == handle {
+        state.tools[idx].child_handle = 0u64
+    }
+    out.push(HostEffect.Log {
+        text: strings_format("lifecycle.child_exit", [StringArg { name: "tool", value: name.clone() }, StringArg { name: "code", value: i32_text(exit_code) }]),
+    })
+    if !was_active || !state.tools[idx].enabled || state.tools[idx].phase == .Off {
+        if state.tools[idx].child_handle == 0u64 && state.tools[idx].pending_handle == 0u64 {
+            state.tools[idx].phase = .Off
+            state.tools[idx].resources = ToolResources {}
+        }
+        return out
+    }
+    if exit_code == 0i32 {
+        state.tools[idx].phase = .Running
+        state.tools[idx].reason = ""
+        state.tools[idx].resources = ToolResources {}
+        return out
+    }
+    // Crash: keep only crashes inside the rolling window.
+    let cutoff: u64 = if now_ms > state.crash_window_ms { now_ms - state.crash_window_ms } else { 0u64 }
+    let kept: Vec<u64> = []
+    for t in state.tools[idx].crash_times_ms {
+        if t > cutoff {
+            kept.push(t)
+        }
+    }
+    kept.push(now_ms)
+    state.tools[idx].crash_times_ms = kept
+    let crashes = state.tools[idx].crash_times_ms.len()
+    out.push(HostEffect.Log {
+        text: strings_format("lifecycle.child_crash", [StringArg { name: "tool", value: name.clone() }, StringArg { name: "code", value: i32_text(exit_code) }]),
+    })
+    if !state.tools[idx].command_long_running {
+        // A one-shot CLI command that exits non-zero is reported to the caller,
+        // not auto-restarted; the tool itself stays ready.
+        state.tools[idx].phase = .Running
+        state.tools[idx].reason = strings_format("lifecycle.failed.command", [StringArg { name: "reason", value: strings_format("lifecycle.child_exit_code", [StringArg { name: "code", value: i32_text(exit_code) }]) }])
+        state.tools[idx].resources = ToolResources {}
+        return out
+    }
+    if crashes >= state.crash_limit {
+        let seconds = state.crash_window_ms / 1000u64
+        let message = strings_format("lifecycle.failed.crashes", [StringArg { name: "count", value: u64_text(state.crash_limit) }, StringArg { name: "seconds", value: u64_text(seconds) }])
+        state.tools[idx].phase = .Failed
+        state.tools[idx].reason = message.clone()
+        state.tools[idx].auto_restart_suppressed = true
+        state.tools[idx].resources = ToolResources {}
+        out.push(HostEffect.Log { text: "${id}: ${message}" })
+        out.push(HostEffect.Notify {
+            tool: id.clone(),
+            message: strings_format("toast.tool_stopped", [StringArg { name: "tool", value: name.clone() }, StringArg { name: "count", value: u64_text(state.crash_limit) }, StringArg { name: "seconds", value: u64_text(seconds) }]),
+        })
+        return out
+    }
+    // Automatic restart with the same command and arguments.
+    let next = state.next_handle
+    state.next_handle += 1u64
+    state.tools[idx].pending_handle = next
+    state.tools[idx].restart_count += 1u64
+    state.tools[idx].phase = .Starting
+    state.tools[idx].reason = strings_format("lifecycle.crash.restart", [StringArg { name: "code", value: i32_text(exit_code) }, StringArg { name: "count", value: u64_text(crashes) }, StringArg { name: "limit", value: u64_text(state.crash_limit) }])
+    state.tools[idx].resources = ToolResources { timers: 1u64 }
+    let command = state.tools[idx].last_command.clone()
+    let args = state.tools[idx].last_args.clone()
+    out.push(HostEffect.SpawnChild { id: id.clone(), command, args, handle: next })
+    out
+}
+
+priv fn i32_text(v: i32) -> str {
+    let text = std.text.with_capacity(16u64)
+    std.text.push_i64(mut text, v.to_i64())
+    text
+}
+
+priv fn u64_text(v: u64) -> str {
+    let text = std.text.with_capacity(20u64)
+    std.text.push_u64(mut text, v)
+    text
+}

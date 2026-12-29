@@ -142,6 +142,50 @@ pub fn selftest_result() -> SelftestResult {
         ok = false
     }
 
+    let registry = tool_registry()
+    if tool_registry_validate(registry.view_of()).len() == 0u64 && registry.len() >= 41u64 {
+        out.push("ok tool_registry_valid\n")
+    } else {
+        out.push("FAIL tool_registry_valid\n")
+        ok = false
+    }
+
+    let parse_ok = match parse_tool_command(["colorpicker", "pick", "--json"]) {
+        .Ok(req) => req.tool_id == "colorpicker" && req.verb == "pick" && req.json && req.args.len() == 0u64,
+        .Err(_) => false,
+    }
+    if parse_ok && tool_result_exit_code(.Ok) == 0u8 && tool_result_exit_code(.Failed) == 1u8 && tool_result_exit_code(.Usage) == 2u8 && tool_result_exit_code(.ToolOff) == 3u8 {
+        out.push("ok tool_cli_parser\n")
+    } else {
+        out.push("FAIL tool_cli_parser\n")
+        ok = false
+    }
+
+    if EN_STRING_COUNT == EN_STRINGS.len() && strings_text("tool.colorpicker.name") == "Color Picker" && strings_plural("toast.restore_replayed", 2u64, [StringArg { name: "tool", value: "Zones" }]) == "Restored 2 changes for Zones" {
+        out.push("ok tool_strings\n")
+    } else {
+        out.push("FAIL tool_strings\n")
+        ok = false
+    }
+
+    let journal = restore_journal_record(restore_journal_new("zones"), RestoreEntry {
+        id: "selftest",
+        kind: "window.topmost",
+        target: "hwnd:0",
+        previous: "false",
+        applied: "true",
+    })
+    let restore_ok = match restore_journal_parse("zones", restore_journal_render(journal)) {
+        .Ok(back) => back.entries.len() == 1u64 && back.entries[0].previous == "false",
+        .Err(_) => false,
+    }
+    if restore_ok {
+        out.push("ok tool_restore_journal\n")
+    } else {
+        out.push("FAIL tool_restore_journal\n")
+        ok = false
+    }
+
     if ok {
         out.push("selftest: ok\n")
     } else {

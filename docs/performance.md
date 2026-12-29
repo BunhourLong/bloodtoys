@@ -541,3 +541,27 @@ measurement regresses its budget (history serialize is ~21% faster after replaci
 insertion sort with `Vec.sort_by`; defaults is +16%, within the shared-machine noise band). R5: the
 history `!!` hot path and score kernel are unchanged, and the new item 11 path allocates only the
 provider's top-N rows per query. R8: numbers recorded here and in the task 21 `## Notes`.
+
+## Tool host foundation (task 23, 2026-12-29)
+
+Machine: Apple M5, 16 GB RAM, macOS 26.6.2 (arm64), Blood 0.0.25; `blood bench` builds `-O3`.
+No launcher query, ranking or provider hot-path code changed in task 23; the launcher is now
+started from the registry (`src/core/tools/registry.blood`) and the CLI hand-over/string/restore
+services are off the show and keystroke paths. `blood bench -k launch` after task 23 (median / p95 ns):
+
+| Benchmark | After |
+|---|---|
+| `bench_launch_query_f` | 183,186 / 197,306 |
+| `bench_launch_query_fi` | 229,160 / 233,801 |
+| `bench_launch_query_fire` | 233,260 / 237,645 |
+| `bench_launch_query_firef` | 228,190 / 234,547 |
+| `bench_launch_query_zzzz` | 217,913 / 227,656 |
+| `bench_launch_provider_query_fire` | 268,542 / 374,300 |
+
+Flat within the shared machine's ~10–20% noise against the task 21 table above; P4 is unchanged
+(query pipeline untouched). R8: registry validation and string lookups happen at startup or on
+discrete tool/CLI actions, never on the show/keystroke path. `--show` with `[tools.launch]
+enabled = false` returned in one process start with no window, hotkey, timer or thread created
+(C2 off-means-zero) and logged `bloodtoys start: launch tool is off`; the built macOS binary ran
+`--selftest` with the new `tool_registry_valid`, `tool_cli_parser`, `tool_strings` and
+`tool_restore_journal` lines in 0.0x s (not a Windows measurement; Windows desktop check pending).

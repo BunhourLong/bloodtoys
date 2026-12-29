@@ -1,0 +1,86 @@
+namespace bloodtoys
+
+test "every registry command has a launcher row and lookup finds it" {
+    let entries = tool_registry()
+    let rows = tool_command_rows(entries.view_of(), .None)
+    let total: u64 = 0u64
+    for e in entries {
+        let enabled = e.default_enabled
+        for c in e.commands {
+            total += 1u64
+            let title = tool_command_launcher_title(e, c)
+            let found = false
+            for r in rows {
+                if r.tool_id == e.id && r.verb == c.verb {
+                    assert r.title == title
+                    assert r.enabled == enabled
+                    assert r.kind == e.kind
+                    assert r.subtitle.contains(tool_group_name(e))
+                    found = true
+                }
+            }
+            assert found
+            assert tool_command_row_lookup(entries.view_of(), .None, e.id, c.verb) is .Some(_)
+        }
+    }
+    assert rows.len() == total
+    assert total >= 42u64
+    assert tool_command_row_lookup(entries.view_of(), .None, "colorpicker", "pick") is .Some(_)
+    assert tool_command_row_lookup(entries.view_of(), .None, "colorpicker", "nope") is .None
+}
+
+test "launcher rows carry live enabled state from tool configs" {
+    let entries = tool_registry()
+    let configs = match tools_config_resolve(entries.view_of(), .Some("[tools.zones]\nenabled = true\n[tools.launch]\nenabled = false\n"), .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; tools_config_defaults(entries.view_of(), .None) },
+    }
+    let zones = tool_command_row_lookup(entries.view_of(), .Some(configs.view_of()), "zones", "layout")
+    let .Some(z) = zones else { assert false; return }
+    assert z.enabled
+    let launch = tool_command_row_lookup(entries.view_of(), .Some(configs.view_of()), "launch", "show")
+    let .Some(l) = launch else { assert false; return }
+    assert !l.enabled
+    let cp = tool_command_row_lookup(entries.view_of(), .Some(configs.view_of()), "colorpicker", "pick")
+    let .Some(c) = cp else { return }
+    assert !c.enabled
+}
+
+test "launcher tool search finds commands by tool name, label and verb" {
+    let entries = tool_registry()
+    let all = tool_command_search(entries.view_of(), .None, "")
+    assert all.len() == tool_command_rows(entries.view_of(), .None).len()
+    let color = tool_command_search(entries.view_of(), .None, "color")
+    assert color.len() >= 1u64
+    let first = color[0]
+    assert first.tool_id == "colorpicker"
+    assert first.verb == "pick"
+    assert first.title == "Color Picker: pick a colour"
+    let pick = tool_command_search(entries.view_of(), .None, "pick")
+    assert pick.len() >= 1u64
+    assert pick[0].tool_id == "colorpicker"
+    assert pick[0].verb == "pick"
+    let upper = tool_command_search(entries.view_of(), .None, "PICK")
+    assert upper.len() >= 1u64 && upper[0].title == "Color Picker: pick a colour"
+    let sample = tool_command_search(entries.view_of(), .None, "sample")
+    assert sample.len() == 2u64
+    let screen = tool_command_search(entries.view_of(), .None, "screen")
+    let has_color = false
+    for r in screen {
+        assert r.group == "Screen" || std.text.lower(r.title).contains("screen")
+        if r.tool_id == "colorpicker" {
+            has_color = true
+        }
+    }
+    assert has_color
+    assert tool_command_search(entries.view_of(), .None, "zzzznotfound").len() == 0u64
+    let trimmed = tool_command_search(entries.view_of(), .None, "  ruler  ")
+    assert trimmed.len() >= 1u64
+    assert trimmed[0].tool_id == "ruler"
+    let title_query = tool_command_search(entries.view_of(), .None, "Color Picker: pick")
+    assert title_query.len() >= 1u64
+    assert title_query[0].verb == "pick"
+    let verb_query = tool_command_search(entries.view_of(), .None, "relayout")
+    assert verb_query.len() >= 1u64
+    assert verb_query[0].tool_id == "zones"
+}

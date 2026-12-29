@@ -1,0 +1,350 @@
+namespace bloodtoys
+
+/// Result status of loading a tool's restore journal.
+@derive(Copy, Eq, Show)
+pub enum RestoreLoadStatus {
+    Missing
+    Ok
+    Invalid
+}
+
+/// Outcome of loading `restore/ID.toml`. An invalid or unreadable file is never
+/// overwritten (`can_save = false`); the caller gets the reason.
+@derive(Eq, Show)
+pub struct RestoreLoad {
+    pub journal: RestoreLog
+    pub status: RestoreLoadStatus = .Missing
+    pub error: str = ""
+    pub can_save: bool = true
+}
+
+/// Pure path selection: `$BLOODTOYS_RESTORE_DIR/ID.toml`, else Windows
+/// `%LOCALAPPDATA%\BloodToys\restore\ID.toml`, else temp dir `bloodtoys/restore`.
+priv fn restore_path_from(
+    dir_override: Option<str>,
+    local_app_data: Option<str>,
+    tmp_dir: Option<str>,
+    tool_id: str,
+    windows: bool,
+) -> str {
+    match dir_override {
+        .Some(d) => if d.len() > 0u64 {
+            return "$d/$tool_id.toml"
+        },
+        .None => (),
+    }
+    if windows {
+        match local_app_data {
+            .Some(d) => if d.len() > 0u64 {
+                return "$d/BloodToys/restore/$tool_id.toml"
+            },
+            .None => (),
+        }
+        return "BloodToys/restore/$tool_id.toml"
+    }
+    match tmp_dir {
+        .Some(t) => if t.len() > 0u64 {
+            return "$t/bloodtoys/restore/$tool_id.toml"
+        },
+        .None => (),
+    }
+    "bloodtoys/restore/$tool_id.toml"
+}
+
+priv fn default_restore_path(tool_id: str) -> str needs { std.sys.Env } {
+    let override = std.sys.Env.var("BLOODTOYS_RESTORE_DIR")
+    let local = std.sys.Env.var("LOCALAPPDATA")
+    let tmp = std.sys.Env.var("TMPDIR")
+    restore_path_from(override, local, tmp, tool_id, std.os.target() is .Windows)
+}
+
+/// File storage for the restore journal (C6): write before a change, clear
+/// after undo, replay at next start.
+pub service RestoreJournal {
+    fn path(tool_id: str) -> str
+    fn load(tool_id: str) -> RestoreLoad
+    fn record(tool_id: str, entry: RestoreEntry) -> Result<(), str>
+    fn clear(tool_id: str, change_id: str) -> Result<(), str>
+}
+
+/// Undo handler used by replay at startup.
+pub service RestoreUndo {
+    fn undo(tool_id: str, entry: RestoreEntry) -> Result<(), str>
+}
+
+/// Summary of replaying one or more tools' journals.
+@derive(Eq, Show)
+pub struct RestoreReplayReport {
+    pub replayed: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub errors: Vec<str> = []
+}
+
+priv fn restore_io_text(path: str, kind: std.sys.IoKind) -> str {
+    let _ = path
+    kind.message()
+}
+
+priv fn restore_load_at(path: str, tool_id: str) -> RestoreLoad needs { FsAtomic } {
+    match FsAtomic.read_bounded(path, RESTORE_MAX_BYTES) {
+        .Missing => RestoreLoad { journal: restore_journal_new(tool_id), status: .Missing, error: "", can_save: true },
+        .Unreadable(reason) => RestoreLoad {
+            journal: restore_journal_new(tool_id),
+            status: .Invalid,
+            error: "cannot read journal: $reason",
+            can_save: false,
+        },
+        .Ok(text) => match restore_journal_parse(tool_id, text) {
+            .Ok(journal) => RestoreLoad { journal, status: .Ok, error: "", can_save: true },
+            .Err(reason) => RestoreLoad {
+                journal: restore_journal_new(tool_id),
+                status: .Invalid,
+                error: "invalid journal: $reason",
+                can_save: false,
+            },
+        },
+    }
+}
+
+priv fn restore_remove_quiet(path: str) -> Result<(), str> needs { FsAtomic } {
+    let err = try {
+        FsAtomic.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { "" } else { restore_io_text(path, kind) },
+    }
+    if err.len() > 0u64 { .Err("cannot remove $path: $err") } else { .Ok(()) }
+}
+
+priv fn restore_write_synced(path: str, text: str) -> Result<(), str> needs { FsAtomic } {
+    let err = try {
+        let bytes = std.bytes.of_str(text)
+        FsAtomic.write_synced_close(path, bytes)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => restore_io_text(path, kind),
+    }
+    if err.len() > 0u64 { .Err("cannot write $path: $err") } else { .Ok(()) }
+}
+
+priv fn restore_replace(from: str, to: str) -> Result<(), str> needs { FsAtomic } {
+    let err = try {
+        FsAtomic.replace(from, to)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => restore_io_text(to, kind),
+    }
+    if err.len() > 0u64 { .Err("cannot replace $to: $err") } else { .Ok(()) }
+}
+
+priv fn restore_save_at(path: str, journal: RestoreLog) -> Result<(), str> needs { FsAtomic } {
+    if !restore_journal_valid(journal) {
+        return .Err("refusing to save an invalid restore journal")
+    }
+    let text = restore_journal_render(journal)
+    if text.len() > RESTORE_MAX_BYTES {
+        return .Err("restore journal is too large")
+    }
+    let parent_err = try {
+        FsAtomic.ensure_parent(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    if parent_err.len() > 0u64 {
+        return .Err("cannot create restore directory: $parent_err")
+    }
+    let tmp = "$path.tmp"
+    let bak = "$path.bak"
+    let bak_tmp = "$path.bak.tmp"
+    match restore_write_synced(tmp, text) {
+        .Err(e) => {
+            let _ = restore_remove_quiet(tmp)
+            return .Err(e)
+        }
+        .Ok(()) => (),
+    }
+    // Backup the previous valid journal before replacing it (C3).
+    let old_valid_text = ""
+    match FsAtomic.read_bounded(path, RESTORE_MAX_BYTES) {
+        .Ok(existing) => match restore_journal_parse(journal.tool_id, existing) {
+            .Ok(_) => old_valid_text = existing.clone(),
+            .Err(_) => (),
+        },
+        _ => (),
+    }
+    if old_valid_text.len() > 0u64 {
+        match restore_write_synced(bak_tmp, old_valid_text) {
+            .Err(e) => {
+                let _ = restore_remove_quiet(bak_tmp)
+                let _ = restore_remove_quiet(tmp)
+                return .Err(e)
+            }
+            .Ok(()) => (),
+        }
+        match restore_replace(bak_tmp, bak) {
+            .Err(e) => {
+                let _ = restore_remove_quiet(bak_tmp)
+                let _ = restore_remove_quiet(tmp)
+                return .Err(e)
+            }
+            .Ok(()) => (),
+        }
+    }
+    match restore_replace(tmp, path) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => {
+            let _ = restore_remove_quiet(tmp)
+            .Err(e)
+        }
+    }
+}
+
+priv fn restore_tool_id_ok(tool_id: str) -> bool {
+    if tool_id.len() == 0u64 || tool_id.len() > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tool_id.len() {
+        let b = tool_id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub layer LiveRestoreJournal: RestoreJournal needs { FsAtomic, std.sys.Env } {
+    fn path(tool_id: str) -> str {
+        if !restore_tool_id_ok(tool_id) {
+            return ""
+        }
+        default_restore_path(tool_id)
+    }
+
+    fn load(tool_id: str) -> RestoreLoad {
+        if !restore_tool_id_ok(tool_id) {
+            return RestoreLoad {
+                journal: restore_journal_new(tool_id),
+                status: .Invalid,
+                error: "invalid tool id",
+                can_save: false,
+            }
+        }
+        restore_load_at(default_restore_path(tool_id), tool_id)
+    }
+
+    fn record(tool_id: str, entry: RestoreEntry) -> Result<(), str> {
+        if !restore_tool_id_ok(tool_id) {
+            return .Err("invalid tool id")
+        }
+        if !restore_entry_valid(entry) {
+            return .Err("invalid restore entry")
+        }
+        let path = default_restore_path(tool_id)
+        let load = restore_load_at(path, tool_id)
+        if !load.can_save {
+            return .Err(load.error)
+        }
+        let updated = restore_journal_record(load.journal, entry)
+        restore_save_at(path, updated)
+    }
+
+    fn clear(tool_id: str, change_id: str) -> Result<(), str> {
+        if !restore_tool_id_ok(tool_id) {
+            return .Err("invalid tool id")
+        }
+        let path = default_restore_path(tool_id)
+        let load = restore_load_at(path, tool_id)
+        match load.status {
+            .Missing => return .Ok(()),
+            .Invalid => return .Err(load.error),
+            .Ok => (),
+        }
+        let remaining = RestoreLog { tool_id: tool_id.clone() }
+        for e in load.journal.entries {
+            if e.id != change_id {
+                remaining.entries.push(e.clone())
+            }
+        }
+        if remaining.entries.len() == 0u64 {
+            restore_remove_quiet(path)
+        } else {
+            restore_save_at(path, remaining)
+        }
+    }
+}
+
+pub layer FakeRestoreUndo(fail_id: str): RestoreUndo {
+    fn undo(tool_id: str, entry: RestoreEntry) -> Result<(), str> {
+        let _ = tool_id
+        if entry.id == fail_id {
+            .Err("undo refused")
+        } else {
+            .Ok(())
+        }
+    }
+}
+
+/// Live undo layer until individual tools register their undo handlers: entries
+/// stay in the journal and are reported, never silently dropped.
+pub layer LiveRestoreUndo: RestoreUndo {
+    fn undo(tool_id: str, entry: RestoreEntry) -> Result<(), str> {
+        let _ = entry
+        .Err(strings_format("restore.undo_unavailable", [StringArg { name: "tool", value: tool_id.clone() }]))
+    }
+}
+
+/// Replays one tool's journal at startup: each successful undo clears that entry
+/// immediately (E20: a crash mid-replay never repeats completed undos); failed
+/// undos stay in the journal with a clear reason.
+priv fn restore_replay_tool(tool_id: str) -> RestoreReplayReport needs { RestoreJournal, RestoreUndo } {
+    let rep = RestoreReplayReport {}
+    let load = RestoreJournal.load(tool_id)
+    match load.status {
+        .Missing => return rep,
+        .Invalid => {
+            rep.failed += 1u64
+            rep.errors.push(load.error.clone())
+            return rep
+        }
+        .Ok => (),
+    }
+    let entries = load.journal.entries.clone()
+    for e in entries {
+        match RestoreUndo.undo(tool_id, e) {
+            .Ok(()) => match RestoreJournal.clear(tool_id, e.id) {
+                .Ok(()) => rep.replayed += 1u64,
+                .Err(err) => {
+                    rep.failed += 1u64
+                    rep.errors.push(err)
+                }
+            },
+            .Err(reason) => {
+                rep.failed += 1u64
+                rep.errors.push(strings_format("restore.replayed_failed", [
+                    StringArg { name: "tool", value: tool_id.clone() },
+                    StringArg { name: "change", value: e.id.clone() },
+                    StringArg { name: "reason", value: reason },
+                ]))
+            }
+        }
+    }
+    rep
+}
+
+/// Replays every registered tool's journal in registry order.
+priv fn restore_replay_all(tool_ids: [str]) -> RestoreReplayReport needs { RestoreJournal, RestoreUndo } {
+    let total = RestoreReplayReport {}
+    for id in tool_ids {
+        let rep = restore_replay_tool(id)
+        total.replayed += rep.replayed
+        total.failed += rep.failed
+        for e in rep.errors {
+            total.errors.push(e.clone())
+        }
+    }
+    total
+}

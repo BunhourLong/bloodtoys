@@ -1,0 +1,458 @@
+namespace bloodtoys
+
+/// How the registry says Launch should start right now.
+@derive(Eq, Show)
+pub struct LaunchPlan {
+    pub valid: bool = false
+    pub enabled: bool = false
+    pub hotkey: Option<Combo> = .None
+    pub error: str = ""
+}
+
+/// Resolves Launch's enabled state and active hotkey from the registry and
+/// `[tools.launch]` config. A cleared hotkey is `.None`; an invalid registry
+/// gives `valid = false` with a readable reason.
+pub fn launch_plan(entries: [ToolEntry], configs: [ToolStateConfig]) -> LaunchPlan {
+    let plan = LaunchPlan {}
+    let errs = tool_registry_validate(entries)
+    if errs.len() > 0u64 {
+        plan.error = registry_error_text(errs[0])
+        return plan
+    }
+    let .Some(entry) = tool_find(entries, "launch") else {
+        plan.error = "launch entry missing"
+        return plan
+    }
+    plan.valid = true
+    plan.enabled = match tool_state_find(configs, "launch") {
+        .Some(c) => c.enabled,
+        .None => entry.default_enabled,
+    }
+    match tool_state_hotkey(configs, "launch", "launch.show") {
+        .Some(hk) => plan.hotkey = hk,
+        .None => {
+            for h in entry.default_hotkeys {
+                if h.id == "launch.show" {
+                    plan.hotkey = .Some(h.combo)
+                }
+            }
+        }
+    }
+    plan
+}
+
+priv fn tool_host_any_enabled(state: ToolHostState) -> bool {
+    for t in state.tools {
+        if t.enabled {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plan_spawn_handle(plan: TriggerPlan) -> Option<u64> {
+    for e in plan.effects {
+        match e {
+            .SpawnChild { handle, .. } => return .Some(handle),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn bridge_store_reply(resp_atomic: std.sync.Shared<std.sync.Atomic<u64>>, code: ToolResultCode, message: str) needs { Memory, CHeap } {
+    let encoded = pipe_reply_encode(PipeReply { code, message: message.clone() })
+    let ptr = bridge_alloc_text(encoded)
+    if ptr != 0u64 {
+        resp_atomic.with { a => a.store(ptr, .Release) }
+    }
+}
+
+fn trim_output(output: str) -> str {
+    let text = output.trim()
+    text.clone()
+}
+
+priv fn complete_child_reply(mut s: PanelAppState, resp_atomic: std.sync.Shared<std.sync.Atomic<u64>>, now_ms: u64) needs { Memory, CHeap } {
+    if s.pending_child_reply_handle == 0u64 {
+        return
+    }
+    let matched = match s.host_rt.last_exit {
+        .Some(ex) => ex.host_handle == s.pending_child_reply_handle,
+        .None => false,
+    }
+    if !matched {
+        return
+    }
+    let .Some(ex) = s.host_rt.last_exit else {
+        return
+    }
+    let out_msg = trim_output(ex.output)
+    let code: ToolResultCode = if ex.exit_code == 0i32 { .Ok } else { .Failed }
+    let message = if out_msg.len() > 0u64 {
+        out_msg
+    } else if code is .Ok {
+        strings_text("cli.tool.ok")
+    } else {
+        let code_text = std.text.with_capacity(16u64)
+        std.text.push_i64(mut code_text, ex.exit_code.to_i64())
+        let reason = strings_format("lifecycle.child_exit_code", [StringArg { name: "code", value: code_text }])
+        strings_format("lifecycle.failed.command", [StringArg { name: "reason", value: reason }])
+    }
+    s.pending_child_reply_handle = 0u64
+    s.host_rt.last_exit = .None
+    bridge_store_reply(resp_atomic, code, message)
+    let _ = now_ms
+}
+
+/// Full UI turn handler for the launched host: panel messages, pipe requests,
+/// runtime commands/ticks, child-exit completion, log flush and timer arming.
+priv fn update_panel_hosted(
+    mut s: PanelAppState,
+    move msg: PanelMsg,
+    mut cmds: ui.Cmds<PanelMsg>,
+    arrival: std.sync.Shared<std.sync.Atomic<u64>>,
+    req_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    resp_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Env, std.sys.Fs, WinMonitors, ui.WindowHost, ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe, Memory, CHeap } {
+    let now_ns = std.perf.now_ns()
+    let now_ms = now_ns / 1_000_000u64
+    match msg {
+        .HostTick => tool_host_runtime_tick(mut s.host_rt, now_ms),
+        .HostWake => (),
+        _ => update_panel(mut s, msg, mut cmds, arrival),
+    }
+    // CLI hand-over request from the pipe listener task.
+    let req_ptr = req_atomic.with { a => a.swap(0u64, .AcqRel) }
+    if req_ptr != 0u64 {
+        let req_text = bridge_take_text(req_ptr)
+        match pipe_request_decode(req_text) {
+            .Err(e) => bridge_store_reply(resp_atomic, .Failed, e),
+            .Ok(req) => {
+                let plan = tool_host_runtime_command(mut s.host_rt, req.tool_id, req.verb, req.args, now_ms)
+                let defer_reply = false
+                if plan.code is .Ok {
+                    if req.tool_id == "launch" && req.verb == "show" {
+                        let _ = update_panel(mut s, PanelMsg.OpenInitial, mut cmds, arrival)
+                    } else {
+                        match tool_find(s.host_rt.entries.view_of(), req.tool_id) {
+                            .Some(entry) => if entry.kind is .Child {
+                                let long_running = match tool_find_command(entry, req.verb) {
+                                    .Some(c) => c.long_running,
+                                    .None => false,
+                                }
+                                if long_running {
+                                    if plan.message.len() == 0u64 {
+                                        plan.message = strings_text("cli.child.holding")
+                                    }
+                                } else if plan.message.len() == 0u64 {
+                                    match plan_spawn_handle(plan) {
+                                        .Some(handle) => {
+                                            s.pending_child_reply_handle = handle
+                                            defer_reply = true
+                                        }
+                                        .None => (),
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+                if !defer_reply {
+                    bridge_store_reply(resp_atomic, plan.code, plan.message)
+                }
+            }
+        }
+    }
+    // A one-shot child command completes when its process is reaped by a tick.
+    complete_child_reply(mut s, resp_atomic, now_ms)
+    tool_host_runtime_flush_logs(mut s.host_rt)
+    match tool_host_runtime_next_deadline_ms(s.host_rt, now_ms) {
+        .Some(deadline_ms) => s.host_tick_deadline_ns = deadline_ms * 1_000_000u64,
+        .None => s.host_tick_deadline_ns = 0u64,
+    }
+}
+
+priv fn run_ui_loop_hosted(
+    mut runner: ui.app.Runner<PanelWin, PanelMsg>,
+    mut state: PanelAppState,
+    arrival: std.sync.Shared<std.sync.Atomic<u64>>,
+    req_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    resp_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> u8 needs { ui.WindowHost, WinMonitors, std.sys.Env, std.sys.Fs, ResidentTools, ToolProcess, ToastOverlay, FullscreenProbe, Memory, CHeap } {
+    while runner.next(mut state, shell_app, draw_app, { mut s, move msg, mut cmds => update_panel_hosted(mut s, move msg, mut cmds, arrival, req_atomic, resp_atomic) }) {}
+    0u8
+}
+
+/// Entry point for normal app starts (`--show`, `--panel-demo`, no flags):
+/// Launch is the first resident tool from the registry; every enabled tool is
+/// started through the live `ToolHostRuntime`, and a disabled Launch creates no
+/// window, hotkey, thread or timer when every other tool is off too (C2).
+pub fn run_launch_tool(entries: Vec<ToolEntry>, configs: Vec<ToolStateConfig>, p: ParsedApp) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Notice, ToolPipe, ToolProcess, WinPipeApi, WinChildApi, RestoreJournal, RestoreUndo,
+    ResidentTools, ToastOverlay, FullscreenProbe, Memory, CHeap
+} {
+    let plan = launch_plan(entries.view_of(), configs.view_of())
+    if !plan.valid {
+        log("bloodtoys start: invalid tool registry: ${plan.error}")
+        return 1u8
+    }
+    // Replay any pending restore journal from a previous crash/session (C6),
+    // even when Launch itself is off: the desktop must be put back regardless.
+    let restore_ids: Vec<str> = []
+    for e in entries {
+        restore_ids.push(e.id.clone())
+    }
+    let restore_report = restore_replay_all(restore_ids.view_of())
+    for msg in restore_report.errors {
+        log("bloodtoys restore: $msg")
+    }
+    let rt = tool_host_runtime_new(entries, configs)
+    let start_effects = tool_host_start_all(mut rt.state)
+    let launch_token: u64 = 0u64
+    let other_effects: Vec<HostEffect> = []
+    for eff in start_effects {
+        match eff {
+            .StartResident { id, token } => if id == "launch" {
+                launch_token = token
+            } else {
+                other_effects.push(eff.clone())
+            },
+            _ => other_effects.push(eff.clone()),
+        }
+    }
+    let _ = tool_host_runtime_apply_outcome(mut rt, other_effects, std.perf.now_ns() / 1_000_000u64)
+    tool_host_runtime_flush_logs(mut rt)
+    let any_enabled = tool_host_any_enabled(rt.state)
+    if !plan.enabled {
+        log("bloodtoys start: launch tool is off")
+    }
+    if !plan.enabled && !any_enabled {
+        return 0u8
+    }
+    if plan.enabled && launch_token == 0u64 {
+        log("bloodtoys start: launch tool did not produce a start effect")
+        return 1u8
+    }
+    let windows = std.os.target() is .Windows
+    let hotkey: Combo = match plan.hotkey {
+        .Some(c) => c,
+        .None => default_combo(),
+    }
+    let use_hotkey = plan.enabled && p.use_hotkey && plan.hotkey is .Some(_)
+    let start_visible = plan.enabled && p.start_visible
+    let exit_on_hide = p.exit_on_hide || (!windows && start_visible)
+    let cfg = PanelRunConfig { start_visible, use_hotkey, exit_on_hide, hotkey }
+    let state = PanelAppState { config: cfg, host_rt: rt }
+    let status = std.sync.Shared.new_atomic<u32>(0u32)
+    let tid = std.sync.Shared.new_atomic<u32>(0u32)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let arrival = std.sync.Shared.new_atomic<u64>(0u64)
+    let req_atomic = std.sync.Shared.new_atomic<u64>(0u64)
+    let resp_atomic = std.sync.Shared.new_atomic<u64>(0u64)
+    let code: u8 = 0u8
+    let warning: Option<NoticeKind> = .None
+    scope(max_concurrency = 3) {
+        let runner = ui.app.Runner.open<PanelWin, PanelMsg>()
+        defer runner.close()
+        let alive = runner.next(mut state, shell_app, draw_app, { mut s, move msg, mut cmds => update_panel_hosted(mut s, move msg, mut cmds, arrival, req_atomic, resp_atomic) })
+        let host = runner.window_handle(PanelWin {})
+        state.host = host
+        if !alive || !runner.is_open(PanelWin {}) || host == 0u64 {
+            log("bloodtoys start: panel window failed to open")
+            code = 2u8
+        } else {
+            if plan.enabled || any_enabled {
+                let origin = panel_screen_origin(host)
+                state.origin_x = origin.x
+                state.origin_y = origin.y
+            }
+            if cfg.start_visible {
+                let _ = runner.send(mut state, PanelWin {}, PanelMsg.OpenInitial, { mut s, move msg, mut cmds => update_panel_hosted(mut s, move msg, mut cmds, arrival, req_atomic, resp_atomic) })
+            }
+            let pipe_stop = std.sync.Shared.new_atomic<bool>(false)
+            let pipe_task = fork { run_pipe_server(host, pipe_stop, req_atomic, resp_atomic) }
+            if plan.enabled {
+                if cfg.use_hotkey && windows {
+                    let task = fork { run_hotkey_listener_for(cfg.hotkey, host, status, tid, stop, arrival) }
+                    let st = wait_hotkey_status(status)
+                    let hotkey_ok = st is .Ok
+                    let label = format_combo(cfg.hotkey)
+                    if hotkey_ok {
+                        log("bloodtoys start: hotkey $label: ok")
+                        let started_eff = tool_host_resident_started(mut state.host_rt.state, "launch", launch_token)
+                        let _ = tool_host_runtime_apply_outcome(mut state.host_rt, started_eff, std.perf.now_ns() / 1_000_000u64)
+                    } else if st is .Taken {
+                        log("bloodtoys start: hotkey $label: taken")
+                        let failed_eff = tool_host_resident_failed(mut state.host_rt.state, "launch", launch_token, "hotkey taken")
+                        let _ = tool_host_runtime_apply_outcome(mut state.host_rt, failed_eff, std.perf.now_ns() / 1_000_000u64)
+                    } else {
+                        log("bloodtoys start: hotkey $label: unavailable")
+                        let failed_eff = tool_host_resident_failed(mut state.host_rt.state, "launch", launch_token, "hotkey unavailable")
+                        let _ = tool_host_runtime_apply_outcome(mut state.host_rt, failed_eff, std.perf.now_ns() / 1_000_000u64)
+                    }
+                    tool_host_runtime_flush_logs(mut state.host_rt)
+                    if hotkey_ok || cfg.start_visible {
+                        code = run_ui_loop_hosted(mut runner, mut state, arrival, req_atomic, resp_atomic)
+                    } else {
+                        code = 3u8
+                        warning = hotkey_failure_notice(st, true)
+                    }
+                    stop_hotkey_listener(tid, status, stop)
+                    task.join_ok()
+                } else if cfg.start_visible || windows {
+                    let started_eff = tool_host_resident_started(mut state.host_rt.state, "launch", launch_token)
+                    let _ = tool_host_runtime_apply_outcome(mut state.host_rt, started_eff, std.perf.now_ns() / 1_000_000u64)
+                    code = run_ui_loop_hosted(mut runner, mut state, arrival, req_atomic, resp_atomic)
+                } else {
+                    let started_eff = tool_host_resident_started(mut state.host_rt.state, "launch", launch_token)
+                    let _ = tool_host_runtime_apply_outcome(mut state.host_rt, started_eff, std.perf.now_ns() / 1_000_000u64)
+                }
+            } else {
+                // Launch is off; other enabled tools keep the host alive (host hidden window).
+                code = run_ui_loop_hosted(mut runner, mut state, arrival, req_atomic, resp_atomic)
+            }
+            pipe_stop.with { a => a.store(true, .Release) }
+            let _ = ToolPipe.server_wake()
+            pipe_task.join_ok()
+            pipe_stop.release_atomic()
+        }
+    }
+    status.release_atomic()
+    tid.release_atomic()
+    stop.release_atomic()
+    arrival.release_atomic()
+    req_atomic.release_atomic()
+    resp_atomic.release_atomic()
+    match warning {
+        .Some(kind) => Notice.warning(kind),
+        .None => (),
+    }
+    code
+}
+
+/// CLI hand-over listener task: forwards one request at a time to the UI loop
+/// through a shared heap buffer and waits for the reply, then sends it back.
+priv fn run_pipe_server(
+    host: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    req_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+    resp_atomic: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { ToolPipe, UiInbox, Memory, CHeap, std.tasks.Tasks } {
+    match ToolPipe.server_create() {
+        .Err(_) => ()
+        .Ok(server) => {
+            let sp = stop.share()
+            let rq = req_atomic.share()
+            let rs = resp_atomic.share()
+            let running = true
+            while running {
+                if (sp.with { a => a.load(.Acquire) }) {
+                    break
+                }
+                match ToolPipe.server_accept(server) {
+                    .Err(_) => {
+                        let slept = try {
+                            std.tasks.sleep(std.time.millis(10))?
+                            true
+                        } catch {
+                            std.tasks.Cancelled { .. } => false,
+                        }
+                        if !slept {
+                            break
+                        }
+                        continue
+                    }
+                    .Ok(conn) => {
+                        if (sp.with { a => a.load(.Acquire) }) {
+                            ToolPipe.close_conn(conn)
+                            break
+                        }
+                        match ToolPipe.server_read(conn) {
+                            .Ok(req) => {
+                                let reply = bridge_round_trip(host, req, rq, rs)
+                                let _ = ToolPipe.server_reply(conn, reply)
+                            }
+                            .Err(e) => {
+                                let _ = ToolPipe.server_reply(conn, PipeReply { code: .Failed, message: e })
+                            }
+                        }
+                        ToolPipe.close_conn(conn)
+                    }
+                }
+            }
+            sp.release_atomic()
+            rq.release_atomic()
+            rs.release_atomic()
+            ToolPipe.server_close(server)
+        }
+    }
+}
+
+priv fn bridge_round_trip(
+    host: u64,
+    req: ToolCliRequest,
+    rq: std.sync.Shared<std.sync.Atomic<u64>>,
+    rs: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> PipeReply needs { UiInbox, Memory, CHeap, std.tasks.Tasks } {
+    // Drain a stale reply from a timed-out earlier request.
+    let stale = rs.with { a => a.swap(0u64, .AcqRel) }
+    if stale != 0u64 {
+        bridge_free_text(stale)
+    }
+    let req_ptr = bridge_alloc_text(pipe_request_encode(req))
+    if req_ptr == 0u64 {
+        return PipeReply { code: .Failed, message: strings_text("cli.pipe.timeout") }
+    }
+    let old = rq.with { a => a.swap(req_ptr, .AcqRel) }
+    if old != 0u64 {
+        bridge_free_text(old)
+    }
+    let _ = UiInbox.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0u64, HOST_PIPE_WAKE_HOTKEY_ID.to_i64(), 0i64)
+    let waited: u64 = 0u64
+    let resp_ptr: u64 = 0u64
+    while waited < 5000u64 {
+        resp_ptr = rs.with { a => a.swap(0u64, .AcqRel) }
+        if resp_ptr != 0u64 {
+            break
+        }
+        let slept = try {
+            std.tasks.sleep(std.time.millis(1))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        if !slept {
+            break
+        }
+        waited += 1u64
+    }
+    if resp_ptr == 0u64 {
+        return PipeReply { code: .Failed, message: strings_text("cli.pipe.timeout") }
+    }
+    let text = bridge_take_text(resp_ptr)
+    match pipe_reply_decode(text) {
+        .Ok(reply) => reply,
+        .Err(e) => PipeReply { code: .Failed, message: strings_text("cli.pipe.timeout") },
+    }
+}
+
+/// Live launcher-show entry for `BloodToys tool launch show` with no instance.
+pub fn run_launcher_show() -> u8 needs {
+    std.sys.Env, std.sys.Fs, FsAtomic, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Notice, ToolPipe, ToolProcess, WinPipeApi, WinChildApi, RestoreJournal, RestoreUndo,
+    ResidentTools, ToastOverlay, FullscreenProbe, Memory, CHeap
+} {
+    let path = default_config_path(.None)
+    let load = config_load_file(path)
+    let entries = tool_registry()
+    let configs = match tools_config_resolve(entries.view_of(), load.config.source, .Some(load.config.hotkey)) {
+        .Ok(c) => c,
+        .Err(e) => {
+            log("bloodtoys tool launch show: ${config_error_text(e)}")
+            return 1u8
+        }
+    }
+    let p = ParsedApp { mode: .Show, start_visible: true, use_hotkey: true, exit_on_hide: false }
+    run_launch_tool(entries, configs, p)
+}

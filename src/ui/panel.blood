@@ -10,6 +10,8 @@ pub enum PanelMsg {
     FocusQuery
     FocusChanged(bool)
     FrameMarker
+    HostWake
+    HostTick
 }
 
 /// Accessible id of the query field.
@@ -46,6 +48,8 @@ pub fn draw_panel(s: PanelState, mut v: ui.View<PanelMsg>) {
     draw_foot(mut v)
     v.key(ui.KeyIn.Escape, ui.Mods {}, PanelMsg.Close)
     v.key(ui.KeyIn.Hotkey { id: HOTKEY_ID }, ui.Mods {}, PanelMsg.Hotkey)
+    v.key(ui.KeyIn.Hotkey { id: SHOW_COMMAND_HOTKEY_ID }, ui.Mods {}, PanelMsg.OpenInitial)
+    v.key(ui.KeyIn.Hotkey { id: HOST_PIPE_WAKE_HOTKEY_ID }, ui.Mods {}, PanelMsg.HostWake)
     v.end(move root)
 }
 

@@ -1,0 +1,226 @@
+namespace bloodtoys
+
+/// Largest journal file read (256 KiB); journals stay tiny.
+pub const RESTORE_MAX_BYTES: u64 = 262_144u64
+pub const RESTORE_MAX_ENTRIES: u64 = 256u64
+pub const RESTORE_FIELD_MAX_BYTES: u64 = 8_192u64
+
+/// One change to another app's window or a system setting that must be undone
+/// (C6). `previous` holds the original value; `applied` the value we wrote.
+@derive(Eq, Show)
+pub struct RestoreEntry {
+    pub id: str
+    pub kind: str
+    pub target: str
+    pub previous: str
+    pub applied: str = ""
+}
+
+/// All pending restore entries of one tool (`restore/ID.toml`).
+@derive(Eq, Show)
+pub struct RestoreLog {
+    pub tool_id: str
+    pub entries: Vec<RestoreEntry> = []
+}
+
+priv fn restore_journal_new(tool_id: str) -> RestoreLog {
+    RestoreLog { tool_id: tool_id.clone() }
+}
+
+priv fn restore_journal_is_empty(j: RestoreLog) -> bool {
+    j.entries.len() == 0u64
+}
+
+/// Records a change before it is applied. Re-recording the same change id keeps
+/// the original `previous` value so undo still restores the original state;
+/// only `applied` (and kind/target) moves to the newest value.
+priv fn restore_journal_record(j: RestoreLog, entry: RestoreEntry) -> RestoreLog {
+    let out = RestoreLog { tool_id: j.tool_id.clone() }
+    let found = false
+    for e in j.entries {
+        if e.id == entry.id {
+            found = true
+            out.entries.push(RestoreEntry {
+                id: e.id.clone(),
+                kind: entry.kind.clone(),
+                target: entry.target.clone(),
+                previous: e.previous.clone(),
+                applied: entry.applied.clone(),
+            })
+        } else {
+            out.entries.push(RestoreEntry {
+                id: e.id.clone(),
+                kind: e.kind.clone(),
+                target: e.target.clone(),
+                previous: e.previous.clone(),
+                applied: e.applied.clone(),
+            })
+        }
+    }
+    if !found {
+        out.entries.push(RestoreEntry {
+            id: entry.id.clone(),
+            kind: entry.kind.clone(),
+            target: entry.target.clone(),
+            previous: entry.previous.clone(),
+            applied: entry.applied.clone(),
+        })
+    }
+    out
+}
+
+/// Removes one completed change; true when an entry was removed.
+priv fn restore_journal_clear(mut j: RestoreLog, change_id: str) -> bool {
+    let i: u64 = 0u64
+    while i < j.entries.len() {
+        if j.entries[i].id == change_id {
+            let _ = try {
+                let _ = j.entries.remove(i)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn restore_entry_valid(e: RestoreEntry) -> bool {
+    e.id.len() > 0u64 && e.id.len() <= RESTORE_FIELD_MAX_BYTES
+        && e.kind.len() > 0u64 && e.kind.len() <= RESTORE_FIELD_MAX_BYTES
+        && e.target.len() <= RESTORE_FIELD_MAX_BYTES
+        && e.previous.len() <= RESTORE_FIELD_MAX_BYTES
+        && e.applied.len() <= RESTORE_FIELD_MAX_BYTES
+}
+
+priv fn restore_journal_valid(j: RestoreLog) -> bool {
+    if j.tool_id.len() == 0u64 || j.entries.len() > RESTORE_MAX_ENTRIES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < j.entries.len() {
+        if !restore_entry_valid(j.entries[i]) {
+            return false
+        }
+        let k: u64 = 0u64
+        while k < i {
+            if j.entries[k].id == j.entries[i].id {
+                return false
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Renders the canonical TOML for one tool's journal.
+priv fn restore_journal_render(j: RestoreLog) -> str {
+    let out = std.text.with_capacity(64u64 + j.entries.len() * 128u64)
+    out.push("# BloodToys restore journal\n")
+    for e in j.entries {
+        out.push("\n[[changes]]\nid = ")
+        out.push(toml.format_toml_string(e.id))
+        out.push("\nkind = ")
+        out.push(toml.format_toml_string(e.kind))
+        out.push("\ntarget = ")
+        out.push(toml.format_toml_string(e.target))
+        out.push("\nprevious = ")
+        out.push(toml.format_toml_string(e.previous))
+        out.push("\napplied = ")
+        out.push(toml.format_toml_string(e.applied))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn restore_parse_table_entry(tool_id: str, item: toml.Value) -> Result<RestoreEntry, str> {
+    match item {
+        .Table { entries } => {
+            let id = ""
+            let kind = ""
+            let target = ""
+            let previous = ""
+            let applied = ""
+            for e in entries {
+                let known = e.key == "id" || e.key == "kind" || e.key == "target" || e.key == "previous" || e.key == "applied"
+                if !known {
+                    continue
+                }
+                let field = match e.value {
+                    .Str { v } => v.clone(),
+                    _ => return .Err("field '${e.key}' must be a string"),
+                }
+                if e.key == "id" {
+                    id = field
+                } else if e.key == "kind" {
+                    kind = field
+                } else if e.key == "target" {
+                    target = field
+                } else if e.key == "previous" {
+                    previous = field
+                } else if e.key == "applied" {
+                    applied = field
+                }
+            }
+            if id.len() == 0u64 || kind.len() == 0u64 {
+                return .Err("change is missing id or kind")
+            }
+            let entry = RestoreEntry { id, kind, target, previous, applied }
+            if !restore_entry_valid(entry) {
+                return .Err("change has a field that is too long")
+            }
+            .Ok(entry)
+        }
+        _ => .Err("changes entries must be tables"),
+    }
+}
+
+/// Parses and validates a journal file (C8 bounded strict parser).
+priv fn restore_journal_parse(tool_id: str, text: str) -> Result<RestoreLog, str> {
+    if text.len() > RESTORE_MAX_BYTES {
+        return .Err("journal is too large")
+    }
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => return .Err("line $line, column $col: $msg"),
+    }
+    let journal = RestoreLog { tool_id: tool_id.clone() }
+    let changes = match doc.get("changes") {
+        .Some(v) => v,
+        .None => return .Ok(journal),
+    }
+    let items = match changes {
+        .Array { items } => items,
+        _ => return .Err("changes must be an array of tables"),
+    }
+    if items.len() > RESTORE_MAX_ENTRIES {
+        return .Err("journal has too many entries")
+    }
+    let i: u64 = 0u64
+    let items_view = items.view_of()
+    while i < items_view.len() {
+        let parsed = restore_parse_table_entry(tool_id, items_view[i])
+        match parsed {
+            .Ok(entry) => {
+                // Duplicate ids are refused so undo cannot target the wrong change.
+                let dup = false
+                for e in journal.entries {
+                    if e.id == entry.id {
+                        dup = true
+                    }
+                }
+                if dup {
+                    return .Err("duplicate change id '${entry.id}'")
+                }
+                journal.entries.push(entry)
+            }
+            .Err(e) => return .Err(e),
+        }
+        i += 1u64
+    }
+    .Ok(journal)
+}

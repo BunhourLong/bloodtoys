@@ -1,0 +1,147 @@
+namespace bloodtoys
+
+fn sc_hotkey_is(configs: [ToolStateConfig], tool_id: str, hotkey_id: str, want: Combo) -> bool {
+    match tool_state_hotkey(configs, tool_id, hotkey_id) {
+        .Some(outer) => match outer {
+            .Some(c) => c == want,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn sc_hotkey_cleared(configs: [ToolStateConfig], tool_id: str, hotkey_id: str) -> bool {
+    match tool_state_hotkey(configs, tool_id, hotkey_id) {
+        .Some(outer) => match outer {
+            .Some(_) => false,
+            .None => true,
+        },
+        .None => false,
+    }
+}
+
+fn sc_entries() -> Vec<ToolEntry> {
+    tool_registry()
+}
+
+fn sc_resolve_ok(text: str) -> Vec<ToolStateConfig> {
+    match tools_config_resolve(sc_entries().view_of(), .Some(text.clone()), .None) {
+        .Ok(c) => c,
+        .Err(e) => {
+            assert config_error_text(e) == ""
+            Vec.new<ToolStateConfig>()
+        }
+    }
+}
+
+fn sc_resolve_err(text: str, key: str, needle: str) {
+    match tools_config_resolve(sc_entries().view_of(), .Some(text.clone()), .None) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.key == key
+            let msg = config_error_text(e)
+            assert msg.contains(key)
+            assert msg.contains(needle)
+        }
+    }
+}
+
+test "tool settings default to launch on, every other tool off and schema defaults" {
+    let entries = sc_entries()
+    let configs = tools_config_defaults(entries.view_of(), .None)
+    assert configs.len() == entries.len()
+    let launch = tool_state_find(configs.view_of(), "launch")
+    assert launch is .Some(_)
+    let .Some(l) = launch else { return }
+    assert l.enabled
+    assert tool_state_setting(configs.view_of(), "launch", "results") is .Some("8")
+    assert sc_hotkey_is(configs.view_of(), "launch", "launch.show", default_combo())
+    assert tool_state_hotkey(configs.view_of(), "launch", "missing") is .None
+
+    let zones = tool_state_find(configs.view_of(), "zones")
+    let .Some(z) = zones else { assert false; return }
+    assert !z.enabled
+    assert tool_state_setting(configs.view_of(), "zones", "outerGap") is .Some("12")
+    assert tool_state_setting(configs.view_of(), "zones", "wrap") is .Some("true")
+    assert sc_hotkey_is(configs.view_of(), "zones", "zones.picker", match parse_combo("Win+Alt+Z") { .Ok(c) => c, .Err(_) => { assert false; default_combo() } })
+    assert tool_state_setting(configs.view_of(), "nope", "x") is .None
+}
+
+test "launch hotkey bridge from config hotkeys.launcher reaches tools.launch unless overridden" {
+    let entries = sc_entries()
+    let combo = match parse_combo("Ctrl+Alt+K") {
+        .Ok(c) => c,
+        .Err(_) => { assert false; default_combo() },
+    }
+    let configs = tools_config_defaults(entries.view_of(), .Some(combo))
+    assert sc_hotkey_is(configs.view_of(), "launch", "launch.show", combo)
+    let text = "[tools.launch.hotkeys]\nshow = \"Ctrl+Shift+L\"\n"
+    let resolved = match tools_config_resolve(entries.view_of(), .Some(text), .Some(combo)) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; Vec.new<ToolStateConfig>() },
+    }
+    let want = match parse_combo("Ctrl+Shift+L") { .Ok(c) => c, .Err(_) => default_combo() }
+    assert sc_hotkey_is(resolved.view_of(), "launch", "launch.show", want)
+}
+
+test "tool settings parse enabled, options and hotkeys from the source" {
+    let text = "# keep me\nschema = 1\n\n[tools.zones]\nenabled = true\nouterGap = 24\nwrap = false\nunknown_option = \"kept\"\n\n[tools.zones.hotkeys]\npicker = \"Ctrl+Alt+Z\"\nlast = \"\"\n\n[tools.colorpicker]\nformat = \"RGB\"\ncopy = false\nunknown_tool = true\n"
+    let configs = sc_resolve_ok(text)
+    let z = tool_state_find(configs.view_of(), "zones")
+    let .Some(zone) = z else { assert false; return }
+    assert zone.enabled
+    assert tool_state_setting(configs.view_of(), "zones", "outerGap") is .Some("24")
+    assert tool_state_setting(configs.view_of(), "zones", "wrap") is .Some("false")
+    assert tool_state_setting(configs.view_of(), "zones", "innerGap") is .Some("8")
+    let picker = match parse_combo("Ctrl+Alt+Z") { .Ok(c) => c, .Err(_) => default_combo() }
+    assert sc_hotkey_is(configs.view_of(), "zones", "zones.picker", picker)
+    assert sc_hotkey_cleared(configs.view_of(), "zones", "zones.last")
+    assert tool_state_setting(configs.view_of(), "colorpicker", "format") is .Some("RGB")
+    assert tool_state_setting(configs.view_of(), "colorpicker", "copy") is .Some("false")
+    // Launch stays on unless the file turns it off.
+    assert tool_state_find(configs.view_of(), "launch") is .Some(_)
+    let .Some(l) = tool_state_find(configs.view_of(), "launch") else { return }
+    assert l.enabled
+}
+
+test "unknown tool tables and keys are ignored and config keeps the source text" {
+    let text = "schema = 1\n[tools.futuretool]\nenabled = true\nx = 1\n[tools.zones]\nfutureKey = 5\nenabled = true\n"
+    let configs = sc_resolve_ok(text)
+    let zones = tool_state_find(configs.view_of(), "zones")
+    let .Some(z) = zones else { assert false; return }
+    assert z.enabled
+    assert tool_state_setting(configs.view_of(), "zones", "futureKey") is .None
+    // The base config parser accepts the [tools.*] table and keeps the source verbatim.
+    let parsed = match config_parse(text) {
+        .Ok(c) => c,
+        .Err(e) => { assert config_error_text(e) == ""; config_default() },
+    }
+    match parsed.source {
+        .Some(s) => assert s == text,
+        .None => assert false,
+    }
+}
+
+test "tool settings reject wrong types, out-of-range values, bad choices and hotkeys" {
+    sc_resolve_err("[tools.zones]\nenabled = 1\n", "tools.zones.enabled", "expected boolean")
+    sc_resolve_err("[tools.zones]\nenabled = true\nwrap = \"yes\"\n", "tools.zones.wrap", "expected boolean")
+    sc_resolve_err("[tools.zones]\nouterGap = \"12\"\n", "tools.zones.outerGap", "expected integer")
+    sc_resolve_err("[tools.zones]\nouterGap = -1\n", "tools.zones.outerGap", "expected integer 0-1000000000")
+    sc_resolve_err("[tools.colorpicker]\nformat = \"CMYK\"\n", "tools.colorpicker.format", "expected one of HEX, RGB, HSL")
+    sc_resolve_err("[tools.colorpicker]\nformat = 3\n", "tools.colorpicker.format", "expected string")
+    sc_resolve_err("[tools.sample]\nlinger = 1000000001\n", "tools.sample.linger", "expected integer 0-1000000000")
+    sc_resolve_err("[tools.zones.hotkeys]\npicker = \"Alt\"\n", "tools.zones.hotkeys.picker", "invalid hotkey")
+    sc_resolve_err("[tools.zones.hotkeys]\npicker = 4\n", "tools.zones.hotkeys.picker", "expected string")
+    sc_resolve_err("tools = 3\n", "tools", "expected table")
+    sc_resolve_err("[tools]\nzones = 4\n", "tools.zones", "expected table")
+}
+
+test "tool config lookup helpers find values and handle missing tools" {
+    let configs = sc_resolve_ok("[tools.launch]\nenabled = false\nresults = 12\n")
+    assert tool_state_find(configs.view_of(), "launch") is .Some(_)
+    let .Some(l) = tool_state_find(configs.view_of(), "launch") else { return }
+    assert !l.enabled
+    assert tool_state_setting(configs.view_of(), "launch", "results") is .Some("12")
+    assert tool_state_setting(configs.view_of(), "launch", "clear") is .Some("true")
+    assert sc_hotkey_is(configs.view_of(), "launch", "launch.show", default_combo())
+}

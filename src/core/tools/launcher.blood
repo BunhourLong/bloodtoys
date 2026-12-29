@@ -1,0 +1,193 @@
+namespace bloodtoys
+
+/// One launcher row generated from a tool registry command. Task 13 paints these
+/// as part of the `:` view; the data comes only from the in-memory registry
+/// (no IO on keystroke, P1–P4).
+@derive(Eq, Show)
+pub struct ToolCommandRow {
+    pub tool_id: str
+    pub verb: str
+    pub title: str
+    pub subtitle: str = ""
+    pub group: str = ""
+    pub enabled: bool = false
+    pub kind: ToolKind = .Resident
+}
+
+priv fn launcher_row_copy(r: ToolCommandRow) -> ToolCommandRow {
+    ToolCommandRow {
+        tool_id: r.tool_id.clone(),
+        verb: r.verb.clone(),
+        title: r.title.clone(),
+        subtitle: r.subtitle.clone(),
+        group: r.group.clone(),
+        enabled: r.enabled,
+        kind: r.kind,
+    }
+}
+
+/// Builds every tool command row from the registry. `configs` supplies the
+/// live enabled state; when `.None` the registry default is used.
+priv fn tool_command_rows(entries: [ToolEntry], configs: Option<[ToolStateConfig]>) -> Vec<ToolCommandRow> {
+    let out: Vec<ToolCommandRow> = []
+    for e in entries {
+        let enabled = match configs {
+            .Some(cs) => match tool_state_find(cs, e.id) {
+                .Some(c) => c.enabled,
+                .None => e.default_enabled,
+            },
+            .None => e.default_enabled,
+        }
+        for c in e.commands {
+            out.push(ToolCommandRow {
+                tool_id: e.id.clone(),
+                verb: c.verb.clone(),
+                title: tool_command_launcher_title(e, c),
+                subtitle: "${tool_group_name(e)} · ${tool_description(e)}",
+                group: tool_group_name(e),
+                enabled,
+                kind: e.kind,
+            })
+        }
+    }
+    out
+}
+
+priv fn tool_command_row_lookup(entries: [ToolEntry], configs: Option<[ToolStateConfig]>, tool_id: str, verb: str) -> Option<ToolCommandRow> {
+    let rows = tool_command_rows(entries, configs)
+    for r in rows {
+        if r.tool_id == tool_id && r.verb == verb {
+            return .Some(launcher_row_copy(r))
+        }
+    }
+    .None
+}
+
+priv fn launcher_find_at(haystack: str, needle: str) -> Option<i64> {
+    let out: Option<i64> = try {
+        let at = std.text.find(haystack, needle)?
+        .Some(at.to_i64())
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    out
+}
+
+priv struct RowScoreText {
+    title: str
+    label: str
+    tool: str
+    verb: str
+    group: str
+}
+
+priv fn tool_row_score(q: str, t: RowScoreText) -> Option<i64> {
+    let title = t.title
+    let label = t.label
+    let tool = t.tool
+    let verb = t.verb
+    let group = t.group
+    if q.len() == 0u64 {
+        return .Some(0i64)
+    }
+    if label.len() > 0u64 && label.starts_with(q) {
+        return .Some(400i64 - (label.len() - q.len()).to_i64())
+    }
+    if title.starts_with(q) {
+        return .Some(350i64 - (title.len() - q.len()).to_i64())
+    }
+    match launcher_find_at(label, q) {
+        .Some(at) => return .Some(300i64 - at),
+        .None => (),
+    }
+    match launcher_find_at(title, q) {
+        .Some(at) => return .Some(250i64 - at),
+        .None => (),
+    }
+    if tool.starts_with(q) {
+        return .Some(200i64 - (tool.len() - q.len()).to_i64())
+    }
+    match launcher_find_at(tool, q) {
+        .Some(at) => return .Some(150i64 - at),
+        .None => (),
+    }
+    if verb.starts_with(q) {
+        return .Some(100i64)
+    }
+    match launcher_find_at(verb, q) {
+        .Some(_) => return .Some(80i64),
+        .None => (),
+    }
+    match launcher_find_at(group, q) {
+        .Some(_) => .Some(50i64),
+        .None => .None,
+    }
+}
+
+/// Searches tool command rows for the `:` launcher query. Pure, in-memory and
+/// deterministic: higher score first, registry order breaks ties. An empty
+/// query returns every row in registry order; the UI caps the visible list.
+priv fn tool_command_search(entries: [ToolEntry], configs: Option<[ToolStateConfig]>, query: str) -> Vec<ToolCommandRow> {
+    let q = normalize_text(query.trim())
+    let rows = tool_command_rows(entries, configs)
+    let out: Vec<ToolCommandRow> = []
+    let scores: Vec<i64> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let r = rows[i]
+        let e = tool_find(entries, r.tool_id)
+        let n_tool = match e {
+            .Some(entry) => normalize_text(tool_name(entry)),
+            .None => normalize_text(r.tool_id),
+        }
+        let n_label = match e {
+            .Some(entry) => match tool_find_command(entry, r.verb) {
+                .Some(c) => normalize_text(tool_command_label(c)),
+                .None => "",
+            },
+            .None => "",
+        }
+        let n_title = normalize_text(r.title)
+        let n_verb = normalize_text(r.verb)
+        let n_group = normalize_text(r.group)
+        let score_opt = tool_row_score(q, RowScoreText { title: n_title, label: n_label, tool: n_tool, verb: n_verb, group: n_group })
+        match score_opt {
+            .Some(score) => {
+                // Insertion sort by descending score; equal scores keep registry order.
+                let n = out.len()
+                let pos: u64 = n
+                let found = false
+                let j: u64 = 0u64
+                while j < n {
+                    if !found && score > scores[j] {
+                        pos = j
+                        found = true
+                    }
+                    j += 1u64
+                }
+                if pos == n {
+                    out.push(launcher_row_copy(r))
+                    scores.push(score)
+                } else {
+                    let new_out: Vec<ToolCommandRow> = Vec.with_capacity<ToolCommandRow>(n + 1u64)
+                    let new_scores: Vec<i64> = Vec.with_capacity<i64>(n + 1u64)
+                    let k: u64 = 0u64
+                    while k < n {
+                        if k == pos {
+                            new_out.push(launcher_row_copy(r))
+                            new_scores.push(score)
+                        }
+                        new_out.push(launcher_row_copy(out[k]))
+                        new_scores.push(scores[k])
+                        k += 1u64
+                    }
+                    out = new_out
+                    scores = new_scores
+                }
+            }
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}

@@ -1,0 +1,208 @@
+namespace bloodtoys
+
+fn reg_entries() -> Vec<ToolEntry> {
+    tool_registry()
+}
+
+fn reg_entry(id: str) -> ToolEntry {
+    let entries = tool_registry()
+    match tool_find(entries.view_of(), id) {
+        .Some(e) => e,
+        .None => {
+            assert false
+            ToolEntry { id: "", name_key: "", description_key: "" }
+        }
+    }
+}
+
+test "registry validates cleanly and walks every entry" {
+    let entries = reg_entries()
+    let errors = tool_registry_validate(entries.view_of())
+    if errors.len() > 0u64 {
+        for e in errors {
+            assert registry_error_text(e) == ""
+        }
+    }
+    assert errors.len() == 0u64
+    assert entries.len() >= 41u64
+    assert entries[0].id == "launch"
+    assert entries[0].kind is .Resident
+    assert entries[0].default_enabled
+    let i: u64 = 1u64
+    while i < entries.len() {
+        let e = entries[i]
+        assert !e.default_enabled
+        assert e.id.len() > 0u64
+        assert tool_name(e).len() > 0u64
+        assert tool_description(e).len() > 0u64
+        assert tool_group_name(e).len() > 0u64
+        assert e.commands.len() > 0u64
+        let c: u64 = 0u64
+        while c < e.commands.len() {
+            let cmd = e.commands[c]
+            assert cmd.verb.len() > 0u64
+            let title = tool_command_launcher_title(e, cmd)
+            assert title == "${tool_name(e)}: ${tool_command_label(cmd)}"
+            assert title.contains(": ")
+            c += 1u64
+        }
+        let s: u64 = 0u64
+        while s < e.settings.len() {
+            let st = e.settings[s]
+            assert registry_setting_default_ok(st)
+            assert strings_has(st.label_key)
+            s += 1u64
+        }
+        if e.survive_parent {
+            assert e.kind is .Child
+        }
+        i += 1u64
+    }
+}
+
+test "registry gives every tool unique ids, unique CLI verbs and valid default hotkeys" {
+    let entries = reg_entries()
+    let ids: Set<str> = Set.new<str>()
+    let verbs: Set<str> = Set.new<str>()
+    let combos: Set<str> = Set.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        assert ids.insert(e.id.clone())
+        if tool_find(entries.view_of(), e.id) is .None {
+            assert false
+        }
+        for c in e.commands {
+            assert verbs.insert(c.verb.clone())
+        }
+        for h in e.default_hotkeys {
+            assert combo_is_valid(h.combo)
+            assert h.id.len() > 0u64
+            assert combos.insert(format_combo(h.combo))
+        }
+        i += 1u64
+    }
+    assert ids.len() == entries.len()
+    assert combos.len() >= 16u64
+}
+
+test "registry has the approved tool names and the colour picker command row" {
+    let cp = reg_entry("colorpicker")
+    assert tool_name(cp) == "Color Picker"
+    assert cp.group is .Screen
+    assert cp.commands.len() == 1u64
+    let pick = tool_find_command(cp, "pick")
+    match pick {
+        .Some(c) => assert tool_command_launcher_title(cp, c) == "Color Picker: pick a colour",
+        .None => assert false,
+    }
+    assert tool_lookup_command(tool_registry().view_of(), "colorpicker", "pick") is .Some(_)
+    assert tool_lookup_command(tool_registry().view_of(), "colorpicker", "missing") is .None
+    assert tool_id_name(tool_registry().view_of(), "colorpicker") == "Color Picker"
+    assert tool_id_name(tool_registry().view_of(), "nope") == "nope"
+    assert reg_entry("launch").default_hotkeys.len() == 1u64
+    assert reg_entry("launch").default_hotkeys[0].combo == default_combo()
+    assert reg_entry("sample").kind is .Child
+}
+
+test "registry rejects duplicate ids, bad ids, duplicate verbs and invalid hotkeys" {
+    let base = reg_entries()
+
+    let dup_id = reg_entries()
+    let same = reg_entry("zones")
+    dup_id.push(same)
+    let e1 = tool_registry_validate(dup_id.view_of())
+    assert e1.len() > 0u64
+    let has_dup = false
+    for e in e1 {
+        if e.code == "duplicate_tool" {
+            has_dup = true
+        }
+    }
+    assert has_dup
+
+    let bad_id = reg_entries()
+    bad_id[1].id = "Bad Id!"
+    let e2 = tool_registry_validate(bad_id.view_of())
+    let has_id = false
+    for e in e2 {
+        if e.code == "bad_id" {
+            has_id = true
+        }
+    }
+    assert has_id
+
+    let dup_verb = reg_entries()
+    dup_verb[1].commands.push(ToolCommand { verb: "pick", label_key: "tool.zones.command.layout" })
+    let e3 = tool_registry_validate(dup_verb.view_of())
+    let has_verb = false
+    for e in e3 {
+        if e.code == "duplicate_command" {
+            has_verb = true
+        }
+    }
+    assert has_verb
+
+    let bad_hk = reg_entries()
+    bad_hk[1].default_hotkeys.push(ToolHotkey { id: "zones.bad", combo: Combo {} })
+    let e4 = tool_registry_validate(bad_hk.view_of())
+    let has_hk = false
+    for e in e4 {
+        if e.code == "bad_hotkey" {
+            has_hk = true
+        }
+    }
+    assert has_hk
+
+    let dup_hk = reg_entries()
+    let combo = reg_entry("zones").default_hotkeys[0].combo
+    dup_hk[1].default_hotkeys.push(ToolHotkey { id: "zones.dup", combo: combo })
+    let e5 = tool_registry_validate(dup_hk.view_of())
+    let has_dup_hk = false
+    for e in e5 {
+        if e.code == "duplicate_hotkey" {
+            has_dup_hk = true
+        }
+    }
+    assert has_dup_hk
+
+    let missing = reg_entries()
+    missing[1].name_key = "tool.zones.missing"
+    let e6 = tool_registry_validate(missing.view_of())
+    let has_missing = false
+    for e in e6 {
+        if e.code == "missing_string" {
+            has_missing = true
+        }
+    }
+    assert has_missing
+
+    let bad_setting = reg_entries()
+    bad_setting[1].settings[0].default_value = "not-a-number"
+    let e7 = tool_registry_validate(bad_setting.view_of())
+    let has_setting = false
+    for e in e7 {
+        if e.code == "bad_setting" {
+            has_setting = true
+        }
+    }
+    assert has_setting
+
+    let bad_launch = base
+    bad_launch[0].default_enabled = false
+    let e8 = tool_registry_validate(bad_launch.view_of())
+    assert e8.len() == 1u64
+    assert e8[0].code == "bad_launch"
+    assert registry_error_text(e8[0]).contains("launch")
+}
+
+test "registry error texts are user-facing string table messages" {
+    assert registry_error_text(RegistryError { code: "duplicate_tool", id: "zones" }).contains("zones")
+    assert registry_error_text(RegistryError { code: "duplicate_command", id: "pick" }).contains("pick")
+    assert registry_error_text(RegistryError { code: "missing_string", id: "tool.x.name" }).contains("tool.x.name")
+    let setting = registry_error_text(RegistryError { code: "bad_setting", id: "zones.gap", detail: "zones" })
+    assert setting.contains("zones.gap")
+    assert setting.contains("zones")
+    assert registry_error_text(RegistryError { code: "bad_hotkey", id: "zones", detail: "Alt+Space" }).contains("Alt+Space")
+    assert registry_error_text(RegistryError { code: "bad_launch" }) == "launch must be the first entry, resident and on by default"
+}

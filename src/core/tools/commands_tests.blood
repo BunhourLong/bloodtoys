@@ -1,0 +1,171 @@
+namespace bloodtoys
+
+fn cmd_parse_ok(tokens: [str]) -> ToolCliRequest {
+    match parse_tool_command(tokens) {
+        .Ok(r) => r,
+        .Err(e) => {
+            assert tool_parse_error_text(e) == ""
+            ToolCliRequest { tool_id: "", verb: "" }
+        }
+    }
+}
+
+fn cmd_parse_err(tokens: [str], kind: ToolParseError) {
+    match parse_tool_command(tokens) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e == kind
+            assert tool_parse_error_text(e).len() > 0u64
+        }
+    }
+}
+
+test "tool CLI parses id, verb, arguments and --json strictly" {
+    let r = cmd_parse_ok(["colorpicker", "pick"])
+    assert r.tool_id == "colorpicker"
+    assert r.verb == "pick"
+    assert r.args.len() == 0u64
+    assert !r.json
+    let j = cmd_parse_ok(["colorpicker", "pick", "--json"])
+    assert j.json
+    let a = cmd_parse_ok(["sample", "echo", "hello", "world", "--json"])
+    assert a.args.len() == 2u64
+    assert a.args[0] == "hello"
+    assert a.args[1] == "world"
+    assert a.json
+    let lit = cmd_parse_ok(["sample", "echo", "--", "--json", "--other"])
+    assert !lit.json
+    assert lit.args.len() == 2u64
+    assert lit.args[0] == "--json"
+    assert lit.args[1] == "--other"
+    let dash = cmd_parse_ok(["sample", "echo", "a-b", "-x"])
+    assert dash.args.len() == 2u64
+    assert dash.args[1] == "-x"
+}
+
+test "tool CLI rejects missing, unknown and oversized input as usage errors" {
+    cmd_parse_err([], .MissingId)
+    cmd_parse_err(["--json"], .MissingId)
+    cmd_parse_err(["BadId", "show"], .BadId)
+    cmd_parse_err(["colorpicker"], .MissingCommand)
+    cmd_parse_err(["colorpicker", "--json"], .MissingCommand)
+    cmd_parse_err(["colorpicker", "Bad Verb"], .UnknownOption)
+    cmd_parse_err(["colorpicker", "pick", "--json", "--json"], .DuplicateJson)
+    cmd_parse_err(["colorpicker", "pick", "--bogus"], .UnknownOption)
+    let many: Vec<str> = Vec.with_capacity<str>(70u64)
+    let i: u64 = 0u64
+    while i < 65u64 {
+        many.push("x")
+        i += 1u64
+    }
+    match parse_tool_command(["sample", "echo", "extra"]) {
+        .Ok(_) => (),
+        .Err(_) => assert false,
+    }
+    let tokens: Vec<str> = ["sample", "echo"]
+    for i in 0..many.len() {
+        tokens.push(many[i].clone())
+    }
+    match parse_tool_command(tokens.view_of()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .TooManyArgs,
+    }
+    let long = std.text.with_capacity(4097u64)
+    let j: u64 = 0u64
+    while j < 4097u64 {
+        long.push("a")
+        j += 1u64
+    }
+    match parse_tool_command(["sample", "echo", long]) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .ArgTooLong,
+    }
+}
+
+test "child launch parser accepts --tool ID and arguments" {
+    let none = parse_child_tool_launch([])
+    match none {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .MissingId,
+    }
+    let l = match parse_child_tool_launch(["sample", "echo", "--json"]) {
+        .Ok(x) => x,
+        .Err(_) => { assert false; ChildToolLaunch { id: "" } },
+    }
+    assert l.id == "sample"
+    assert l.args.len() == 2u64
+    assert l.args[0] == "echo"
+    match parse_child_tool_launch(["-bad"]) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .MissingId,
+    }
+    match parse_child_tool_launch(["Bad!"]) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .BadId,
+    }
+}
+
+test "tool CLI result JSON escapes text and maps exit codes" {
+    assert tool_result_exit_code(.Ok) == 0u8
+    assert tool_result_exit_code(.Failed) == 1u8
+    assert tool_result_exit_code(.Usage) == 2u8
+    assert tool_result_exit_code(.ToolOff) == 3u8
+    let j = tool_cli_result_json(.ToolOff, "off: \"quoted\"\\\n\t\u{1}é")
+    assert j.starts_with("{\"ok\":false,\"exit\":3,\"message\":\"")
+    assert j.ends_with("\"}\n")
+    assert j.contains("\\\"quoted\\\"\\\\\\n\\t\\u0001é")
+    assert tool_cli_result_json(.Ok, "done") == "{\"ok\":true,\"exit\":0,\"message\":\"done\"}\n"
+    assert tool_cli_text_result(.Ok, "done") == "done\n"
+    assert tool_cli_text_result(.ToolOff, "tool is off: zones") == "tool is off: zones\n"
+    assert tool_cli_text_result(.Ok, "") == "ok\n"
+}
+
+test "child request JSON round-trips arguments and rejects malformed requests" {
+    let req = ToolChildRequest {
+        tool_id: "sample",
+        command: "echo",
+        args: ["hi \"there\"", "line\nbreak", "résumé 😀"],
+    }
+    let encoded = tool_child_request_encode(req)
+    assert encoded.ends_with("\n")
+    let back = match tool_child_request_decode(encoded) {
+        .Ok(r) => r,
+        .Err(e) => {
+            assert e == ""
+            ToolChildRequest { tool_id: "", command: "" }
+        }
+    }
+    assert back.tool_id == "sample"
+    assert back.command == "echo"
+    assert back.args.len() == 3u64
+    assert back.args[0] == "hi \"there\""
+    assert back.args[1] == "line\nbreak"
+    assert back.args[2] == "résumé 😀"
+    let empty = ToolChildRequest { tool_id: "sample", command: "hold" }
+    let enc2 = tool_child_request_encode(empty)
+    let back2 = match tool_child_request_decode(enc2) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; ToolChildRequest { tool_id: "", command: "" } },
+    }
+    assert back2.args.len() == 0u64
+
+    assert tool_child_request_decode("").is_err()
+    assert tool_child_request_decode("{").is_err()
+    assert tool_child_request_decode("[]").is_err()
+    assert tool_child_request_decode("{\"command\":\"hold\"}").is_err()
+    assert tool_child_request_decode("{\"tool_id\":\"Bad!\",\"command\":\"hold\"}").is_err()
+    assert tool_child_request_decode("{\"tool_id\":\"sample\"}").is_err()
+    assert tool_child_request_decode("{\"tool_id\":\"sample\",\"command\":\"hold\"} trailing").is_err()
+    assert tool_child_request_decode("{\"tool_id\":\"sample\",\"command\":\"hold\",\"args\":\"x\"}").is_err()
+    assert tool_child_request_decode("{\"tool_id\":\"sample\",\"command\":\"hold\",\"args\":[1]}").is_err()
+    // Unknown fields are ignored for forward compatibility.
+    let extra = tool_child_request_decode("{\"tool_id\":\"sample\",\"command\":\"hold\",\"v\":2}")
+    assert extra.is_ok()
+    let huge = std.text.with_capacity(TOOL_REQUEST_MAX_BYTES + 1u64)
+    let i: u64 = 0u64
+    while i < TOOL_REQUEST_MAX_BYTES + 1u64 {
+        huge.push(" ")
+        i += 1u64
+    }
+    assert tool_child_request_decode(huge).is_err()
+}

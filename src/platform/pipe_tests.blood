@@ -1,0 +1,134 @@
+namespace bloodtoys
+
+fn pipe_req(tool: str, verb: str, args: [str], json: bool) -> ToolCliRequest {
+    let a: Vec<str> = []
+    for x in args {
+        a.push(x.clone())
+    }
+    ToolCliRequest { tool_id: tool.clone(), verb: verb.clone(), args: a, json }
+}
+
+fn pipe_reply_ok(code: ToolResultCode, message: str) -> PipeReply {
+    PipeReply { code, message: message.clone() }
+}
+
+test "pipe names are deterministic per user and session" {
+    let a = pipe_name_from("alice", 1u32)
+    let b = pipe_name_from("alice", 1u32)
+    let c = pipe_name_from("bob", 1u32)
+    let d = pipe_name_from("alice", 2u32)
+    assert a == b
+    assert a.starts_with("\\\\.\\pipe\\BloodToys-ipc-")
+    assert a.len() == "\\\\.\\pipe\\BloodToys-ipc-".len() + 16u64
+    assert a != c
+    assert a != d
+    assert c != d
+}
+
+test "pipe request lines round-trip and reject hostile input" {
+    let req = pipe_req("sample", "echo", ["hi \"there\"", "line\nbreak", "x"], true)
+    let line = pipe_request_encode(req)
+    assert line.ends_with("\n")
+    let back = match pipe_request_decode(line) {
+        .Ok(r) => r,
+        .Err(e) => {
+            assert e == ""
+            pipe_req("", "", [], false)
+        }
+    }
+    assert back.tool_id == "sample"
+    assert back.verb == "echo"
+    assert back.args.len() == 3u64
+    assert back.args[0] == "hi \"there\""
+    assert back.args[1] == "line\nbreak"
+    assert back.json
+    let no_json = pipe_req("launch", "show", [], false)
+    let back2 = match pipe_request_decode(pipe_request_encode(no_json)) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; pipe_req("", "", [], false) },
+    }
+    assert !back2.json
+    assert back2.args.len() == 0u64
+    // Rejections.
+    assert pipe_request_decode("").is_err()
+    assert pipe_request_decode("{").is_err()
+    assert pipe_request_decode("[]").is_err()
+    assert pipe_request_decode("{\"command\":\"show\"}").is_err()
+    assert pipe_request_decode("{\"tool_id\":\"Bad!\",\"command\":\"show\"}").is_err()
+    assert pipe_request_decode("{\"tool_id\":\"launch\",\"command\":\"Bad Verb\"}").is_err()
+    assert pipe_request_decode("{\"tool_id\":\"launch\",\"command\":\"show\"} junk").is_err()
+    assert pipe_request_decode("{\"tool_id\":\"sample\",\"command\":\"echo\",\"args\":\"x\"}").is_err()
+    assert pipe_request_decode("{\"tool_id\":\"sample\",\"command\":\"echo\",\"args\":[1]}").is_err()
+    assert pipe_request_decode("{\"tool_id\":\"sample\",\"command\":\"echo\",\"json\":3}").is_err()
+    let huge = std.text.with_capacity(PIPE_MAX_BYTES + 1u64)
+    let i: u64 = 0u64
+    while i < PIPE_MAX_BYTES + 1u64 {
+        huge.push(" ")
+        i += 1u64
+    }
+    assert pipe_request_decode(huge).is_err()
+}
+
+test "pipe replies round-trip all exit codes and reject inconsistent shapes" {
+    let codes = [ToolResultCode.Ok, ToolResultCode.Failed, ToolResultCode.Usage, ToolResultCode.ToolOff]
+    for c in codes {
+        let line = pipe_reply_encode(pipe_reply_ok(c, "msg \"$c\""))
+        let back = match pipe_reply_decode(line) {
+            .Ok(r) => r,
+            .Err(e) => {
+                assert e == ""
+                pipe_reply_ok(.Failed, "")
+            }
+        }
+        assert back.code == c
+        assert back.message == "msg \"$c\""
+    }
+    assert pipe_reply_decode("").is_err()
+    assert pipe_reply_decode("{}").is_err()
+    assert pipe_reply_decode("{\"ok\":true,\"exit\":1,\"message\":\"x\"}").is_err()
+    assert pipe_reply_decode("{\"ok\":false,\"exit\":0,\"message\":\"x\"}").is_err()
+    assert pipe_reply_decode("{\"ok\":true,\"exit\":9,\"message\":\"x\"}").is_err()
+    assert pipe_reply_decode("{\"ok\":true,\"exit\":0}").is_err()
+    assert pipe_reply_decode("{\"ok\":true,\"exit\":0,\"message\":3}").is_err()
+}
+
+test "fake tool pipe simulates a running or absent instance" {
+    let reply = pipe_reply_ok(.Ok, "shown")
+    provide { FakeToolPipe(.Some(reply)) } {
+        let req = pipe_req("launch", "show", [], false)
+        match ToolPipe.client_request(req, 500u32) {
+            .Some(.Ok(r)) => {
+                assert r.code is .Ok
+                assert r.message == "shown"
+            }
+            _ => assert false,
+        }
+        assert ToolPipe.server_create() is .Err(_)
+    }
+    provide { FakeToolPipe(.None) } {
+        let req = pipe_req("launch", "show", [], false)
+        assert ToolPipe.client_request(req, 500u32) is .None
+    }
+}
+
+test "bridge heap buffers round-trip request and reply text" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, CHeap } {
+            let p = bridge_alloc_text("hello \"pipe\" 😀\n")
+            assert p != 0u64
+            assert bridge_take_text(p) == "hello \"pipe\" 😀\n"
+            let empty = bridge_alloc_text("")
+            assert empty != 0u64
+            assert bridge_take_text(empty) == ""
+            assert bridge_alloc_text("x") != 0u64
+            // Oversized text is refused without allocating.
+            let big = std.text.with_capacity(PIPE_MAX_BYTES + 1u64)
+            let i: u64 = 0u64
+            while i < PIPE_MAX_BYTES + 1u64 {
+                big.push("a")
+                i += 1u64
+            }
+            assert bridge_alloc_text(big) == 0u64
+        }
+    }
+}

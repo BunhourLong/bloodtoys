@@ -22,6 +22,9 @@ pub struct PanelAppState {
     pub focused: bool = false
     pub host: u64 = 0u64
     pub config: PanelRunConfig = PanelRunConfig {}
+    pub host_rt: ToolHostRuntime = ToolHostRuntime {}
+    pub host_tick_deadline_ns: u64 = 0u64
+    pub pending_child_reply_handle: u64 = 0u64
 }
 
 /// Declarative window shell. Windows: borderless topmost FloatingPanel, activating so it takes
@@ -57,6 +60,11 @@ pub fn shell_app(s: PanelAppState, mut sh: ui.app.Shell<PanelWin, PanelMsg>) {
         // Zero/deadline-0 one-shot timer: registered at shell time, fired by Runner after this
         // turn's draw/present pass, and delivered as FrameMarker right after the first frame.
         sh.at("show-frame", 0u64, PanelMsg.FrameMarker)
+    }
+    if s.host_tick_deadline_ns > 0u64 {
+        // One-shot host timer, only declared while a child process or toast is
+        // active (R2: no timer exists when the host is idle/hidden).
+        sh.at("host-tick", s.host_tick_deadline_ns, PanelMsg.HostTick)
     }
 }
 
@@ -149,6 +157,8 @@ pub fn apply_panel_msg(mut s: PanelAppState, move msg: PanelMsg, now_ns: u64) ->
                 }
             }
         }
+        PanelMsg.HostWake => (),
+        PanelMsg.HostTick => (),
     }
     actions
 }
@@ -183,82 +193,4 @@ fn trace_enabled() -> bool needs { std.sys.Env } {
         .Some(v) => v == "1",
         .None => false,
     }
-}
-
-fn run_ui_loop(mut runner: ui.app.Runner<PanelWin, PanelMsg>, mut state: PanelAppState, arrival: std.sync.Shared<std.sync.Atomic<u64>>) -> u8 needs { ui.WindowHost, WinMonitors, std.sys.Env, std.sys.Fs } {
-    while runner.next(mut state, shell_app, draw_app, { mut s, move msg, mut cmds => update_panel(mut s, move msg, mut cmds, arrival) }) {}
-    0u8
-}
-
-/// Runs the panel app: opens/pre-warms the hidden window, registers the configured hotkey on a dedicated
-/// thread (Windows, unless `--panel-demo`), optionally shows the panel immediately, and loops
-/// until exit. Returns 0 cleanly, 2 if the window could not open, 3 if the hotkey was unavailable
-/// (taken or timed out) on a normal hidden start.
-pub fn run_panel(config: PanelRunConfig) -> u8 needs {
-    std.sys.Env, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Notice
-} {
-    let windows = std.os.target() is .Windows
-    let exit_on_hide = config.exit_on_hide || (!windows && config.start_visible)
-    let cfg = PanelRunConfig { start_visible: config.start_visible, use_hotkey: config.use_hotkey, exit_on_hide: exit_on_hide, hotkey: config.hotkey }
-    let state = PanelAppState { config: cfg }
-    let status = std.sync.Shared.new_atomic<u32>(0u32)
-    let tid = std.sync.Shared.new_atomic<u32>(0u32)
-    let stop = std.sync.Shared.new_atomic<bool>(false)
-    let arrival = std.sync.Shared.new_atomic<u64>(0u64)
-    let code: u8 = 0u8
-    let warning: Option<NoticeKind> = .None
-    scope(max_concurrency = 2) {
-        let runner = ui.app.Runner.open<PanelWin, PanelMsg>()
-        defer runner.close()
-        // First turn opens and paints the hidden panel (pre-warm); the panel is shown only after
-        // it is placed on the target monitor, so nothing flashes at the wrong origin.
-        let alive = runner.next(mut state, shell_app, draw_app, { mut s, move msg, mut cmds => update_panel(mut s, move msg, mut cmds, arrival) })
-        let host = runner.window_handle(PanelWin {})
-        state.host = host
-        if !alive || !runner.is_open(PanelWin {}) || host == 0u64 {
-            log("bloodtoys start: panel window failed to open")
-            code = 2u8
-        } else {
-            let origin = panel_screen_origin(host)
-            state.origin_x = origin.x
-            state.origin_y = origin.y
-            if cfg.start_visible {
-                let _ = runner.send(mut state, PanelWin {}, PanelMsg.OpenInitial, { mut s, move msg, mut cmds => update_panel(mut s, move msg, mut cmds, arrival) })
-            }
-            if cfg.use_hotkey && windows {
-                let task = fork { run_hotkey_listener_for(cfg.hotkey, host, status, tid, stop, arrival) }
-                let st = wait_hotkey_status(status)
-                let hotkey_ok = st is .Ok
-                let label = format_combo(cfg.hotkey)
-                if hotkey_ok {
-                    log("bloodtoys start: hotkey $label: ok")
-                } else if st is .Taken {
-                    log("bloodtoys start: hotkey $label: taken")
-                } else {
-                    log("bloodtoys start: hotkey $label: unavailable")
-                }
-                if hotkey_ok || cfg.start_visible {
-                    code = run_ui_loop(mut runner, mut state, arrival)
-                } else {
-                    code = 3u8
-                    warning = hotkey_failure_notice(st, true)
-                }
-                stop_hotkey_listener(tid, status, stop)
-                task.join_ok()
-            } else if cfg.start_visible {
-                code = run_ui_loop(mut runner, mut state, arrival)
-            }
-        }
-    }
-    status.release_atomic()
-    tid.release_atomic()
-    stop.release_atomic()
-    arrival.release_atomic()
-    // The listener has stopped and the panel has been closed before explaining
-    // a failed hidden start.
-    match warning {
-        .Some(kind) => Notice.warning(kind),
-        .None => (),
-    }
-    code
 }
