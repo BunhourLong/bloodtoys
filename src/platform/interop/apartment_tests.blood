@@ -1,0 +1,117 @@
+namespace bloodtoys
+
+test "apartment rule accepts the matching apartment and rejects the other" {
+    provide { FakeApartmentRuntime(.Some(.Sta), false) } {
+        assert require_apartment(.Sta) is .Ok(())
+        let .Err(e) = require_apartment(.Mta) else {
+            assert false
+            return
+        }
+        assert e.source is .HResult
+        assert e.code == HRESULT_RPC_E_WRONG_THREAD
+        assert e.call == "apartment: require MTA"
+        assert e.text.contains("current is STA")
+    }
+    provide { FakeApartmentRuntime(.Some(.Mta), false) } {
+        assert require_apartment(.Mta) is .Ok(())
+        let .Err(e) = require_apartment(.Sta) else {
+            assert false
+            return
+        }
+        assert e.call == "apartment: require STA"
+        assert e.text.contains("current is MTA")
+    }
+    provide { FakeApartmentRuntime(.None, false) } {
+        let .Err(e) = require_apartment(.Sta) else {
+            assert false
+            return
+        }
+        assert e.text.contains("current is none")
+    }
+}
+
+test "apartment guard enters with the requested kind and leaves once" {
+    provide { FakeApartmentRuntime(.Some(.Sta), false) } {
+        let g = match enter_apartment(.Sta) {
+            .Ok(g) => g,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert ApartmentGuard.kind(g) is .Sta
+        defer { ApartmentGuard.leave(move g) }
+        assert ApartmentRuntime.current() is .Some(.Sta)
+    }
+    provide { FakeApartmentRuntime(.Some(.Mta), true) } {
+        let res = enter_apartment(.Mta)
+        let e = match res {
+            .Err(e) => e,
+            .Ok(g) => {
+                ApartmentGuard.leave(move g)
+                assert false
+                return
+            }
+        }
+        assert e.code == HRESULT_E_FAIL
+        assert e.call == "apartment enter"
+    }
+}
+
+test "run in apartment enters the worker apartment and returns the job result" {
+    provide { std.tasks.PoolTasks } {
+        provide { FakeApartmentRuntime(.Some(.Sta), false), FakeMsgPump(3u32) } {
+            let res = run_in_apartment(.Sta, { => 7u64 })
+            let value = match res {
+                .Ok(v) => v,
+                .Err(_) => {
+                    assert false
+                    0u64
+                }
+            }
+            assert value == 7u64
+            let res2 = run_in_apartment(.Mta, { => 9u64 })
+            let value2 = match res2 {
+                .Ok(v) => v,
+                .Err(_) => {
+                    assert false
+                    0u64
+                }
+            }
+            assert value2 == 9u64
+        }
+    }
+}
+
+test "run in apartment propagates entry failure and does not run the job" {
+    provide { std.tasks.PoolTasks } {
+        provide { FakeApartmentRuntime(.Some(.Sta), true), FakeMsgPump(0u32) } {
+            let res = run_in_apartment(.Sta, { => 7u64 })
+            let e = match res {
+                .Err(e) => e,
+                .Ok(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert e.call == "apartment enter"
+        }
+    }
+}
+
+test "run in apartment workers see the configured apartment rule inside jobs" {
+    provide { std.tasks.PoolTasks } {
+        provide { FakeApartmentRuntime(.Some(.Sta), false), FakeMsgPump(1u32) } {
+            let sta_ok = run_in_apartment(.Sta, { => require_apartment(.Sta).is_ok() })
+            assert sta_ok is .Ok(true)
+            let sta_mta = run_in_apartment(.Sta, { => require_apartment(.Mta).is_err() })
+            assert sta_mta is .Ok(true)
+        }
+        provide { FakeApartmentRuntime(.Some(.Mta), false), FakeMsgPump(1u32) } {
+            let mta_ok = run_in_apartment(.Mta, { => require_apartment(.Mta).is_ok() })
+            assert mta_ok is .Ok(true)
+            let mta_sta = run_in_apartment(.Mta, { => require_apartment(.Sta).is_err() })
+            assert mta_sta is .Ok(true)
+        }
+    }
+}

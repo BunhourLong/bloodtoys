@@ -1,0 +1,491 @@
+namespace bloodtoys
+
+@derive(Eq, Show)
+pub struct InteropCheck {
+    pub name: str
+    pub ok: bool = false
+    pub detail: str = ""
+}
+
+pub fn interop_check_line(c: InteropCheck) -> str {
+    if c.ok {
+        if c.detail.len() > 0u64 {
+            "ok ${c.name} ${c.detail}\n"
+        } else {
+            "ok ${c.name}\n"
+        }
+    } else {
+        if c.detail.len() > 0u64 {
+            "FAIL ${c.name}: ${c.detail}\n"
+        } else {
+            "FAIL ${c.name}\n"
+        }
+    }
+}
+
+pub fn selftest_text_with_interop(base: SelftestResult, checks: [InteropCheck]) -> SelftestResult {
+    let out = ""
+    let lines = base.text.lines()
+    let n = lines.len()
+    for i in 0..n {
+        let line: view str = lines[i]
+        let is_last = i + 1u64 == n
+        let is_status = line.starts_with("selftest: ok") || line.starts_with("selftest: failed")
+        if !(is_last && is_status) {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    let ok = base.ok
+    for c in checks {
+        if !c.ok {
+            ok = false
+        }
+        out.push(interop_check_line(c))
+    }
+    if ok {
+        out.push("selftest: ok\n")
+    } else {
+        out.push("selftest: failed\n")
+    }
+    SelftestResult { text: out, ok: ok }
+}
+
+shareable extern service WinProbe {
+    @target(os = "windows")
+    fn GetCurrentProcess() -> u64 = "GetCurrentProcess"
+    @target(os = "windows")
+    fn GetProcessHandleCount(process: u64, mut count: u32) -> i32 = "GetProcessHandleCount"
+}
+
+priv fn win_handle_count() -> Result<u64, WinError> needs { WinProbe, WinErrorApi } {
+    if !(std.os.target() is .Windows) {
+        return .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "GetProcessHandleCount"))
+    }
+    let process = WinProbe.GetCurrentProcess()
+    let count: u32 = 0u32
+    if WinProbe.GetProcessHandleCount(process, mut count) == 0i32 {
+        return .Err(last_error_from(WinErrorApi.GetLastError(), "GetProcessHandleCount"))
+    }
+    .Ok(count.to_u64())
+}
+
+@derive(Copy)
+struct StaReport {
+    msg_ok: bool = false
+    msg_code: u32 = 0u32
+    link_ok: bool = false
+    link_code: u32 = 0u32
+    loop_ok: bool = false
+    loop_code: u32 = 0u32
+    handles_before: u64 = 0u64
+    handles_after: u64 = 0u64
+    private_before: u64 = 0u64
+    private_after: u64 = 0u64
+    owner_ok: bool = false
+    owner_code: u32 = 0u32
+}
+
+@derive(Copy)
+struct MtaReport {
+    property_ok: bool = false
+    property_code: u32 = 0u32
+    async_ok: bool = false
+    async_code: u32 = 0u32
+    async_outcome: u32 = 0u32
+    known_folder_ok: bool = false
+    known_folder_code: u32 = 0u32
+}
+
+priv fn outcome_tag(o: AwaitOutcome) -> u32 {
+    match o {
+        .Completed => 1u32,
+        .Canceled => 2u32,
+        .TimedOut => 3u32,
+        .Shutdown => 4u32,
+    }
+}
+
+priv fn interop_sta_job() -> StaReport needs { ApartmentRuntime, MsgPump, ComOps, PerfCounters, WinProbe, WinErrorApi, HandleApi, Memory } {
+    let rep = StaReport {}
+
+    // 1. STA message queue: post our own wake, then run a real GetMessage loop.
+    match MsgPump.post_wake() {
+        .Err(e) => rep.msg_code = e.code,
+        .Ok(()) => match MsgPump.pump_until_wake_or_quit() {
+            .Ok(n) => if n >= 1u32 { rep.msg_ok = true },
+            .Err(e) => rep.msg_code = e.code,
+        },
+    }
+
+    // 2. Create, QueryInterface and release one real shell link object.
+    match create_shell_link() {
+        .Err(e) => rep.link_code = e.code,
+        .Ok(link) => {
+            let qi_res = ComPtr.query(link, IID_IPERSIST_FILE)
+            let qi_ok = match qi_res {
+                .Ok(persist) => {
+                    let _ = ComPtr.release(move persist)
+                    true
+                }
+                .Err(e) => {
+                    rep.link_code = e.code
+                    false
+                }
+            }
+            let _ = ComPtr.release(move link)
+            if qi_ok {
+                rep.link_ok = true
+            }
+        }
+    }
+
+    // 3. Safe owners: event create/signal/close and global memory lock/unlock/free.
+    let owner_failed = false
+    match OwnedEvent.create() {
+        .Err(e) => {
+            rep.owner_code = e.code
+            owner_failed = true
+        }
+        .Ok(ev) => {
+            let event_handle = OwnedEvent.handle(ev)
+            if SyncHandle.raw(event_handle) == 0u64 {
+                rep.owner_code = 3u32
+                owner_failed = true
+            }
+            let sig = OwnedEvent.signal(ev)
+            let closed = OwnedEvent.close(move ev)
+            match sig {
+                .Err(e) => {
+                    rep.owner_code = e.code
+                    owner_failed = true
+                }
+                .Ok(()) => match closed {
+                    .Err(e) => {
+                        rep.owner_code = e.code
+                        owner_failed = true
+                    }
+                    .Ok(()) => (),
+                },
+            }
+        }
+    }
+    if !owner_failed {
+        match OwnedGlobal.create(32u64) {
+            .Err(e) => rep.owner_code = e.code,
+            .Ok(mem) => {
+                match OwnedGlobal.lock(mem) {
+                    .Err(e) => {
+                        rep.owner_code = e.code
+                        let _ = OwnedGlobal.free(move mem)
+                    }
+                    .Ok(ptr) => {
+                        Memory.write_u32(ptr, 0x5A5A1234u32)
+                        let read_back = Memory.read_u32(ptr)
+                        let unlocked = OwnedGlobal.unlock(mem)
+                        let freed = OwnedGlobal.free(move mem)
+                        match unlocked {
+                            .Err(e) => rep.owner_code = e.code,
+                            .Ok(()) => match freed {
+                                .Err(e) => rep.owner_code = e.code,
+                                .Ok(()) => if read_back == 0x5A5A1234u32 {
+                                    rep.owner_ok = true
+                                } else {
+                                    rep.owner_code = 2u32
+                                },
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 100,000 create/release rounds: handles and private bytes stay flat.
+    let warmup: u64 = 0u64
+    let warm_failed = false
+    while warmup < 16u64 {
+        match create_shell_link() {
+            .Err(e) => {
+                rep.loop_code = e.code
+                warm_failed = true
+                break
+            }
+            .Ok(link) => {
+                let _ = ComPtr.release(move link)
+                warmup += 1u64
+            }
+        }
+    }
+    if !warm_failed {
+        let sample_before = PerfCounters.sample()
+        let handles_before = win_handle_count()
+        let hb = match handles_before {
+            .Ok(v) => v,
+            .Err(e) => {
+                rep.loop_code = e.code
+                0u64
+            }
+        }
+        if !sample_before.ok {
+            rep.loop_code = 4u32
+        }
+        if rep.loop_code == 0u32 {
+            rep.handles_before = hb
+            rep.private_before = sample_before.private_bytes
+            let i: u64 = 0u64
+            let failed = false
+            while i < 100000u64 {
+                match create_shell_link() {
+                    .Err(e) => {
+                        rep.loop_code = e.code
+                        failed = true
+                        break
+                    }
+                    .Ok(link) => {
+                        let _ = ComPtr.release(move link)
+                        i += 1u64
+                    }
+                }
+            }
+            let sample_after = PerfCounters.sample()
+            match win_handle_count() {
+                .Ok(v) => rep.handles_after = v,
+                .Err(e) => rep.loop_code = e.code,
+            }
+            if sample_after.ok {
+                rep.private_after = sample_after.private_bytes
+            } else {
+                rep.loop_code = 4u32
+            }
+            if !failed && rep.loop_code == 0u32 && sample_before.ok && sample_after.ok {
+                let handle_delta = rep.handles_after == rep.handles_before
+                let mem_delta = rep.private_after.saturating_sub(rep.private_before)
+                if handle_delta && mem_delta <= 2_097_152u64 {
+                    rep.loop_ok = true
+                } else if rep.loop_code == 0u32 {
+                    rep.loop_code = 2u32
+                }
+            }
+        }
+    }
+    rep
+}
+
+priv fn interop_mta_job() -> MtaReport needs { ApartmentRuntime, WinRtOps, ComOps, ShellApi } {
+    let rep = MtaReport {}
+
+    // 1. Activate Windows.Foundation.Uri, call a property.
+    match winrt_create_uri("https://example.com/bloodtoys?x=1") {
+        .Err(e) => rep.property_code = e.code,
+        .Ok(uri) => {
+            let text_res = winrt_uri_absolute_uri(uri)
+            let _ = ComPtr.release(move uri)
+            match text_res {
+                .Ok(text) => if text == "https://example.com/bloodtoys?x=1" {
+                    rep.property_ok = true
+                } else {
+                    rep.property_code = 2u32
+                },
+                .Err(e) => rep.property_code = e.code,
+            }
+        }
+    }
+
+    // 2. Read a known folder through SHGetKnownFolderPath.
+    let folder_path: Option<str> = match shell_known_folder_path(FOLDERID_PROFILE) {
+        .Ok(p) => if p.len() > 0u64 && (p.contains(":\\") || p.starts_with("\\\\")) {
+            rep.known_folder_ok = true
+            Option.Some(p)
+        } else {
+            rep.known_folder_code = 2u32
+            Option.None
+        },
+        .Err(e) => {
+            rep.known_folder_code = e.code
+            Option.None
+        },
+    }
+
+    // 3. Await StorageFolder.GetFolderFromPathAsync for that known folder.
+    match folder_path {
+        .None => (),
+        .Some(path) => {
+            let factory_res = winrt_activate_factory(CLASS_STORAGE_FOLDER, IID_ISTORAGE_FOLDER_STATICS)
+            match factory_res {
+                .Err(e) => rep.async_code = e.code,
+                .Ok(factory) => {
+                    let path_h = HString.from_text(path)
+                    let async_res: Result<u64, WinError> = match path_h {
+                        .Err(e) => Result.Err(e),
+                        .Ok(h) => {
+                            let call_res = ComPtr.call_arg_out_ptr(factory, STORAGE_FOLDER_GET_FOLDER_FROM_PATH_ASYNC_SLOT, HString.raw(h), "IStorageFolderStatics::GetFolderFromPathAsync")
+                            let rel_res = HString.release(move h)
+                            match call_res {
+                                .Err(e) => Result.Err(e),
+                                .Ok(raw) => match rel_res {
+                                    .Err(e) => Result.Err(e),
+                                    .Ok(()) => if raw == 0u64 {
+                                        Result.Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "IStorageFolderStatics::GetFolderFromPathAsync"))
+                                    } else {
+                                        Result.Ok(raw)
+                                    },
+                                },
+                            }
+                        }
+                    }
+                    let _ = ComPtr.release(move factory)
+                    match async_res {
+                        .Err(e) => rep.async_code = e.code,
+                        .Ok(op_raw) => match ComPtr.adopt(op_raw) {
+                            .Some(op) => {
+                                let waited = winrt_await(move op, 5000u64, Option.None)
+                                match waited {
+                                    .Err(e) => rep.async_code = e.code,
+                                    .Ok(outcome) => {
+                                        rep.async_outcome = outcome_tag(outcome)
+                                        if outcome is .Completed {
+                                            rep.async_ok = true
+                                        }
+                                    }
+                                }
+                            }
+                            .None => rep.async_code = 0x80004003u32,
+                        },
+                    }
+                }
+            }
+        }
+    }
+    rep
+}
+
+priv fn hex_code(code: u32) -> str {
+    if code == 0u32 {
+        "ok"
+    } else {
+        "0x${hex_u32(code)}"
+    }
+}
+
+pub fn run_interop_selftest() -> Vec<InteropCheck> needs {
+    std.tasks.Tasks, ApartmentRuntime, MsgPump, ComOps, WinRtOps, ShellApi, PerfCounters, WinProbe, WinErrorApi, HandleApi, Memory
+} {
+    let checks = Vec.new<InteropCheck>()
+    if !(std.os.target() is .Windows) {
+        return checks
+    }
+    let sta_res = run_in_apartment(.Sta, { => interop_sta_job() })
+    let mta_res = run_in_apartment(.Mta, { => interop_mta_job() })
+    match sta_res {
+        .Ok(sta) => {
+            checks.push(InteropCheck {
+                name: "interop_sta_message_loop",
+                ok: sta.msg_ok,
+                detail: if sta.msg_ok { "" } else { "code=${hex_code(sta.msg_code)}" },
+            })
+            checks.push(InteropCheck {
+                name: "interop_sta_shell_link",
+                ok: sta.link_ok,
+                detail: if sta.link_ok { "" } else { "code=${hex_code(sta.link_code)}" },
+            })
+            let loop_detail = if sta.loop_ok {
+                "rounds=100000 handles=${sta.handles_before}->${sta.handles_after} private=${sta.private_before}->${sta.private_after}"
+            } else {
+                "rounds=100000 handles=${sta.handles_before}->${sta.handles_after} private=${sta.private_before}->${sta.private_after} code=${hex_code(sta.loop_code)}"
+            }
+            checks.push(InteropCheck { name: "interop_com_loop", ok: sta.loop_ok, detail: loop_detail })
+            checks.push(InteropCheck {
+                name: "interop_handle_owner",
+                ok: sta.owner_ok,
+                detail: if sta.owner_ok { "" } else { "code=${hex_code(sta.owner_code)}" },
+            })
+        }
+        .Err(e) => {
+            checks.push(InteropCheck { name: "interop_sta_message_loop", ok: false, detail: "enter=${hex_code(e.code)}" })
+            checks.push(InteropCheck { name: "interop_sta_shell_link", ok: false, detail: "enter=${hex_code(e.code)}" })
+            checks.push(InteropCheck { name: "interop_com_loop", ok: false, detail: "enter=${hex_code(e.code)}" })
+            checks.push(InteropCheck { name: "interop_handle_owner", ok: false, detail: "enter=${hex_code(e.code)}" })
+        }
+    }
+    match mta_res {
+        .Ok(mta) => {
+            checks.push(InteropCheck {
+                name: "interop_winrt_property",
+                ok: mta.property_ok,
+                detail: if mta.property_ok { "" } else { "code=${hex_code(mta.property_code)}" },
+            })
+            let async_detail = if mta.async_ok {
+                "outcome=completed"
+            } else {
+                "outcome=${mta.async_outcome} code=${hex_code(mta.async_code)}"
+            }
+            checks.push(InteropCheck { name: "interop_winrt_async", ok: mta.async_ok, detail: async_detail })
+            checks.push(InteropCheck {
+                name: "interop_known_folder",
+                ok: mta.known_folder_ok,
+                detail: if mta.known_folder_ok { "" } else { "code=${hex_code(mta.known_folder_code)}" },
+            })
+        }
+        .Err(e) => {
+            checks.push(InteropCheck { name: "interop_winrt_property", ok: false, detail: "enter=${hex_code(e.code)}" })
+            checks.push(InteropCheck { name: "interop_winrt_async", ok: false, detail: "enter=${hex_code(e.code)}" })
+            checks.push(InteropCheck { name: "interop_known_folder", ok: false, detail: "enter=${hex_code(e.code)}" })
+        }
+    }
+    checks
+}
+
+priv fn selftest_emit_text(text: str, report: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let _ = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    match report {
+        .Some(path) => {
+            let wrote = try {
+                std.sys.write_text(path, text)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if wrote {
+                0u8
+            } else {
+                std.sys.Stdio.eprintln("error: cannot write report file: $path")
+                1u8
+            }
+        }
+        .None => 0u8,
+    }
+}
+
+/// Intercepts `--selftest` (with optional `--report FILE` and `--config FILE`)
+/// at the program entry so Windows runs the real COM/WinRT interop checks in
+/// addition to the pure selftest. Returns None for every other invocation so
+/// the normal CLI parser keeps its exact behaviour.
+pub fn selftest_cli_override(args: [str]) -> Option<u8> needs {
+    std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ApartmentRuntime, MsgPump, ComOps, WinRtOps, ShellApi, PerfCounters, WinProbe, WinErrorApi, HandleApi, Memory
+} {
+    let cleaned = match strip_config_flag(args) {
+        .Ok(a) => a,
+        .Err(_) => return Option.None,
+    }
+    let parsed = parse_args(cleaned.view_of())
+    let cli = match parsed {
+        .Ok(c) => c,
+        .Err(_) => return Option.None,
+    }
+    let Cli { action, report } = cli
+    if !(action is .SelfTest) {
+        return Option.None
+    }
+    let base = selftest_result()
+    let checks = run_interop_selftest()
+    let result = selftest_text_with_interop(base, checks)
+    let code = selftest_emit_text(result.text, report)
+    let exit_code = if result.ok && code == 0u8 { 0u8 } else { 1u8 }
+    Option.Some(exit_code)
+}

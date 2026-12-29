@@ -1,0 +1,314 @@
+namespace bloodtoys
+
+/// Windows `GUID`, 16 bytes in the C ABI order.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Guid {
+    pub d1: u32 = 0u32
+    pub d2: u16 = 0u16
+    pub d3: u16 = 0u16
+    pub d4: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+pub const IID_IUNKNOWN: Guid = Guid { d1: 0u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] }
+pub const IID_IINSPECTABLE: Guid = Guid { d1: 0xAF86E2E0u32, d2: 0xB12Du16, d3: 0x4C6Au16, d4: [0x9Cu8, 0x5Au8, 0xD7u8, 0xAAu8, 0x65u8, 0x10u8, 0x1Eu8, 0x90u8] }
+
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1u32
+pub const CLSCTX_LOCAL_SERVER: u32 = 0x4u32
+pub const CLSCTX_ALL: u32 = 0x17u32
+
+/// COM vtable slots for `@indirect` calls. `fp` is the function pointer read
+/// from slot `index`; the layer below owns the pointer arithmetic so callers
+/// stay on safe `ComPtr` methods.
+shareable extern service Vt {
+    @indirect
+    fn query(fp: u64, this: u64, iid: Guid, mut out: u64) -> i32
+    @indirect
+    fn add_ref(fp: u64, this: u64) -> u32
+    @indirect
+    fn release(fp: u64, this: u64) -> u32
+    @indirect
+    fn call0(fp: u64, this: u64) -> i32
+    @indirect
+    fn call1(fp: u64, this: u64, arg: u64) -> i32
+    @indirect
+    fn call_out_ptr(fp: u64, this: u64, mut out: u64) -> i32
+    @indirect
+    fn call_arg_out_ptr(fp: u64, this: u64, arg: u64, mut out: u64) -> i32
+    @indirect
+    fn call_out_u32(fp: u64, this: u64, mut out: u32) -> i32
+    @indirect
+    fn call_arg_out_u32(fp: u64, this: u64, arg: u64, mut out: u32) -> i32
+}
+
+/// COM runtime entry points (ole32). Only the Windows target links them.
+shareable extern service Ole {
+    @target(os = "windows")
+    fn CoInitializeEx(reserved: u64, init: u32) -> i32 = "CoInitializeEx"
+    @target(os = "windows")
+    fn CoUninitialize() = "CoUninitialize"
+    @target(os = "windows")
+    fn CoCreateInstance(clsid: Guid, outer: u64, context: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    @target(os = "windows")
+    fn CoTaskMemFree(mem: u64) = "CoTaskMemFree"
+    @target(os = "windows")
+    fn CoGetApartmentType(mut kind: i32, mut qualifier: i32) -> i32 = "CoGetApartmentType"
+}
+
+/// The only unsafe pointer work for COM: slot lookup, IUnknown calls, typed
+/// vtable calls and `CoCreateInstance`. Bound with nested provides:
+/// `provide { std.Unsafe } { provide { LiveComOps } { ... } }`.
+pub shareable service ComOps {
+    fn query(raw: u64, iid: Guid) -> Result<u64, WinError>
+    fn add_ref(raw: u64) -> u32
+    fn release(raw: u64) -> u32
+    fn call0(raw: u64, slot: u32, call: str) -> Result<(), WinError>
+    fn call1(raw: u64, slot: u32, arg: u64, call: str) -> Result<(), WinError>
+    fn call_out_ptr(raw: u64, slot: u32, call: str) -> Result<u64, WinError>
+    fn call_arg_out_ptr(raw: u64, slot: u32, arg: u64, call: str) -> Result<u64, WinError>
+    fn call_out_u32(raw: u64, slot: u32, call: str) -> Result<u32, WinError>
+    fn call_arg_out_u32(raw: u64, slot: u32, arg: u64, call: str) -> Result<u32, WinError>
+    fn co_create_instance(clsid: Guid, context: u32, iid: Guid) -> Result<u64, WinError>
+    fn co_task_mem_free(raw: u64)
+}
+
+priv fn com_vtable_slot(raw: u64, slot: u32) -> u64 needs { Memory } {
+    let vtable = Memory.read_u64(raw)
+    Memory.read_u64(vtable + slot.to_u64() * 8u64)
+}
+
+pub layer LiveComOps: ComOps needs { Vt, Ole, Memory } {
+    fn query(raw: u64, iid: Guid) -> Result<u64, WinError> {
+        let fp = com_vtable_slot(raw, 0u32)
+        let out: u64 = 0u64
+        let hr = Vt.query(fp, raw, iid, mut out)
+        if !hresult_succeeded(hr) {
+            return .Err(win_error_from_hresult(hr, "IUnknown::QueryInterface"))
+        }
+        if out == 0u64 {
+            return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "IUnknown::QueryInterface"))
+        }
+        .Ok(out)
+    }
+
+    fn add_ref(raw: u64) -> u32 {
+        let fp = com_vtable_slot(raw, 1u32)
+        Vt.add_ref(fp, raw)
+    }
+
+    fn release(raw: u64) -> u32 {
+        let fp = com_vtable_slot(raw, 2u32)
+        Vt.release(fp, raw)
+    }
+
+    fn call0(raw: u64, slot: u32, call: str) -> Result<(), WinError> {
+        let fp = com_vtable_slot(raw, slot)
+        let hr = Vt.call0(fp, raw)
+        check_hresult(hr, call)
+    }
+
+    fn call1(raw: u64, slot: u32, arg: u64, call: str) -> Result<(), WinError> {
+        let fp = com_vtable_slot(raw, slot)
+        let hr = Vt.call1(fp, raw, arg)
+        check_hresult(hr, call)
+    }
+
+    fn call_out_ptr(raw: u64, slot: u32, call: str) -> Result<u64, WinError> {
+        let fp = com_vtable_slot(raw, slot)
+        let out: u64 = 0u64
+        let hr = Vt.call_out_ptr(fp, raw, mut out)
+        if !hresult_succeeded(hr) {
+            return .Err(win_error_from_hresult(hr, call))
+        }
+        .Ok(out)
+    }
+
+    fn call_arg_out_ptr(raw: u64, slot: u32, arg: u64, call: str) -> Result<u64, WinError> {
+        let fp = com_vtable_slot(raw, slot)
+        let out: u64 = 0u64
+        let hr = Vt.call_arg_out_ptr(fp, raw, arg, mut out)
+        if !hresult_succeeded(hr) {
+            return .Err(win_error_from_hresult(hr, call))
+        }
+        .Ok(out)
+    }
+
+    fn call_out_u32(raw: u64, slot: u32, call: str) -> Result<u32, WinError> {
+        let fp = com_vtable_slot(raw, slot)
+        let out: u32 = 0u32
+        let hr = Vt.call_out_u32(fp, raw, mut out)
+        if !hresult_succeeded(hr) {
+            return .Err(win_error_from_hresult(hr, call))
+        }
+        .Ok(out)
+    }
+
+    fn call_arg_out_u32(raw: u64, slot: u32, arg: u64, call: str) -> Result<u32, WinError> {
+        let fp = com_vtable_slot(raw, slot)
+        let out: u32 = 0u32
+        let hr = Vt.call_arg_out_u32(fp, raw, arg, mut out)
+        if !hresult_succeeded(hr) {
+            return .Err(win_error_from_hresult(hr, call))
+        }
+        .Ok(out)
+    }
+
+    fn co_create_instance(clsid: Guid, context: u32, iid: Guid) -> Result<u64, WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "CoCreateInstance"))
+        }
+        let out: u64 = 0u64
+        let hr = Ole.CoCreateInstance(clsid, 0u64, context, iid, mut out)
+        if !hresult_succeeded(hr) {
+            return .Err(win_error_from_hresult(hr, "CoCreateInstance"))
+        }
+        if out == 0u64 {
+            return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "CoCreateInstance"))
+        }
+        .Ok(out)
+    }
+
+    fn co_task_mem_free(raw: u64) {
+        if std.os.target() is .Windows {
+            Ole.CoTaskMemFree(raw)
+        }
+    }
+}
+
+/// Minimal scripted layer for tests that only need object creation to succeed
+/// or fail (for example shell-link creation without a real Windows COM server).
+pub layer FakeComOps(create_raw: u64, create_ok: bool): ComOps {
+    fn query(raw: u64, iid: Guid) -> Result<u64, WinError> {
+        let _ = raw
+        let _ = iid
+        .Err(win_error_from_hresult(HRESULT_E_NOINTERFACE.to_i32(), "IUnknown::QueryInterface"))
+    }
+
+    fn add_ref(raw: u64) -> u32 {
+        let _ = raw
+        1u32
+    }
+
+    fn release(raw: u64) -> u32 {
+        let _ = raw
+        0u32
+    }
+
+    fn call0(raw: u64, slot: u32, call: str) -> Result<(), WinError> {
+        let _ = raw
+        let _ = slot
+        let _ = call
+        .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "FakeComOps.call0"))
+    }
+
+    fn call1(raw: u64, slot: u32, arg: u64, call: str) -> Result<(), WinError> {
+        let _ = raw
+        let _ = slot
+        let _ = arg
+        let _ = call
+        .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "FakeComOps.call1"))
+    }
+
+    fn call_out_ptr(raw: u64, slot: u32, call: str) -> Result<u64, WinError> {
+        let _ = raw
+        let _ = slot
+        let _ = call
+        .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "FakeComOps.call_out_ptr"))
+    }
+
+    fn call_arg_out_ptr(raw: u64, slot: u32, arg: u64, call: str) -> Result<u64, WinError> {
+        let _ = raw
+        let _ = slot
+        let _ = arg
+        let _ = call
+        .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "FakeComOps.call_arg_out_ptr"))
+    }
+
+    fn call_out_u32(raw: u64, slot: u32, call: str) -> Result<u32, WinError> {
+        let _ = raw
+        let _ = slot
+        let _ = call
+        .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "FakeComOps.call_out_u32"))
+    }
+
+    fn call_arg_out_u32(raw: u64, slot: u32, arg: u64, call: str) -> Result<u32, WinError> {
+        let _ = raw
+        let _ = slot
+        let _ = arg
+        let _ = call
+        .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "FakeComOps.call_arg_out_u32"))
+    }
+
+    fn co_create_instance(clsid: Guid, context: u32, iid: Guid) -> Result<u64, WinError> {
+        let _ = clsid
+        let _ = context
+        let _ = iid
+        if create_ok { .Ok(create_raw) } else { .Err(win_error_from_hresult(HRESULT_CLASS_E_CLASSNOTAVAILABLE.to_i32(), "CoCreateInstance")) }
+    }
+
+    fn co_task_mem_free(raw: u64) {
+        let _ = raw
+    }
+}
+
+/// Linear COM interface owner: exactly one `Release` on every exit path. The
+/// type is `linear`, so using it after `release` or dropping it without
+/// releasing is a compile error.
+pub linear struct ComPtr {
+    priv raw: u64
+}
+
+/// Takes ownership of one existing reference. A null pointer becomes `.None`.
+pub fn ComPtr.adopt(raw: u64) -> Option<ComPtr> {
+    if raw == 0u64 { .None } else { .Some(ComPtr { raw }) }
+}
+
+pub fn ComPtr.raw(p: ComPtr) -> u64 { p.raw }
+
+pub fn ComPtr.release(move p: ComPtr) -> u32 needs { ComOps } {
+    let ComPtr { raw } = p
+    ComOps.release(raw)
+}
+
+pub fn ComPtr.query(p: ComPtr, iid: Guid) -> Result<ComPtr, WinError> needs { ComOps } {
+    match ComOps.query(p.raw, iid) {
+        .Ok(raw) => match ComPtr.adopt(raw) {
+            .Some(q) => .Ok(q),
+            .None => .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "IUnknown::QueryInterface")),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn ComPtr.call0(p: ComPtr, slot: u32, call: str) -> Result<(), WinError> needs { ComOps } {
+    ComOps.call0(p.raw, slot, call)
+}
+
+pub fn ComPtr.call_out_ptr(p: ComPtr, slot: u32, call: str) -> Result<u64, WinError> needs { ComOps } {
+    ComOps.call_out_ptr(p.raw, slot, call)
+}
+
+pub fn ComPtr.call_arg_out_ptr(p: ComPtr, slot: u32, arg: u64, call: str) -> Result<u64, WinError> needs { ComOps } {
+    ComOps.call_arg_out_ptr(p.raw, slot, arg, call)
+}
+
+pub fn ComPtr.call_out_u32(p: ComPtr, slot: u32, call: str) -> Result<u32, WinError> needs { ComOps } {
+    ComOps.call_out_u32(p.raw, slot, call)
+}
+
+/// Creates a COM object and returns its owned interface pointer. Call from an
+/// apartment whose threading model matches the server (STA for shell dialogs
+/// and `IFileOperation`, MTA for WinRT).
+pub fn com_create_instance(clsid: Guid, context: u32, iid: Guid) -> Result<ComPtr, WinError> needs { ComOps } {
+    match ComOps.co_create_instance(clsid, context, iid) {
+        .Ok(raw) => match ComPtr.adopt(raw) {
+            .Some(p) => .Ok(p),
+            .None => .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "CoCreateInstance")),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Frees memory returned by COM (for example `SHGetKnownFolderPath`).
+pub fn com_task_mem_free(raw: u64) needs { ComOps } {
+    ComOps.co_task_mem_free(raw)
+}

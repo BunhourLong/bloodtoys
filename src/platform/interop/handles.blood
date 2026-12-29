@@ -1,0 +1,408 @@
+namespace bloodtoys
+
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+pub const GMEM_MOVEABLE: u32 = 0x0002u32
+
+@derive(Copy, Eq, Show)
+pub enum GdiKind {
+    Object
+    DeviceContext
+    Icon
+}
+
+/// Win32 handle, GDI, global memory and event FFI. Live layers own these
+/// symbols; tests inject `FakeHandleApi` so no OS call runs off Windows.
+shareable extern service WinHandles {
+    @target(os = "windows")
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+    @target(os = "windows")
+    fn DestroyWindow(h: u64) -> i32 = "DestroyWindow"
+    @target(os = "windows")
+    fn DeleteObject(h: u64) -> i32 = "DeleteObject"
+    @target(os = "windows")
+    fn DeleteDC(h: u64) -> i32 = "DeleteDC"
+    @target(os = "windows")
+    fn DestroyIcon(h: u64) -> i32 = "DestroyIcon"
+    @target(os = "windows")
+    fn GlobalFree(h: u64) -> u64 = "GlobalFree"
+    @target(os = "windows")
+    fn GlobalAlloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+    @target(os = "windows")
+    fn GlobalLock(h: u64) -> u64 = "GlobalLock"
+    @target(os = "windows")
+    fn GlobalUnlock(h: u64) -> i32 = "GlobalUnlock"
+    @target(os = "windows")
+    fn CreateEventW(attrs: u64, manual_reset: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    @target(os = "windows")
+    fn SetEvent(h: u64) -> i32 = "SetEvent"
+    @target(os = "windows")
+    fn ResetEvent(h: u64) -> i32 = "ResetEvent"
+}
+
+pub shareable service HandleApi {
+    fn close_handle(raw: u64) -> Result<(), WinError>
+    fn destroy_window(raw: u64) -> Result<(), WinError>
+    fn delete_gdi(raw: u64, kind: GdiKind) -> Result<(), WinError>
+    fn global_alloc(size: u64) -> Result<u64, WinError>
+    fn global_lock(raw: u64) -> Result<u64, WinError>
+    fn global_unlock(raw: u64) -> Result<(), WinError>
+    fn free_global(raw: u64) -> Result<(), WinError>
+    fn create_event() -> Result<u64, WinError>
+    fn set_event(raw: u64) -> Result<(), WinError>
+}
+
+priv fn handle_unsupported(call: str) -> WinError {
+    win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), call)
+}
+
+priv fn handle_last_error(call: str) -> WinError needs { LastError, ErrorText } {
+    last_error_text(call)
+}
+
+pub layer LiveHandleApi: HandleApi needs { WinHandles, WinErrorApi, LastError, ErrorText } {
+    fn close_handle(raw: u64) -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("CloseHandle"))
+        }
+        if WinHandles.CloseHandle(raw) == 0i32 {
+            return .Err(handle_last_error("CloseHandle"))
+        }
+        .Ok(())
+    }
+
+    fn destroy_window(raw: u64) -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("DestroyWindow"))
+        }
+        if WinHandles.DestroyWindow(raw) == 0i32 {
+            return .Err(handle_last_error("DestroyWindow"))
+        }
+        .Ok(())
+    }
+
+    fn delete_gdi(raw: u64, kind: GdiKind) -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("DeleteObject"))
+        }
+        match kind {
+            .Object => {
+                if WinHandles.DeleteObject(raw) == 0i32 {
+                    return .Err(handle_last_error("DeleteObject"))
+                }
+            }
+            .DeviceContext => {
+                if WinHandles.DeleteDC(raw) == 0i32 {
+                    return .Err(handle_last_error("DeleteDC"))
+                }
+            }
+            .Icon => {
+                if WinHandles.DestroyIcon(raw) == 0i32 {
+                    return .Err(handle_last_error("DestroyIcon"))
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn global_alloc(size: u64) -> Result<u64, WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("GlobalAlloc"))
+        }
+        let h = WinHandles.GlobalAlloc(GMEM_MOVEABLE, size)
+        if h == 0u64 {
+            return .Err(handle_last_error("GlobalAlloc"))
+        }
+        .Ok(h)
+    }
+
+    fn global_lock(raw: u64) -> Result<u64, WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("GlobalLock"))
+        }
+        let p = WinHandles.GlobalLock(raw)
+        if p == 0u64 {
+            return .Err(handle_last_error("GlobalLock"))
+        }
+        .Ok(p)
+    }
+
+    fn global_unlock(raw: u64) -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("GlobalUnlock"))
+        }
+        WinErrorApi.SetLastError(0u32)
+        if WinHandles.GlobalUnlock(raw) != 0i32 {
+            return .Ok(())
+        }
+        let gle = WinErrorApi.GetLastError()
+        if gle == WIN32_ERROR_SUCCESS {
+            .Ok(())
+        } else {
+            .Err(WinError { source: .Win32, code: gle, call: "GlobalUnlock", text: ErrorText.describe(.Win32, gle) })
+        }
+    }
+
+    fn free_global(raw: u64) -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("GlobalFree"))
+        }
+        let remaining = WinHandles.GlobalFree(raw)
+        if remaining != 0u64 {
+            return .Err(handle_last_error("GlobalFree"))
+        }
+        .Ok(())
+    }
+
+    fn create_event() -> Result<u64, WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("CreateEventW"))
+        }
+        let h = WinHandles.CreateEventW(0u64, 1i32, 0i32, 0u64)
+        if h == 0u64 {
+            return .Err(handle_last_error("CreateEventW"))
+        }
+        .Ok(h)
+    }
+
+    fn set_event(raw: u64) -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(handle_unsupported("SetEvent"))
+        }
+        if WinHandles.SetEvent(raw) == 0i32 {
+            return .Err(handle_last_error("SetEvent"))
+        }
+        .Ok(())
+    }
+}
+
+/// Scripted layer for owner tests: any operation whose call name equals
+/// `fail_call` fails with `E_FAIL`; the rest succeed with the given values.
+pub layer FakeHandleApi(alloc_raw: u64, lock_ptr: u64, event_raw: u64, fail_call: str): HandleApi {
+    fn close_handle(raw: u64) -> Result<(), WinError> {
+        let _ = raw
+        if fail_call == "CloseHandle" {
+            return .Err(handle_fail("CloseHandle"))
+        }
+        .Ok(())
+    }
+
+    fn destroy_window(raw: u64) -> Result<(), WinError> {
+        let _ = raw
+        if fail_call == "DestroyWindow" {
+            return .Err(handle_fail("DestroyWindow"))
+        }
+        .Ok(())
+    }
+
+    fn delete_gdi(raw: u64, kind: GdiKind) -> Result<(), WinError> {
+        let _ = raw
+        match kind {
+            .Object => if fail_call == "DeleteObject" { return .Err(handle_fail("DeleteObject")) },
+            .DeviceContext => if fail_call == "DeleteDC" { return .Err(handle_fail("DeleteDC")) },
+            .Icon => if fail_call == "DestroyIcon" { return .Err(handle_fail("DestroyIcon")) },
+        }
+        .Ok(())
+    }
+
+    fn global_alloc(size: u64) -> Result<u64, WinError> {
+        let _ = size
+        if fail_call == "GlobalAlloc" {
+            return .Err(handle_fail("GlobalAlloc"))
+        }
+        .Ok(alloc_raw)
+    }
+
+    fn global_lock(raw: u64) -> Result<u64, WinError> {
+        let _ = raw
+        if fail_call == "GlobalLock" {
+            return .Err(handle_fail("GlobalLock"))
+        }
+        .Ok(lock_ptr)
+    }
+
+    fn global_unlock(raw: u64) -> Result<(), WinError> {
+        let _ = raw
+        if fail_call == "GlobalUnlock" {
+            return .Err(handle_fail("GlobalUnlock"))
+        }
+        .Ok(())
+    }
+
+    fn free_global(raw: u64) -> Result<(), WinError> {
+        let _ = raw
+        if fail_call == "GlobalFree" {
+            return .Err(handle_fail("GlobalFree"))
+        }
+        .Ok(())
+    }
+
+    fn create_event() -> Result<u64, WinError> {
+        if fail_call == "CreateEventW" {
+            return .Err(handle_fail("CreateEventW"))
+        }
+        .Ok(event_raw)
+    }
+
+    fn set_event(raw: u64) -> Result<(), WinError> {
+        let _ = raw
+        if fail_call == "SetEvent" {
+            return .Err(handle_fail("SetEvent"))
+        }
+        .Ok(())
+    }
+}
+
+priv fn handle_fail(call: str) -> WinError {
+    win_error_from_hresult(HRESULT_E_FAIL.to_i32(), call)
+}
+
+/// Linear owner for a Win32 kernel handle. Null and `INVALID_HANDLE_VALUE`
+/// are refused at adoption; `close` is the only consumer.
+pub linear struct UniqueHandle {
+    priv raw: u64
+}
+
+priv fn unique_handle_adopt(raw: u64) -> Option<UniqueHandle> {
+    if raw == 0u64 || raw == INVALID_HANDLE_VALUE { .None } else { .Some(UniqueHandle { raw }) }
+}
+
+priv fn unique_handle_raw(h: UniqueHandle) -> u64 { h.raw }
+
+priv fn unique_handle_into_raw(move h: UniqueHandle) -> u64 {
+    let UniqueHandle { raw } = h
+    raw
+}
+
+priv fn unique_handle_close(move h: UniqueHandle) -> Result<(), WinError> needs { HandleApi } {
+    let UniqueHandle { raw } = h
+    HandleApi.close_handle(raw)
+}
+
+/// Linear owner for a window handle we created (never for borrowed HWNDs
+/// such as foreground windows). Uses `DestroyWindow`.
+pub linear struct OwnedWindow {
+    priv raw: u64
+}
+
+priv fn owned_window_adopt(raw: u64) -> Option<OwnedWindow> {
+    if raw == 0u64 { .None } else { .Some(OwnedWindow { raw }) }
+}
+
+priv fn owned_window_raw(w: OwnedWindow) -> u64 { w.raw }
+
+priv fn owned_window_destroy(move w: OwnedWindow) -> Result<(), WinError> needs { HandleApi } {
+    let OwnedWindow { raw } = w
+    HandleApi.destroy_window(raw)
+}
+
+/// Linear owner for a GDI object (HBITMAP, HBRUSH, HFONT, HPEN, HRGN), a
+/// device context or an HICON. `DeleteObject`/`DeleteDC`/`DestroyIcon` are
+/// chosen by `GdiKind`; `.DeviceContext` is for CreateDC/CreateCompatibleDC
+/// owners, not a GetDC/ReleaseDC pair.
+pub linear struct OwnedGdi {
+    priv raw: u64
+    priv kind: GdiKind
+}
+
+priv fn owned_gdi_adopt(raw: u64, kind: GdiKind) -> Option<OwnedGdi> {
+    if raw == 0u64 { .None } else { .Some(OwnedGdi { raw, kind }) }
+}
+
+priv fn owned_gdi_raw(g: OwnedGdi) -> u64 { g.raw }
+
+priv fn owned_gdi_kind(g: OwnedGdi) -> GdiKind { g.kind }
+
+priv fn owned_gdi_delete(move g: OwnedGdi) -> Result<(), WinError> needs { HandleApi } {
+    let OwnedGdi { raw, kind } = g
+    HandleApi.delete_gdi(raw, kind)
+}
+
+/// Linear owner for global memory (`GlobalAlloc`/`GlobalFree`).
+pub linear struct OwnedGlobal {
+    priv raw: u64
+}
+
+priv fn owned_global_adopt(raw: u64) -> Option<OwnedGlobal> {
+    if raw == 0u64 { .None } else { .Some(OwnedGlobal { raw }) }
+}
+
+pub fn OwnedGlobal.create(size: u64) -> Result<OwnedGlobal, WinError> needs { HandleApi } {
+    match HandleApi.global_alloc(size) {
+        .Ok(raw) => if raw == 0u64 {
+            .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "GlobalAlloc"))
+        } else {
+            .Ok(OwnedGlobal { raw })
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn owned_global_raw(g: OwnedGlobal) -> u64 { g.raw }
+
+pub fn OwnedGlobal.lock(g: OwnedGlobal) -> Result<u64, WinError> needs { HandleApi } {
+    HandleApi.global_lock(g.raw)
+}
+
+pub fn OwnedGlobal.unlock(g: OwnedGlobal) -> Result<(), WinError> needs { HandleApi } {
+    HandleApi.global_unlock(g.raw)
+}
+
+pub fn OwnedGlobal.free(move g: OwnedGlobal) -> Result<(), WinError> needs { HandleApi } {
+    let OwnedGlobal { raw } = g
+    HandleApi.free_global(raw)
+}
+
+/// Copyable validated reference to a Win32 synchronization handle. It is
+/// borrowed from an `OwnedEvent` and never closed by this value.
+@derive(Copy, Eq, Show)
+pub struct SyncHandle {
+    priv raw: u64
+}
+
+priv fn sync_handle_from_raw(raw: u64) -> Option<SyncHandle> {
+    if raw == 0u64 { .None } else { .Some(SyncHandle { raw }) }
+}
+
+pub fn SyncHandle.raw(h: SyncHandle) -> u64 { h.raw }
+
+/// Linear owner for a manual-reset Win32 event (`CreateEventW`). Used for
+/// shutdown cancellation and WinRT completion waits.
+pub linear struct OwnedEvent {
+    priv raw: u64
+}
+
+pub fn OwnedEvent.create() -> Result<OwnedEvent, WinError> needs { HandleApi } {
+    match HandleApi.create_event() {
+        .Ok(raw) => if raw == 0u64 {
+            .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "CreateEventW"))
+        } else {
+            .Ok(OwnedEvent { raw })
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn owned_event_raw(e: OwnedEvent) -> u64 { e.raw }
+
+pub fn OwnedEvent.handle(e: OwnedEvent) -> SyncHandle { SyncHandle { raw: e.raw } }
+
+pub fn OwnedEvent.signal(e: OwnedEvent) -> Result<(), WinError> needs { HandleApi } {
+    HandleApi.set_event(e.raw)
+}
+
+pub fn OwnedEvent.close(move e: OwnedEvent) -> Result<(), WinError> needs { HandleApi } {
+    let OwnedEvent { raw } = e
+    HandleApi.close_handle(raw)
+}
+
+/// System-owned monitor handle: non-zero, copyable, never closed by us.
+@derive(Copy, Eq, Show)
+pub struct MonitorHandle {
+    priv raw: u64
+}
+
+priv fn monitor_handle_from_raw(raw: u64) -> Option<MonitorHandle> {
+    if raw == 0u64 { .None } else { .Some(MonitorHandle { raw }) }
+}
+
+priv fn monitor_handle_raw(m: MonitorHandle) -> u64 { m.raw }

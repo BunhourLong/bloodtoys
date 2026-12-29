@@ -1,0 +1,664 @@
+namespace bloodtoys
+
+pub const IID_IASYNC_INFO: Guid = Guid { d1: 0x00000036u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] }
+pub const IID_IURI_RUNTIME_CLASS_FACTORY: Guid = Guid { d1: 0x44A9796Fu32, d2: 0x723Eu16, d3: 0x4FDFu16, d4: [0xA2u8, 0x18u8, 0x03u8, 0x3Eu8, 0x75u8, 0xB0u8, 0xC0u8, 0x84u8] }
+pub const IID_IURI_RUNTIME_CLASS: Guid = Guid { d1: 0x9E365E57u32, d2: 0x48B2u16, d3: 0x4160u16, d4: [0x95u8, 0x6Fu8, 0xC7u8, 0x38u8, 0x51u8, 0x20u8, 0xBBu8, 0xFCu8] }
+pub const IID_ISTORAGE_FOLDER_STATICS: Guid = Guid { d1: 0x08F327FFu32, d2: 0x85D5u16, d3: 0x48B9u16, d4: [0xAEu8, 0xE9u8, 0x28u8, 0x51u8, 0x1Eu8, 0x33u8, 0x9Fu8, 0x9Fu8] }
+
+pub const CLASS_URI: str = "Windows.Foundation.Uri"
+pub const CLASS_STORAGE_FOLDER: str = "Windows.Storage.StorageFolder"
+
+// Windows.Foundation.h / windows-rs ABI: IAsyncOperation<T> has IInspectable
+// in slots 0-5, put_Completed in slot 6, get_Completed in slot 7 and
+// GetResults in slot 8. IAsyncInfo is a separate QI interface with
+// IInspectable in slots 0-5, get_Id 6, get_Status 7, get_ErrorCode 8,
+// Cancel 9, Close 10.
+pub const URI_FACTORY_CREATE_URI_SLOT: u32 = 6u32
+pub const URI_RUNTIME_ABSOLUTE_URI_SLOT: u32 = 6u32
+pub const STORAGE_FOLDER_GET_FOLDER_FROM_PATH_ASYNC_SLOT: u32 = 6u32
+pub const ASYNC_OPERATION_PUT_COMPLETED_SLOT: u32 = 6u32
+pub const ASYNC_INFO_STATUS_SLOT: u32 = 7u32
+pub const ASYNC_INFO_ERROR_SLOT: u32 = 8u32
+pub const ASYNC_INFO_CANCEL_SLOT: u32 = 9u32
+pub const ASYNC_INFO_CLOSE_SLOT: u32 = 10u32
+
+@derive(Copy, Eq, Show)
+pub enum AwaitOutcome {
+    Completed
+    Canceled
+    TimedOut
+    Shutdown
+}
+
+@derive(Copy, Eq, Show)
+pub enum WaitCode {
+    Signaled
+    Shutdown
+    TimedOut
+}
+
+shareable extern service WinRt {
+    @target(os = "windows")
+    fn RoInitialize(init_type: i32) -> i32 = "RoInitialize"
+    @target(os = "windows")
+    fn RoUninitialize() = "RoUninitialize"
+    @target(os = "windows")
+    fn RoGetActivationFactory(class_id: u64, iid: Guid, mut out: u64) -> i32 = "RoGetActivationFactory"
+    @target(os = "windows")
+    fn RoActivateInstance(class_id: u64, mut out: u64) -> i32 = "RoActivateInstance"
+    @target(os = "windows")
+    fn WindowsCreateString(@ptr source: [u16], length: u32, mut out: u64) -> i32 = "WindowsCreateString"
+    @target(os = "windows")
+    fn WindowsDeleteString(h: u64) -> i32 = "WindowsDeleteString"
+    @target(os = "windows")
+    fn WindowsGetStringRawBuffer(h: u64, mut length: u32) -> u64 = "WindowsGetStringRawBuffer"
+}
+
+shareable extern service WinRtSync {
+    @target(os = "windows")
+    fn GetProcessHeap() -> u64 = "GetProcessHeap"
+    @target(os = "windows")
+    fn HeapAlloc(h: u64, flags: u32, size: u64) -> u64 = "HeapAlloc"
+    @target(os = "windows")
+    fn HeapFree(h: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    @target(os = "windows")
+    fn InterlockedIncrement(addr: u64) -> i32 = "InterlockedIncrement"
+    @target(os = "windows")
+    fn InterlockedDecrement(addr: u64) -> i32 = "InterlockedDecrement"
+    @target(os = "windows")
+    fn WaitForSingleObject(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    @target(os = "windows")
+    fn WaitForMultipleObjects(count: u32, @ptr handles: [u64], wait_all: i32, ms: u32) -> u32 = "WaitForMultipleObjects"
+    @target(os = "windows")
+    fn CreateEventW(attrs: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    @target(os = "windows")
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+    @target(os = "windows")
+    fn SetEvent(h: u64) -> i32 = "SetEvent"
+    @target(os = "windows")
+    fn GetLastError() -> u32 = "GetLastError"
+}
+
+shareable extern service WinRtCbSymbols {
+    @c_symbol("bt_async_qi")
+    fn qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bt_async_addref")
+    fn addref() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bt_async_release")
+    fn release() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bt_async_invoke")
+    fn invoke() -> std.ffi.CFn<fn(u64, u64, u32) -> i32>
+}
+
+@target(os = "windows")
+@c_fn("bt_async_qi")
+fn bt_async_qi(this: u64, riid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { WinRtSync } {
+            if riid == 0u64 || out == 0u64 {
+                return HRESULT_E_POINTER.to_i32()
+            }
+            let d1 = std.ffi.Ptr.from_raw<u32>(riid).read()
+            let d2 = std.ffi.Ptr.from_raw<u16>(riid + 4u64).read()
+            let d3 = std.ffi.Ptr.from_raw<u16>(riid + 6u64).read()
+            let b0 = std.ffi.Ptr.from_raw<u8>(riid + 8u64).read()
+            let b7 = std.ffi.Ptr.from_raw<u8>(riid + 15u64).read()
+            let com_tail = d2 == 0u16 && d3 == 0u16 && b0 == 0xC0u8 && b7 == 0x46u8
+            let is_marshal = com_tail && (d1 == 0x00000003u32 || d1 == 0x0000003Cu32)
+            let is_inspectable = d1 == 0xAF86E2E0u32 && d2 == 0xB12Du16 && d3 == 0x4C6Au16
+            if is_marshal || is_inspectable {
+                std.ffi.MutPtr.from_raw<u64>(out).write(0u64)
+                return HRESULT_E_NOINTERFACE.to_i32()
+            }
+            let _ = WinRtSync.InterlockedIncrement(this + 8u64)
+            std.ffi.MutPtr.from_raw<u64>(out).write(this)
+            0i32
+        }
+    }
+}
+
+@target(os = "windows")
+@c_fn("bt_async_addref")
+fn bt_async_addref(this: u64) -> u32 {
+    provide { WinRtSync } {
+        WinRtSync.InterlockedIncrement(this + 8u64).to_u32()
+    }
+}
+
+@target(os = "windows")
+@c_fn("bt_async_release")
+fn bt_async_release(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { WinRtSync } {
+            let remaining = WinRtSync.InterlockedDecrement(this + 8u64)
+            if remaining == 0i32 {
+                let event = std.ffi.Ptr.from_raw<u64>(this + 16u64).read()
+                if event != 0u64 {
+                    let _ = WinRtSync.CloseHandle(event)
+                }
+                let _ = WinRtSync.HeapFree(WinRtSync.GetProcessHeap(), 0u32, this)
+            }
+            remaining.to_u32()
+        }
+    }
+}
+
+@target(os = "windows")
+@c_fn("bt_async_invoke")
+fn bt_async_invoke(this: u64, async_info: u64, status: u32) -> i32 {
+    let _ = async_info
+    let _ = status
+    provide { std.Unsafe } {
+        provide { WinRtSync } {
+            let event = std.ffi.Ptr.from_raw<u64>(this + 16u64).read()
+            if WinRtSync.SetEvent(event) == 0i32 {
+                return hresult_from_win32(WinRtSync.GetLastError())
+            }
+            0i32
+        }
+    }
+}
+
+/// The WinRT surface needed by the rest of the app: HSTRING ownership,
+/// activation factories/instances and async wait/cancel/timeout. Tests swap
+/// in `FakeWinRtOps`; live calls use `WinRt`/`WinRtSync`/`ComOps`.
+pub shareable service WinRtOps {
+    fn activation_factory(class_name: str, iid: Guid) -> Result<u64, WinError>
+    fn activate_instance(class_name: str) -> Result<u64, WinError>
+    fn create_hstring(text: str) -> Result<u64, WinError>
+    fn hstring_to_str(raw: u64) -> Result<str, WinError>
+    fn delete_hstring(raw: u64) -> Result<(), WinError>
+    fn await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError>
+}
+
+priv fn wide_error_as_win(e: WideError, call: str) -> WinError {
+    WinError {
+        source: .HResult,
+        code: HRESULT_E_INVALIDARG,
+        call: call.clone(),
+        text: wide_error_text(e),
+    }
+}
+
+priv fn winrt_unsupported(call: str) -> WinError {
+    win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), call)
+}
+
+priv fn live_create_hstring(text: str) -> Result<u64, WinError> needs { WinRt } {
+    if !(std.os.target() is .Windows) {
+        return .Err(winrt_unsupported("WindowsCreateString"))
+    }
+    let wide = match Wide.from_str(text) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(wide_error_as_win(e, "WindowsCreateString")),
+    }
+    let units = wide.to_nul_terminated()
+    let length = (units.len() - 1u64).to_u32()
+    let out: u64 = 0u64
+    let hr = WinRt.WindowsCreateString(units.view_of(), length, mut out)
+    let alive = units.len()
+    if alive == 0u64 {
+        return .Err(win_error_from_hresult(HRESULT_E_UNEXPECTED.to_i32(), "WindowsCreateString"))
+    }
+    if !hresult_succeeded(hr) {
+        return .Err(win_error_from_hresult(hr, "WindowsCreateString"))
+    }
+    if out == 0u64 {
+        return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "WindowsCreateString"))
+    }
+    .Ok(out)
+}
+
+priv fn live_delete_hstring(raw: u64) -> Result<(), WinError> needs { WinRt } {
+    if !(std.os.target() is .Windows) {
+        return .Err(winrt_unsupported("WindowsDeleteString"))
+    }
+    check_hresult(WinRt.WindowsDeleteString(raw), "WindowsDeleteString")
+}
+
+priv fn error_with_cleanup(primary: WinError, cleanup: Result<(), WinError>) -> WinError {
+    match cleanup {
+        .Ok(()) => primary,
+        .Err(clean) => WinError {
+            source: primary.source,
+            code: primary.code,
+            call: primary.call.clone(),
+            text: "${primary.text} (cleanup ${clean.call}: ${clean.text})",
+        },
+    }
+}
+
+priv fn live_activation_factory(class_name: str, iid: Guid) -> Result<u64, WinError> needs { WinRt } {
+    if !(std.os.target() is .Windows) {
+        return .Err(winrt_unsupported("RoGetActivationFactory"))
+    }
+    let class_h = match live_create_hstring(class_name) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let out: u64 = 0u64
+    let hr = WinRt.RoGetActivationFactory(class_h, iid, mut out)
+    let rel = live_delete_hstring(class_h)
+    if !hresult_succeeded(hr) {
+        return .Err(error_with_cleanup(win_error_from_hresult(hr, "RoGetActivationFactory"), rel))
+    }
+    rel?
+    if out == 0u64 {
+        return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "RoGetActivationFactory"))
+    }
+    .Ok(out)
+}
+
+priv fn live_activate_instance(class_name: str) -> Result<u64, WinError> needs { WinRt } {
+    if !(std.os.target() is .Windows) {
+        return .Err(winrt_unsupported("RoActivateInstance"))
+    }
+    let class_h = match live_create_hstring(class_name) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let out: u64 = 0u64
+    let hr = WinRt.RoActivateInstance(class_h, mut out)
+    let rel = live_delete_hstring(class_h)
+    if !hresult_succeeded(hr) {
+        return .Err(error_with_cleanup(win_error_from_hresult(hr, "RoActivateInstance"), rel))
+    }
+    rel?
+    if out == 0u64 {
+        return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "RoActivateInstance"))
+    }
+    .Ok(out)
+}
+
+priv fn live_hstring_to_str(raw: u64) -> Result<str, WinError> needs { WinRt, Memory } {
+    if !(std.os.target() is .Windows) {
+        return .Err(winrt_unsupported("WindowsGetStringRawBuffer"))
+    }
+    let length: u32 = 0u32
+    let buf = WinRt.WindowsGetStringRawBuffer(raw, mut length)
+    let n = length.to_u64()
+    if n == 0u64 {
+        return .Ok("")
+    }
+    if buf == 0u64 {
+        return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "WindowsGetStringRawBuffer"))
+    }
+    let units = Vec.with_capacity<u16>(n)
+    for i in 0..n {
+        units.push(Memory.read_u16(buf + i * 2u64))
+    }
+    let wide = match Wide.from_units(units.view_of()) {
+        .Ok(w) => w,
+        .Err(e) => return .Err(wide_error_as_win(e, "HSTRING::to_str")),
+    }
+    match wide.to_str() {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err(wide_error_as_win(e, "HSTRING::to_str")),
+    }
+}
+
+priv fn handler_addref(ptr: u64) -> i32 needs { WinRtSync } {
+    WinRtSync.InterlockedIncrement(ptr + 8u64)
+}
+
+priv fn handler_release(ptr: u64) -> i32 needs { WinRtSync, Memory } {
+    let remaining = WinRtSync.InterlockedDecrement(ptr + 8u64)
+    if remaining == 0i32 {
+        let event = Memory.read_u64(ptr + 16u64)
+        if event != 0u64 {
+            let _ = WinRtSync.CloseHandle(event)
+        }
+        let _ = WinRtSync.HeapFree(WinRtSync.GetProcessHeap(), 0u32, ptr)
+    }
+    remaining
+}
+
+priv fn wait_for_completion(event: u64, shutdown: Option<u64>, timeout_ms: u64) -> Result<WaitCode, WinError> needs { WinRtSync, WinErrorApi } {
+    let ms = if timeout_ms > 0xFFFFFFFEu64 { 0xFFFFFFFEu32 } else { timeout_ms.to_u32() }
+    match shutdown {
+        .None => {
+            let r = WinRtSync.WaitForSingleObject(event, ms)
+            if r == 0u32 {
+                return .Ok(.Signaled)
+            }
+            if r == 258u32 {
+                return .Ok(.TimedOut)
+            }
+            .Err(last_error_from(WinErrorApi.GetLastError(), "WaitForSingleObject"))
+        }
+        .Some(cancel) => {
+            let handles: [u64] = [event, cancel]
+            let r = WinRtSync.WaitForMultipleObjects(2u32, handles, 0i32, ms)
+            if r == 0u32 {
+                return .Ok(.Signaled)
+            }
+            if r == 1u32 {
+                return .Ok(.Shutdown)
+            }
+            if r == 258u32 {
+                return .Ok(.TimedOut)
+            }
+            .Err(last_error_from(WinErrorApi.GetLastError(), "WaitForMultipleObjects"))
+        }
+    }
+}
+
+priv fn await_status(info_raw: u64) -> Result<AwaitOutcome, WinError> needs { ComOps } {
+    let info = match ComPtr.adopt(info_raw) {
+        .Some(p) => p,
+        .None => return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "IAsyncInfo")),
+    }
+    defer { let _ = ComPtr.release(move info) }
+    let status_result = ComPtr.call_out_u32(info, ASYNC_INFO_STATUS_SLOT, "IAsyncInfo::get_Status")
+    let status = match status_result {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if status == 1u32 {
+        let close_res = ComPtr.call0(info, ASYNC_INFO_CLOSE_SLOT, "IAsyncInfo::Close")
+        match close_res {
+            .Err(e) => return .Err(e),
+            .Ok(()) => (),
+        }
+        return .Ok(.Completed)
+    }
+    if status == 2u32 {
+        let close_res = ComPtr.call0(info, ASYNC_INFO_CLOSE_SLOT, "IAsyncInfo::Close")
+        match close_res {
+            .Err(e) => return .Err(e),
+            .Ok(()) => (),
+        }
+        return .Ok(.Canceled)
+    }
+    if status == 3u32 {
+        let err_res = ComPtr.call_out_u32(info, ASYNC_INFO_ERROR_SLOT, "IAsyncInfo::get_ErrorCode")
+        let code = match err_res {
+            .Ok(c) => c,
+            .Err(e) => return .Err(e),
+        }
+        let close_res = ComPtr.call0(info, ASYNC_INFO_CLOSE_SLOT, "IAsyncInfo::Close")
+        match close_res {
+            .Err(close_err) => if code == 0u32 {
+                return .Err(close_err)
+            },
+            .Ok(()) => (),
+        }
+        return .Err(win_error_from_hresult(code.to_i32(), "IAsyncOperation"))
+    }
+    .Err(win_error_from_hresult(HRESULT_E_UNEXPECTED.to_i32(), "IAsyncOperation::Status"))
+}
+
+priv fn cancel_operation(raw: u64) -> Result<(), WinError> needs { ComOps } {
+    match ComOps.query(raw, IID_IASYNC_INFO) {
+        .Err(e) => return .Err(e),
+        .Ok(info_raw) => {
+            let info = match ComPtr.adopt(info_raw) {
+                .Some(p) => p,
+                .None => return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "IAsyncInfo")),
+            }
+            defer { let _ = ComPtr.release(move info) }
+            ComPtr.call0(info, ASYNC_INFO_CANCEL_SLOT, "IAsyncInfo::Cancel")
+        }
+    }
+}
+
+priv fn live_await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> needs { WinRtSync, WinErrorApi, ComOps, WinRtCbSymbols, Memory } {
+    if !(std.os.target() is .Windows) {
+        return .Err(winrt_unsupported("IAsyncInfo"))
+    }
+    let event = WinRtSync.CreateEventW(0u64, 1i32, 0i32, 0u64)
+    if event == 0u64 {
+        return .Err(last_error_from(WinErrorApi.GetLastError(), "CreateEventW"))
+    }
+    let base = WinRtSync.HeapAlloc(WinRtSync.GetProcessHeap(), 8u32, 64u64)
+    if base == 0u64 {
+        let gle = WinErrorApi.GetLastError()
+        let _ = WinRtSync.CloseHandle(event)
+        return .Err(last_error_from(gle, "HeapAlloc"))
+    }
+    let vt = base + 32u64
+    Memory.write_u64(base, vt)
+    Memory.write_i32(base + 8u64, 1i32)
+    Memory.write_u64(base + 16u64, event)
+    Memory.write_u64(vt, std.ffi.CFn.raw(WinRtCbSymbols.qi()))
+    Memory.write_u64(vt + 8u64, std.ffi.CFn.raw(WinRtCbSymbols.addref()))
+    Memory.write_u64(vt + 16u64, std.ffi.CFn.raw(WinRtCbSymbols.release()))
+    Memory.write_u64(vt + 24u64, std.ffi.CFn.raw(WinRtCbSymbols.invoke()))
+
+    let put_res = ComOps.call1(raw, ASYNC_OPERATION_PUT_COMPLETED_SLOT, base, "IAsyncOperation::put_Completed")
+    match put_res {
+        .Err(e) => {
+            let _ = handler_release(base)
+            return .Err(e)
+        }
+        .Ok(()) => (),
+    }
+
+    let wait_res = wait_for_completion(event, shutdown, timeout_ms)
+    let code = match wait_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            let _ = cancel_operation(raw)
+            let _ = handler_release(base)
+            return .Err(e)
+        }
+    }
+    if code is .Signaled {
+        let info_res = ComOps.query(raw, IID_IASYNC_INFO)
+        let outcome: Result<AwaitOutcome, WinError> = match info_res {
+            .Ok(info_raw) => await_status(info_raw),
+            .Err(e) => Result.Err(e),
+        }
+        let _ = handler_release(base)
+        return outcome
+    }
+    // Cancel while pending; Close is only legal after the operation completes.
+    // The completion delegate owns the event handle and closes it on final Release.
+    let cancel_res = cancel_operation(raw)
+    let _ = handler_release(base)
+    match cancel_res {
+        .Err(e) => return .Err(e),
+        .Ok(()) => (),
+    }
+    if code is .Shutdown {
+        .Ok(.Shutdown)
+    } else {
+        .Ok(.TimedOut)
+    }
+}
+
+pub layer LiveWinRtOps: WinRtOps needs { WinRt, WinRtSync, WinErrorApi, ComOps, WinRtCbSymbols, Memory } {
+    fn activation_factory(class_name: str, iid: Guid) -> Result<u64, WinError> {
+        live_activation_factory(class_name, iid)
+    }
+    fn activate_instance(class_name: str) -> Result<u64, WinError> {
+        live_activate_instance(class_name)
+    }
+    fn create_hstring(text: str) -> Result<u64, WinError> {
+        live_create_hstring(text)
+    }
+    fn hstring_to_str(raw: u64) -> Result<str, WinError> {
+        live_hstring_to_str(raw)
+    }
+    fn delete_hstring(raw: u64) -> Result<(), WinError> {
+        live_delete_hstring(raw)
+    }
+    fn await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> {
+        live_await_operation(raw, timeout_ms, shutdown)
+    }
+}
+
+pub layer FakeWinRtOps(factory_raw: u64, instance_raw: u64, fail_activation: bool, hstring_text: str, await_outcome: AwaitOutcome, fail_await: bool): WinRtOps {
+    fn activation_factory(class_name: str, iid: Guid) -> Result<u64, WinError> {
+        let _ = class_name
+        let _ = iid
+        if fail_activation {
+            return .Err(win_error_from_hresult(HRESULT_REGDB_E_CLASSNOTREG.to_i32(), "RoGetActivationFactory"))
+        }
+        .Ok(factory_raw)
+    }
+    fn activate_instance(class_name: str) -> Result<u64, WinError> {
+        let _ = class_name
+        if fail_activation {
+            return .Err(win_error_from_hresult(HRESULT_REGDB_E_CLASSNOTREG.to_i32(), "RoActivateInstance"))
+        }
+        .Ok(instance_raw)
+    }
+    fn create_hstring(text: str) -> Result<u64, WinError> {
+        let _ = text
+        .Ok(0xABCDEF01u64)
+    }
+    fn hstring_to_str(raw: u64) -> Result<str, WinError> {
+        if raw == 0xABCDEF01u64 || raw == 0x2222u64 {
+            .Ok(hstring_text.clone())
+        } else {
+            .Err(win_error_from_hresult(HRESULT_E_INVALIDARG.to_i32(), "HSTRING::to_str"))
+        }
+    }
+    fn delete_hstring(raw: u64) -> Result<(), WinError> {
+        if raw == 0xABCDEF01u64 || raw == 0x2222u64 || raw == 0x3333u64 {
+            .Ok(())
+        } else {
+            .Err(win_error_from_hresult(HRESULT_E_INVALIDARG.to_i32(), "WindowsDeleteString"))
+        }
+    }
+    fn await_operation(raw: u64, timeout_ms: u64, shutdown: Option<u64>) -> Result<AwaitOutcome, WinError> {
+        let _ = raw
+        let _ = timeout_ms
+        let _ = shutdown
+        if fail_await {
+            return .Err(win_error_from_hresult(HRESULT_E_FAIL.to_i32(), "IAsyncOperation"))
+        }
+        .Ok(await_outcome)
+    }
+}
+
+/// Linear owner of a WinRT HSTRING.
+pub linear struct HString {
+    priv raw: u64
+}
+
+pub fn HString.adopt(raw: u64) -> Option<HString> {
+    if raw == 0u64 { .None } else { .Some(HString { raw }) }
+}
+
+pub fn HString.raw(h: HString) -> u64 { h.raw }
+
+pub fn HString.from_text(text: str) -> Result<HString, WinError> needs { WinRtOps } {
+    match WinRtOps.create_hstring(text) {
+        .Ok(raw) => match HString.adopt(raw) {
+            .Some(h) => .Ok(h),
+            .None => .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "WindowsCreateString")),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn HString.to_str(h: HString) -> Result<str, WinError> needs { WinRtOps } {
+    WinRtOps.hstring_to_str(h.raw)
+}
+
+pub fn HString.release(move h: HString) -> Result<(), WinError> needs { WinRtOps } {
+    let HString { raw } = h
+    WinRtOps.delete_hstring(raw)
+}
+
+pub fn HString.take_str(move h: HString) -> Result<str, WinError> needs { WinRtOps } {
+    let text_res = HString.to_str(h)
+    let del_res = HString.release(move h)
+    match text_res {
+        .Err(e) => .Err(e),
+        .Ok(text) => match del_res {
+            .Err(e) => .Err(e),
+            .Ok(()) => .Ok(text),
+        },
+    }
+}
+
+fn winrt_expect_mta() -> Result<(), WinError> needs { ApartmentRuntime } {
+    require_apartment(.Mta)
+}
+
+pub fn winrt_activate_factory(class_name: str, iid: Guid) -> Result<ComPtr, WinError> needs { ApartmentRuntime, WinRtOps } {
+    winrt_expect_mta()?
+    match WinRtOps.activation_factory(class_name, iid) {
+        .Ok(raw) => match ComPtr.adopt(raw) {
+            .Some(p) => .Ok(p),
+            .None => .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "RoGetActivationFactory")),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn winrt_activate_instance(class_name: str) -> Result<ComPtr, WinError> needs { ApartmentRuntime, WinRtOps } {
+    winrt_expect_mta()?
+    match WinRtOps.activate_instance(class_name) {
+        .Ok(raw) => match ComPtr.adopt(raw) {
+            .Some(p) => .Ok(p),
+            .None => .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "RoActivateInstance")),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn winrt_create_uri(href: str) -> Result<ComPtr, WinError> needs { ApartmentRuntime, WinRtOps, ComOps } {
+    winrt_expect_mta()?
+    let factory = winrt_activate_factory(CLASS_URI, IID_IURI_RUNTIME_CLASS_FACTORY)?
+    defer { let _ = ComPtr.release(move factory) }
+    let href_h = HString.from_text(href)?
+    let call_res = ComPtr.call_arg_out_ptr(factory, URI_FACTORY_CREATE_URI_SLOT, HString.raw(href_h), "IUriRuntimeClassFactory::CreateUri")
+    let rel_res = HString.release(move href_h)
+    let raw_uri = match call_res {
+        .Err(call_err) => return .Err(error_with_cleanup(call_err, rel_res)),
+        .Ok(v) => v,
+    }
+    match rel_res {
+        .Err(rel_err) => {
+            if raw_uri != 0u64 {
+                let _ = ComOps.release(raw_uri)
+            }
+            return .Err(rel_err)
+        }
+        .Ok(()) => (),
+    }
+    if raw_uri == 0u64 {
+        return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "IUriRuntimeClassFactory::CreateUri"))
+    }
+    match ComPtr.adopt(raw_uri) {
+        .Some(p) => .Ok(p),
+        .None => .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "IUriRuntimeClassFactory::CreateUri")),
+    }
+}
+
+pub fn winrt_get_hstring_property(obj: ComPtr, slot: u32, call: str) -> Result<HString, WinError> needs { ApartmentRuntime, ComOps } {
+    winrt_expect_mta()?
+    let raw_h = ComPtr.call_out_ptr(obj, slot, call)?
+    match HString.adopt(raw_h) {
+        .Some(h) => .Ok(h),
+        .None => .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), call)),
+    }
+}
+
+pub fn winrt_uri_absolute_uri(uri: ComPtr) -> Result<str, WinError> needs { ApartmentRuntime, WinRtOps, ComOps } {
+    winrt_expect_mta()?
+    let h = winrt_get_hstring_property(uri, URI_RUNTIME_ABSOLUTE_URI_SLOT, "IUriRuntimeClass::get_AbsoluteUri")?
+    HString.take_str(move h)
+}
+
+pub fn winrt_await(move op: ComPtr, timeout_ms: u64, shutdown: Option<SyncHandle>) -> Result<AwaitOutcome, WinError> needs { ApartmentRuntime, WinRtOps, ComOps } {
+    match winrt_expect_mta() {
+        .Err(e) => {
+            let _ = ComPtr.release(move op)
+            return .Err(e)
+        }
+        .Ok(()) => (),
+    }
+    let shutdown_raw: Option<u64> = match shutdown {
+        .Some(h) => Option.Some(SyncHandle.raw(h)),
+        .None => Option.None,
+    }
+    let raw = ComPtr.raw(op)
+    let outcome = WinRtOps.await_operation(raw, timeout_ms, shutdown_raw)
+    let _ = ComPtr.release(move op)
+    outcome
+}

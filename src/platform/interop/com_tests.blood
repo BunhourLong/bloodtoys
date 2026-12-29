@@ -1,0 +1,303 @@
+namespace bloodtoys
+
+fn com_path_ok(move p: ComPtr) -> Result<u32, WinError> needs { ComOps } {
+    defer { ComPtr.release(move p) }
+    return .Ok(9u32)
+}
+
+fn com_path_after_query(move p: ComPtr, iid: Guid) -> Result<u32, WinError> needs { ComOps } {
+    defer { ComPtr.release(move p) }
+    let q = ComPtr.query(p, iid)?
+    defer { ComPtr.release(move q) }
+    return .Ok(5u32)
+}
+
+fn com_path_error_after_query(move p: ComPtr, iid: Guid) -> Result<u32, WinError> needs { ComOps } {
+    defer { ComPtr.release(move p) }
+    let q = ComPtr.query(p, iid)?
+    defer { ComPtr.release(move q) }
+    return .Err(win_error_from_hresult(HRESULT_E_FAIL.to_i32(), "after"))
+}
+
+test "com ptr adopts non-null and rejects null" {
+    provide { FakeComOps(0u64, false) } {
+        let none_raw = match ComPtr.adopt(0u64) {
+            .None => 0u64,
+            .Some(p) => {
+                let _ = ComPtr.release(move p)
+                assert false
+                1u64
+            }
+        }
+        assert none_raw == 0u64
+        let raw = match ComPtr.adopt(123u64) {
+            .Some(p) => {
+                let r = ComPtr.raw(p)
+                let _ = ComPtr.release(move p)
+                r
+            }
+            .None => {
+                assert false
+                0u64
+            }
+        }
+        assert raw == 123u64
+    }
+}
+
+test "com ptr query and release keep fake vtable refcount exact" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let obj = fake_object_alloc()
+            fake_object_set_qi_accept(obj, true)
+            let .Some(p) = ComPtr.adopt(obj) else {
+                assert false
+                fake_object_free(obj)
+                return
+            }
+            let q = match ComPtr.query(p, IID_IUNKNOWN) {
+                .Ok(q) => q,
+                .Err(_) => {
+                    let _ = ComPtr.release(move p)
+                    assert false
+                    fake_object_free(obj)
+                    return
+                }
+            }
+            assert ComPtr.raw(p) == obj
+            assert ComPtr.raw(q) == obj
+            assert fake_object_refs(obj) == 2i32
+            assert ComPtr.release(move q) == 1u32
+            assert fake_object_refs(obj) == 1i32
+            assert ComPtr.release(move p) == 0u32
+            assert fake_object_refs(obj) == 0i32
+            assert fake_object_release_calls(obj) == 2u32
+            fake_object_free(obj)
+        }
+    }
+}
+
+test "com ptr query returns another interface with its own reference" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let obj = fake_object_alloc()
+            let other = fake_object_alloc()
+            fake_object_set_qi_accept(obj, true)
+            fake_object_set_qi_target(obj, other)
+            let .Some(p) = ComPtr.adopt(obj) else {
+                assert false
+                fake_object_free(obj)
+                fake_object_free(other)
+                return
+            }
+            let q = match ComPtr.query(p, IID_IINSPECTABLE) {
+                .Ok(q) => q,
+                .Err(_) => {
+                    let _ = ComPtr.release(move p)
+                    assert false
+                    fake_object_free(obj)
+                    fake_object_free(other)
+                    return
+                }
+            }
+            assert ComPtr.raw(p) == obj
+            assert ComPtr.raw(q) == other
+            assert fake_object_refs(obj) == 1i32
+            assert fake_object_refs(other) == 2i32
+            assert fake_object_addref_calls(other) == 1u32
+            assert ComPtr.release(move q) == 1u32
+            assert fake_object_refs(other) == 1i32
+            assert ComPtr.release(move p) == 0u32
+            assert fake_object_refs(obj) == 0i32
+            assert fake_object_release_calls(obj) == 1u32
+            fake_object_free(obj)
+            fake_object_free(other)
+        }
+    }
+}
+
+test "com ptr query failure keeps the original pointer alive and reports code and call" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let obj = fake_object_alloc()
+            fake_object_set_qi_accept(obj, false)
+            let .Some(p) = ComPtr.adopt(obj) else {
+                assert false
+                fake_object_free(obj)
+                return
+            }
+            let res = ComPtr.query(p, IID_IUNKNOWN)
+            let e = match res {
+                .Err(e) => e,
+                .Ok(q) => {
+                    let _ = ComPtr.release(move q)
+                    let _ = ComPtr.release(move p)
+                    assert false
+                    fake_object_free(obj)
+                    return
+                }
+            }
+            assert e.source is .HResult
+            assert e.code == HRESULT_E_NOINTERFACE
+            assert e.call == "IUnknown::QueryInterface"
+            assert e.text == "No such interface supported."
+            assert fake_object_refs(obj) == 1i32
+            assert ComPtr.release(move p) == 0u32
+            assert fake_object_refs(obj) == 0i32
+            assert fake_object_release_calls(obj) == 1u32
+            fake_object_free(obj)
+        }
+    }
+}
+
+test "com ptr add_ref adds a counted reference" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let obj = fake_object_alloc()
+            let .Some(p) = ComPtr.adopt(obj) else {
+                assert false
+                fake_object_free(obj)
+                return
+            }
+            assert ComOps.add_ref(ComPtr.raw(p)) == 2u32
+            assert fake_object_addref_calls(obj) == 1u32
+            let extra = match ComPtr.adopt(obj) {
+                .Some(e) => e,
+                .None => {
+                    let _ = ComPtr.release(move p)
+                    assert false
+                    fake_object_free(obj)
+                    return
+                }
+            }
+            assert ComPtr.release(move extra) == 1u32
+            assert ComPtr.release(move p) == 0u32
+            assert fake_object_refs(obj) == 0i32
+            fake_object_free(obj)
+        }
+    }
+}
+
+test "com ptr releases once on success, error and early return paths" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let obj1 = fake_object_alloc()
+            let .Some(p1) = ComPtr.adopt(obj1) else {
+                assert false
+                fake_object_free(obj1)
+                return
+            }
+            assert com_path_ok(move p1) is .Ok(9u32)
+            assert fake_object_refs(obj1) == 0i32
+            assert fake_object_release_calls(obj1) == 1u32
+            fake_object_free(obj1)
+
+            let obj2 = fake_object_alloc()
+            fake_object_set_qi_accept(obj2, true)
+            let .Some(p2) = ComPtr.adopt(obj2) else {
+                assert false
+                fake_object_free(obj2)
+                return
+            }
+            assert com_path_after_query(move p2, IID_IUNKNOWN) is .Ok(5u32)
+            assert fake_object_refs(obj2) == 0i32
+            assert fake_object_release_calls(obj2) == 2u32
+            fake_object_free(obj2)
+
+            let obj3 = fake_object_alloc()
+            fake_object_set_qi_accept(obj3, false)
+            let .Some(p3) = ComPtr.adopt(obj3) else {
+                assert false
+                fake_object_free(obj3)
+                return
+            }
+            let .Err(e3) = com_path_after_query(move p3, IID_IUNKNOWN) else {
+                assert false
+                fake_object_free(obj3)
+                return
+            }
+            assert e3.code == HRESULT_E_NOINTERFACE
+            assert fake_object_refs(obj3) == 0i32
+            assert fake_object_release_calls(obj3) == 1u32
+            fake_object_free(obj3)
+
+            let obj4 = fake_object_alloc()
+            fake_object_set_qi_accept(obj4, true)
+            let .Some(p4) = ComPtr.adopt(obj4) else {
+                assert false
+                fake_object_free(obj4)
+                return
+            }
+            let .Err(e4) = com_path_error_after_query(move p4, IID_IUNKNOWN) else {
+                assert false
+                fake_object_free(obj4)
+                return
+            }
+            assert e4.code == HRESULT_E_FAIL
+            assert e4.call == "after"
+            assert fake_object_refs(obj4) == 0i32
+            assert fake_object_release_calls(obj4) == 2u32
+            fake_object_free(obj4)
+        }
+    }
+}
+
+test "com vtable call helpers pass arguments, return outputs and surface HRESULTs" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let obj = fake_object_alloc()
+            let .Some(p) = ComPtr.adopt(obj) else {
+                assert false
+                fake_object_free(obj)
+                return
+            }
+            fake_object_set_out_ptr(obj, 0x1234u64)
+            fake_object_set_out_u32(obj, 77u32)
+            assert ComOps.call_out_ptr(ComPtr.raw(p), 3u32, "GetPtr") is .Ok(0x1234u64)
+            assert ComOps.call_arg_out_ptr(ComPtr.raw(p), 4u32, 5u64, "GetArg") is .Ok(0x1239u64)
+            assert ComOps.call_out_u32(ComPtr.raw(p), 5u32, "GetU32") is .Ok(77u32)
+            assert ComOps.call_arg_out_u32(ComPtr.raw(p), 6u32, 3u64, "GetArgU32") is .Ok(80u32)
+            assert ComOps.call0(ComPtr.raw(p), 7u32, "Cancel") is .Ok(())
+            assert fake_object_cancel_calls(obj) == 1u32
+            assert ComOps.call0(ComPtr.raw(p), 8u32, "Close") is .Ok(())
+            assert fake_object_close_calls(obj) == 1u32
+            assert ComOps.call1(ComPtr.raw(p), 9u32, 0xABCDu64, "Put") is .Ok(())
+            assert fake_object_put_arg(obj) == 0xABCDu64
+
+            fake_object_set_fail(obj, HRESULT_E_FAIL.to_i32())
+            let .Err(e) = ComOps.call_out_ptr(ComPtr.raw(p), 3u32, "GetPtrFail") else {
+                let _ = ComPtr.release(move p)
+                assert false
+                fake_object_free(obj)
+                return
+            }
+            assert e.code == HRESULT_E_FAIL
+            assert e.call == "GetPtrFail"
+            let .Err(e2) = ComOps.call0(ComPtr.raw(p), 7u32, "CancelFail") else {
+                let _ = ComPtr.release(move p)
+                assert false
+                fake_object_free(obj)
+                return
+            }
+            assert e2.call == "CancelFail"
+            let .Err(e3) = ComOps.call_out_u32(ComPtr.raw(p), 5u32, "GetU32Fail") else {
+                let _ = ComPtr.release(move p)
+                assert false
+                fake_object_free(obj)
+                return
+            }
+            assert e3.call == "GetU32Fail"
+            assert ComPtr.release(move p) == 0u32
+            fake_object_free(obj)
+        }
+    }
+}
+
+test "guid layout matches the 16-byte C ABI" {
+    assert std.mem.size_of<Guid>() == 16u64
+    assert IID_IUNKNOWN.d1 == 0u32
+    assert IID_IUNKNOWN.d2 == 0u16
+    assert IID_IUNKNOWN.d3 == 0u16
+    assert IID_IUNKNOWN.d4[0] == 0xC0u8
+    assert IID_IUNKNOWN.d4[7] == 0x46u8
+}

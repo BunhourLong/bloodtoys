@@ -166,6 +166,22 @@ jobs:
           if (-not (Select-String -LiteralPath 'selftest.txt' -SimpleMatch 'selftest: ok' -Quiet)) {
             throw "selftest.txt does not contain 'selftest: ok'"
           }
+          foreach ($needle in @(
+            'ok interop_sta_message_loop',
+            'ok interop_sta_shell_link',
+            'ok interop_winrt_property',
+            'ok interop_winrt_async',
+            'ok interop_known_folder',
+            'ok interop_handle_owner',
+            'ok interop_com_loop rounds=100000 '
+          )) {
+            if (-not (Select-String -LiteralPath 'selftest.txt' -SimpleMatch $needle -Quiet)) {
+              throw "selftest.txt does not contain '$needle'"
+            }
+          }
+          if (Select-String -LiteralPath 'selftest.txt' -Pattern '^FAIL ' -Quiet) {
+            throw 'selftest.txt contains a FAIL line'
+          }
 
       - name: Run BloodToys.exe bench (informational, no GPU)
         shell: pwsh

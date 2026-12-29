@@ -1,0 +1,150 @@
+namespace bloodtoys
+
+fn wide_test_text(w: Wide) -> str {
+    match w.to_str() {
+        .Ok(s) => s.clone(),
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+fn wide_test_ok(r: Result<Wide, WideError>) -> Wide {
+    match r {
+        .Ok(w) => w.clone(),
+        .Err(e) => {
+            assert wide_error_text(e) == ""
+            wide_empty()
+        }
+    }
+}
+
+fn wide_test_path(prefix: str, total: u64, fill: u16) -> Wide {
+    let units = std.utf16.utf8_to_utf16(prefix)
+    while units.len() < total {
+        units.push(fill)
+    }
+    wide_test_ok(Wide.from_units(units.view_of()))
+}
+
+test "wide encodes and decodes UTF-8 including surrogate pairs" {
+    let w = wide_test_ok(Wide.from_str("Hi résumé テスト 😀"))
+    assert wide_len(w) == 16u64
+    assert wide_test_text(w) == "Hi résumé テスト 😀"
+    // The emoji is one surrogate pair at the end.
+    assert wide_unit(w, 14u64) == 0xD83Du16
+    assert wide_unit(w, 15u64) == 0xDE00u16
+    let empty = wide_test_ok(Wide.from_str(""))
+    assert wide_is_empty(empty)
+    assert wide_test_text(empty) == ""
+}
+
+test "wide refuses embedded NUL on every input path" {
+    assert Wide.from_str("a\u{0}b") is .Err(.EmbeddedNul { at: 1u64 })
+    assert Wide.from_units([0x0061u16, 0u16, 0x0062u16]) is .Err(.EmbeddedNul { at: 1u64 })
+    assert wide_from_wtf8(b"a\x00b") is .Err(.EmbeddedNul { at: 1u64 })
+    let empty = wide_test_ok(Wide.from_units([]))
+    assert wide_is_empty(empty)
+}
+
+test "wide keeps unpaired surrogates losslessly for file names" {
+    let units: [u16] = [0x0061u16, 0xD800u16, 0x0062u16, 0xDC00u16]
+    let w = wide_test_ok(Wide.from_units(units))
+    assert wide_len(w) == 4u64
+    assert wide_unit(w, 1u64) == 0xD800u16
+    assert wide_unit(w, 3u64) == 0xDC00u16
+    assert w.to_str() is .Err(.UnpairedSurrogate)
+    assert wide_to_str_lossy(w) == "a\u{FFFD}b\u{FFFD}"
+    let wtf8 = wide_to_wtf8(w)
+    let back = wide_test_ok(wide_from_wtf8(wtf8))
+    assert wide_len(back) == 4u64
+    assert wide_unit(back, 0u64) == 0x0061u16
+    assert wide_unit(back, 1u64) == 0xD800u16
+    assert wide_unit(back, 2u64) == 0x0062u16
+    assert wide_unit(back, 3u64) == 0xDC00u16
+    // Invalid WTF-8 is refused, not replaced.
+    assert wide_from_wtf8(b"\xFF") is .Err(.InvalidWtf8)
+}
+
+test "wide NUL-terminated buffer adds exactly one terminator" {
+    let w = wide_test_ok(Wide.from_str("ab"))
+    let z = w.to_nul_terminated()
+    assert z.len() == 3u64
+    assert z[0] == 0x0061u16
+    assert z[1] == 0x0062u16
+    assert z[2] == 0u16
+    let empty = wide_empty().to_nul_terminated()
+    assert empty.len() == 1u64
+    assert empty[0] == 0u16
+}
+
+test "wide path extended form covers drive, UNC and already-prefixed paths" {
+    let drive = wide_test_ok(Wide.from_str("C:\\Users\\demo\\file.txt"))
+    let ext = wide_test_ok(wide_extended_path(drive))
+    assert wide_test_text(ext) == "\\\\?\\C:\\Users\\demo\\file.txt"
+
+    let unc = wide_test_ok(Wide.from_str("\\\\server\\share\\dir\\file.txt"))
+    let ext_unc = wide_test_ok(wide_extended_path(unc))
+    assert wide_test_text(ext_unc) == "\\\\?\\UNC\\server\\share\\dir\\file.txt"
+
+    let already = wide_test_ok(Wide.from_str("\\\\?\\C:\\long\\file.txt"))
+    let same = wide_test_ok(wide_extended_path(already))
+    assert wide_test_text(same) == "\\\\?\\C:\\long\\file.txt"
+
+    let device = wide_test_ok(Wide.from_str("\\\\.\\C:\\file.txt"))
+    assert wide_test_text(wide_test_ok(wide_extended_path(device))) == "\\\\.\\C:\\file.txt"
+
+    let slashes = wide_test_ok(Wide.from_str("C:/Users/demo/file.txt"))
+    let slash_ext = wide_test_ok(wide_extended_path(slashes))
+    assert wide_test_text(slash_ext) == "\\\\?\\C:\\Users\\demo\\file.txt"
+
+    assert wide_extended_path(wide_test_ok(Wide.from_str("relative\\file.txt"))) is .Err(.NotAbsolute)
+    assert wide_extended_path(wide_test_ok(Wide.from_str("\\rooted\\file.txt"))) is .Err(.NotAbsolute)
+    assert wide_extended_path(wide_test_ok(Wide.from_str("C:relative\\file.txt"))) is .Err(.NotAbsolute)
+    assert wide_extended_path(wide_empty()) is .Err(.Empty)
+}
+
+test "wide win path adds the long prefix only when needed" {
+    let short = wide_test_ok(Wide.from_str("C:\\Users\\demo\\short.txt"))
+    let kept = wide_test_ok(wide_win_path(short))
+    assert wide_test_text(kept) == "C:\\Users\\demo\\short.txt"
+
+    let long_path = wide_test_path("C:\\", 259u64, 0x0061u16)
+    assert wide_len(long_path) == 259u64
+    let long_kept = wide_test_ok(wide_win_path(long_path))
+    assert wide_len(long_kept) == 259u64
+    assert wide_unit(long_kept, 0u64) == 0x0043u16
+    assert wide_unit(long_kept, 1u64) == 0x003Au16
+    assert wide_unit(long_kept, 2u64) == 0x005Cu16
+
+    let too_long = wide_test_path("C:\\", 260u64, 0x0061u16)
+    assert wide_len(too_long) == 260u64
+    let prefixed = wide_test_ok(wide_win_path(too_long))
+    assert wide_len(prefixed) == 264u64
+    assert wide_test_text(prefixed).starts_with("\\\\?\\C:\\")
+    assert wide_needs_extended(too_long)
+    assert !wide_needs_extended(long_path)
+
+    let long_unc = wide_test_path("\\\\server\\share\\", 300u64, 0x0062u16)
+    let unc_prefixed = wide_test_ok(wide_win_path(long_unc))
+    assert wide_len(unc_prefixed) == 306u64
+    assert wide_test_text(unc_prefixed).starts_with("\\\\?\\UNC\\server\\share\\")
+
+    let long_relative = wide_test_path("relative/", 300u64, 0x0063u16)
+    assert wide_win_path(long_relative) is .Err(.RelativeTooLong)
+    assert wide_win_path(wide_empty()) is .Err(.Empty)
+}
+
+test "wide long path conversion preserves unpaired surrogates" {
+    let units = std.utf16.utf8_to_utf16("C:\\")
+    while units.len() < 260u64 {
+        units.push(0x0061u16)
+    }
+    units[10] = 0xD800u16
+    let w = wide_test_ok(Wide.from_units(units.view_of()))
+    let p = wide_test_ok(wide_win_path(w))
+    assert wide_len(p) == 264u64
+    assert wide_unit(p, 14u64) == 0xD800u16
+    assert p.to_str() is .Err(.UnpairedSurrogate)
+}

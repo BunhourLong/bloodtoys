@@ -1,0 +1,324 @@
+namespace bloodtoys
+
+test "winrt hstring round trips through the fake backend" {
+    provide { FakeWinRtOps(0u64, 0u64, false, "hello", .Completed, false) } {
+        let h = match HString.from_text("ignored") {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert HString.raw(h) == 0xABCDEF01u64
+        assert HString.to_str(h) is .Ok("hello")
+        assert HString.release(move h) is .Ok(())
+        let h2 = match HString.from_text("ignored") {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert HString.take_str(move h2) is .Ok("hello")
+    }
+}
+
+test "winrt activation requires MTA and wraps factories or instances" {
+    provide { FakeApartmentRuntime(.Some(.Sta), false), FakeWinRtOps(0x100u64, 0x200u64, false, "x", .Completed, false), FakeComOps(0u64, false) } {
+        let outcome = winrt_activate_factory(CLASS_URI, IID_IURI_RUNTIME_CLASS_FACTORY)
+        let e = match outcome {
+            .Err(e) => e,
+            .Ok(p) => {
+                let _ = ComPtr.release(move p)
+                assert false
+                return
+            }
+        }
+        assert e.code == HRESULT_RPC_E_WRONG_THREAD
+        assert e.call == "apartment: require MTA"
+    }
+    provide { FakeApartmentRuntime(.Some(.Mta), false), FakeWinRtOps(0x100u64, 0x200u64, false, "x", .Completed, false), FakeComOps(0u64, false) } {
+        let f = match winrt_activate_factory(CLASS_URI, IID_IURI_RUNTIME_CLASS_FACTORY) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert ComPtr.raw(f) == 0x100u64
+        let _ = ComPtr.release(move f)
+        let i = match winrt_activate_instance(CLASS_URI) {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert ComPtr.raw(i) == 0x200u64
+        let _ = ComPtr.release(move i)
+    }
+    provide { FakeApartmentRuntime(.Some(.Mta), false), FakeWinRtOps(0x100u64, 0x200u64, true, "x", .Completed, false), FakeComOps(0u64, false) } {
+        let outcome = winrt_activate_factory(CLASS_URI, IID_IURI_RUNTIME_CLASS_FACTORY)
+        let e = match outcome {
+            .Err(e) => e,
+            .Ok(p) => {
+                let _ = ComPtr.release(move p)
+                assert false
+                return
+            }
+        }
+        assert e.code == HRESULT_REGDB_E_CLASSNOTREG
+        assert e.call == "RoGetActivationFactory"
+        let outcome2 = winrt_activate_instance(CLASS_URI)
+        let e2 = match outcome2 {
+            .Err(e) => e,
+            .Ok(p) => {
+                let _ = ComPtr.release(move p)
+                assert false
+                return
+            }
+        }
+        assert e2.call == "RoActivateInstance"
+    }
+}
+
+test "winrt create uri and read a string property through a fake vtable" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let factory = fake_object_alloc()
+            let uri = fake_object_alloc()
+            fake_object_set_slot(factory, 6u64, std.ffi.CFn.raw(FakeSyms.create_out()))
+            fake_object_set_out_ptr(factory, uri)
+            provide { FakeApartmentRuntime(.Some(.Mta), false), FakeWinRtOps(factory, 0u64, false, "https://example.com/a", .Completed, false) } {
+                let created = winrt_create_uri("https://example.com/a")
+                let u = match created {
+                    .Ok(p) => p,
+                    .Err(_) => {
+                        fake_object_free(factory)
+                        fake_object_free(uri)
+                        assert false
+                        return
+                    }
+                }
+                assert fake_object_refs(factory) == 0i32
+                assert fake_object_release_calls(factory) == 1u32
+                assert ComPtr.raw(u) == uri
+                fake_object_set_slot(uri, 6u64, std.ffi.CFn.raw(FakeSyms.out_ptr()))
+                fake_object_set_out_ptr(uri, 0x2222u64)
+                let text = match winrt_uri_absolute_uri(u) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        let _ = ComPtr.release(move u)
+                        fake_object_free(factory)
+                        fake_object_free(uri)
+                        assert false
+                        ""
+                    }
+                }
+                assert text == "https://example.com/a"
+                assert fake_object_refs(uri) == 1i32
+                let _ = ComPtr.release(move u)
+                assert fake_object_refs(uri) == 0i32
+                assert fake_object_release_calls(uri) == 1u32
+            }
+            fake_object_free(factory)
+            fake_object_free(uri)
+        }
+    }
+}
+
+test "winrt property reports a null string pointer instead of adopting it" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            provide { FakeApartmentRuntime(.Some(.Mta), false), FakeWinRtOps(0u64, 0u64, false, "x", .Completed, false) } {
+                let uri = fake_object_alloc()
+                fake_object_set_slot(uri, 6u64, std.ffi.CFn.raw(FakeSyms.out_ptr()))
+                fake_object_set_out_ptr(uri, 0u64)
+                let .Some(u) = ComPtr.adopt(uri) else {
+                    assert false
+                    return
+                }
+                let .Err(e) = winrt_uri_absolute_uri(u) else {
+                    let _ = ComPtr.release(move u)
+                    assert false
+                    return
+                }
+                assert e.code == HRESULT_E_POINTER
+                assert e.call == "IUriRuntimeClass::get_AbsoluteUri"
+                let _ = ComPtr.release(move u)
+                assert fake_object_refs(uri) == 0i32
+                fake_object_free(uri)
+            }
+        }
+    }
+}
+
+test "winrt await maps completion cancellation timeout and shutdown and releases the operation" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let outcomes: [AwaitOutcome] = [.Completed, .Canceled, .TimedOut, .Shutdown]
+            for wanted in outcomes {
+                provide { FakeApartmentRuntime(.Some(.Mta), false), FakeWinRtOps(0u64, 0u64, false, "x", wanted, false) } {
+                    let obj = fake_object_alloc()
+                    let .Some(op) = ComPtr.adopt(obj) else {
+                        fake_object_free(obj)
+                        assert false
+                        return
+                    }
+                    let res = winrt_await(move op, 250u64, .None)
+                    let got = match res {
+                        .Ok(o) => o,
+                        .Err(_) => {
+                            fake_object_free(obj)
+                            assert false
+                            AwaitOutcome.Completed
+                        }
+                    }
+                    assert got == wanted
+                    assert fake_object_refs(obj) == 0i32
+                    assert fake_object_release_calls(obj) == 1u32
+                    fake_object_free(obj)
+                }
+            }
+            provide { FakeApartmentRuntime(.Some(.Mta), false), FakeWinRtOps(0u64, 0u64, false, "x", .Shutdown, false) } {
+                let obj = fake_object_alloc()
+                let .Some(op) = ComPtr.adopt(obj) else {
+                    fake_object_free(obj)
+                    assert false
+                    return
+                }
+                let .Some(shutdown) = sync_handle_from_raw(9u64) else {
+                    let _ = ComPtr.release(move op)
+                    fake_object_free(obj)
+                    assert false
+                    return
+                }
+                let res = winrt_await(move op, 500u64, .Some(shutdown))
+                match res {
+                    .Ok(o) => assert o is .Shutdown,
+                    .Err(_) => assert false,
+                }
+                assert fake_object_release_calls(obj) == 1u32
+                fake_object_free(obj)
+            }
+        }
+    }
+}
+
+test "winrt await surfaces backend errors and wrong apartment without leaking" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            provide { FakeApartmentRuntime(.Some(.Mta), false), FakeWinRtOps(0u64, 0u64, false, "x", .Completed, true) } {
+                let obj = fake_object_alloc()
+                let .Some(op) = ComPtr.adopt(obj) else {
+                    fake_object_free(obj)
+                    assert false
+                    return
+                }
+                let .Err(e) = winrt_await(move op, 100u64, .None) else {
+                    fake_object_free(obj)
+                    assert false
+                    return
+                }
+                assert e.code == HRESULT_E_FAIL
+                assert e.call == "IAsyncOperation"
+                assert fake_object_release_calls(obj) == 1u32
+                fake_object_free(obj)
+            }
+            provide { FakeApartmentRuntime(.Some(.Sta), false), FakeWinRtOps(0u64, 0u64, false, "x", .Completed, false) } {
+                let obj = fake_object_alloc()
+                let .Some(op) = ComPtr.adopt(obj) else {
+                    fake_object_free(obj)
+                    assert false
+                    return
+                }
+                let .Err(e) = winrt_await(move op, 100u64, .None) else {
+                    fake_object_free(obj)
+                    assert false
+                    return
+                }
+                assert e.code == HRESULT_RPC_E_WRONG_THREAD
+                assert e.call == "apartment: require MTA"
+                assert fake_object_release_calls(obj) == 1u32
+                fake_object_free(obj)
+            }
+        }
+    }
+}
+
+test "winrt async info iid is the documented interface not IUnknown" {
+    assert IID_IASYNC_INFO.d1 == 0x00000036u32
+    assert IID_IASYNC_INFO.d2 == 0u16
+    assert IID_IASYNC_INFO.d3 == 0u16
+    assert IID_IASYNC_INFO.d4[0] == 0xC0u8
+    assert IID_IASYNC_INFO.d4[7] == 0x46u8
+    assert IID_IASYNC_INFO != IID_IUNKNOWN
+}
+
+test "winrt await status closes completed and canceled operations and returns error codes" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let done = fake_object_alloc()
+            fake_object_set_status(done, 1u32)
+            fake_object_set_slot(done, 7u64, std.ffi.CFn.raw(FakeSyms.status()))
+            fake_object_set_slot(done, 10u64, std.ffi.CFn.raw(FakeSyms.close()))
+            let r1 = await_status(done)
+            match r1 {
+                .Ok(o) => assert o is .Completed,
+                .Err(_) => assert false,
+            }
+            assert fake_object_close_calls(done) == 1u32
+            assert fake_object_release_calls(done) == 1u32
+            fake_object_free(done)
+
+            let canceled = fake_object_alloc()
+            fake_object_set_status(canceled, 2u32)
+            fake_object_set_slot(canceled, 7u64, std.ffi.CFn.raw(FakeSyms.status()))
+            fake_object_set_slot(canceled, 10u64, std.ffi.CFn.raw(FakeSyms.close()))
+            let r2 = await_status(canceled)
+            match r2 {
+                .Ok(o) => assert o is .Canceled,
+                .Err(_) => assert false,
+            }
+            assert fake_object_close_calls(canceled) == 1u32
+            fake_object_free(canceled)
+
+            let failed = fake_object_alloc()
+            fake_object_set_status(failed, 3u32)
+            fake_object_set_error_code(failed, HRESULT_E_ACCESSDENIED)
+            fake_object_set_slot(failed, 7u64, std.ffi.CFn.raw(FakeSyms.status()))
+            fake_object_set_slot(failed, 8u64, std.ffi.CFn.raw(FakeSyms.error_code()))
+            fake_object_set_slot(failed, 10u64, std.ffi.CFn.raw(FakeSyms.close()))
+            let r3 = await_status(failed)
+            let e = match r3 {
+                .Err(e) => e,
+                .Ok(_) => {
+                    fake_object_free(failed)
+                    assert false
+                    return
+                }
+            }
+            assert e.code == HRESULT_E_ACCESSDENIED
+            assert e.call == "IAsyncOperation"
+            assert fake_object_close_calls(failed) == 1u32
+            fake_object_free(failed)
+        }
+    }
+}
+
+test "winrt cancel operation cancels pending async info without closing it" {
+    provide { std.Unsafe } {
+        provide { MemoryLive, LiveComOps, Vt, Ole, InteropTestHeap, FakeSyms } {
+            let obj = fake_object_alloc()
+            fake_object_set_qi_accept(obj, true)
+            fake_object_set_slot(obj, 9u64, std.ffi.CFn.raw(FakeSyms.cancel()))
+            fake_object_set_slot(obj, 10u64, std.ffi.CFn.raw(FakeSyms.close()))
+            let res = cancel_operation(obj)
+            assert res is .Ok(())
+            assert fake_object_cancel_calls(obj) == 1u32
+            assert fake_object_close_calls(obj) == 0u32
+            assert fake_object_refs(obj) == 1i32
+            fake_object_free(obj)
+        }
+    }
+}

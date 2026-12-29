@@ -1,0 +1,265 @@
+namespace bloodtoys
+
+test "unique handle adopts valid values and refuses null and invalid handle" {
+    let a = match unique_handle_adopt(0u64) {
+        .None => 0u64,
+        .Some(h) => {
+            let _ = unique_handle_into_raw(move h)
+            assert false
+            1u64
+        }
+    }
+    assert a == 0u64
+    let b = match unique_handle_adopt(INVALID_HANDLE_VALUE) {
+        .None => 0u64,
+        .Some(h) => {
+            let _ = unique_handle_into_raw(move h)
+            assert false
+            1u64
+        }
+    }
+    assert b == 0u64
+    let raw = match unique_handle_adopt(0x44u64) {
+        .Some(h) => unique_handle_into_raw(move h),
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    assert raw == 0x44u64
+
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "") } {
+        let .Some(h) = unique_handle_adopt(0x77u64) else {
+            assert false
+            return
+        }
+        assert unique_handle_raw(h) == 0x77u64
+        assert unique_handle_close(move h) is .Ok(())
+    }
+}
+
+test "handle owners report close failures with the exact call name" {
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "CloseHandle") } {
+        let .Some(h) = unique_handle_adopt(0x11u64) else {
+            assert false
+            return
+        }
+        let .Err(e) = unique_handle_close(move h) else {
+            assert false
+            return
+        }
+        assert e.code == HRESULT_E_FAIL
+        assert e.call == "CloseHandle"
+    }
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "DestroyWindow") } {
+        let .Some(w) = owned_window_adopt(0x22u64) else {
+            assert false
+            return
+        }
+        let .Err(e) = owned_window_destroy(move w) else {
+            assert false
+            return
+        }
+        assert e.call == "DestroyWindow"
+    }
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "") } {
+        let .Some(w) = owned_window_adopt(0x23u64) else {
+            assert false
+            return
+        }
+        assert owned_window_raw(w) == 0x23u64
+        assert owned_window_destroy(move w) is .Ok(())
+    }
+}
+
+test "gdi owner deletes the right kind of object" {
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "") } {
+        let .Some(a) = owned_gdi_adopt(0x31u64, .Object) else {
+            assert false
+            return
+        }
+        assert owned_gdi_kind(a) is .Object
+        assert owned_gdi_raw(a) == 0x31u64
+        assert owned_gdi_delete(move a) is .Ok(())
+        let .Some(b) = owned_gdi_adopt(0x32u64, .DeviceContext) else {
+            assert false
+            return
+        }
+        assert owned_gdi_delete(move b) is .Ok(())
+        let .Some(c) = owned_gdi_adopt(0x33u64, .Icon) else {
+            assert false
+            return
+        }
+        assert owned_gdi_delete(move c) is .Ok(())
+        let rejected = match owned_gdi_adopt(0u64, .Object) {
+            .None => 0u64,
+            .Some(g) => {
+                let _ = owned_gdi_delete(move g)
+                assert false
+                1u64
+            }
+        }
+        assert rejected == 0u64
+    }
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "DeleteDC") } {
+        let .Some(b) = owned_gdi_adopt(0x32u64, .DeviceContext) else {
+            assert false
+            return
+        }
+        let .Err(e) = owned_gdi_delete(move b) else {
+            assert false
+            return
+        }
+        assert e.call == "DeleteDC"
+    }
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "DestroyIcon") } {
+        let .Some(c) = owned_gdi_adopt(0x33u64, .Icon) else {
+            assert false
+            return
+        }
+        let .Err(e) = owned_gdi_delete(move c) else {
+            assert false
+            return
+        }
+        assert e.call == "DestroyIcon"
+    }
+}
+
+test "global memory owner allocates locks unlocks and frees once" {
+    provide { FakeHandleApi(0x88u64, 0x9900u64, 0u64, "") } {
+        let g = match OwnedGlobal.create(64u64) {
+            .Ok(g) => g,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert owned_global_raw(g) == 0x88u64
+        assert OwnedGlobal.lock(g) is .Ok(0x9900u64)
+        assert OwnedGlobal.unlock(g) is .Ok(())
+        assert OwnedGlobal.free(move g) is .Ok(())
+        let rejected = match owned_global_adopt(0u64) {
+            .None => 0u64,
+            .Some(g) => {
+                assert owned_global_raw(g) == 0u64
+                let _ = OwnedGlobal.free(move g)
+                assert false
+                1u64
+            }
+        }
+        assert rejected == 0u64
+    }
+    provide { FakeHandleApi(0x88u64, 0u64, 0u64, "GlobalLock") } {
+        let .Some(g) = owned_global_adopt(0x88u64) else {
+            assert false
+            return
+        }
+        let .Err(e) = OwnedGlobal.lock(g) else {
+            let _ = OwnedGlobal.free(move g)
+            assert false
+            return
+        }
+        let _ = OwnedGlobal.free(move g)
+        assert e.call == "GlobalLock"
+    }
+    provide { FakeHandleApi(0x88u64, 0x9900u64, 0u64, "GlobalUnlock") } {
+        let .Some(g) = owned_global_adopt(0x88u64) else {
+            assert false
+            return
+        }
+        let .Err(e) = OwnedGlobal.unlock(g) else {
+            let _ = OwnedGlobal.free(move g)
+            assert false
+            return
+        }
+        let _ = OwnedGlobal.free(move g)
+        assert e.call == "GlobalUnlock"
+    }
+    provide { FakeHandleApi(0x88u64, 0x9900u64, 0u64, "GlobalFree") } {
+        let .Some(g) = owned_global_adopt(0x88u64) else {
+            assert false
+            return
+        }
+        let .Err(e) = OwnedGlobal.free(move g) else {
+            assert false
+            return
+        }
+        assert e.call == "GlobalFree"
+    }
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "GlobalAlloc") } {
+        let made = OwnedGlobal.create(16u64)
+        let e = match made {
+            .Err(e) => e,
+            .Ok(g) => {
+                let _ = OwnedGlobal.free(move g)
+                assert false
+                return
+            }
+        }
+        assert e.call == "GlobalAlloc"
+    }
+}
+
+test "event owner signals and closes while sync handles stay non-zero" {
+    assert sync_handle_from_raw(0u64) is .None
+    let .Some(sh) = sync_handle_from_raw(5u64) else {
+        assert false
+        return
+    }
+    assert SyncHandle.raw(sh) == 5u64
+    provide { FakeHandleApi(0u64, 0u64, 0x66u64, "") } {
+        let e = match OwnedEvent.create() {
+            .Ok(e) => e,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert owned_event_raw(e) == 0x66u64
+        assert SyncHandle.raw(OwnedEvent.handle(e)) == 0x66u64
+        assert OwnedEvent.signal(e) is .Ok(())
+        assert OwnedEvent.close(move e) is .Ok(())
+    }
+    provide { FakeHandleApi(0u64, 0u64, 0x66u64, "SetEvent") } {
+        let e = match OwnedEvent.create() {
+            .Ok(e) => e,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let .Err(err) = OwnedEvent.signal(e) else {
+            let _ = OwnedEvent.close(move e)
+            assert false
+            return
+        }
+        let _ = OwnedEvent.close(move e)
+        assert err.call == "SetEvent"
+    }
+    provide { FakeHandleApi(0u64, 0u64, 0u64, "CreateEventW") } {
+        let made = OwnedEvent.create()
+        let err = match made {
+            .Err(e) => e,
+            .Ok(ev) => {
+                let _ = OwnedEvent.close(move ev)
+                assert false
+                return
+            }
+        }
+        assert err.call == "CreateEventW"
+    }
+}
+
+test "monitor handle is a non-zero system-owned value" {
+    assert monitor_handle_from_raw(0u64) is .None
+    let .Some(a) = monitor_handle_from_raw(0x101u64) else {
+        assert false
+        return
+    }
+    let .Some(b) = monitor_handle_from_raw(0x101u64) else {
+        assert false
+        return
+    }
+    assert a == b
+    assert monitor_handle_raw(a) == 0x101u64
+}

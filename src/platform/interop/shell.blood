@@ -1,0 +1,78 @@
+namespace bloodtoys
+
+pub const CLSID_SHELL_LINK: Guid = Guid { d1: 0x00021401u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] }
+pub const IID_ISHELL_LINK_W: Guid = Guid { d1: 0x000214F9u32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] }
+pub const IID_IPERSIST_FILE: Guid = Guid { d1: 0x0000010Bu32, d2: 0u16, d3: 0u16, d4: [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x46u8] }
+pub const FOLDERID_PROFILE: Guid = Guid { d1: 0x5E6C858Fu32, d2: 0x0E22u16, d3: 0x4760u16, d4: [0x9Au8, 0xFEu8, 0xEAu8, 0x33u8, 0x17u8, 0xB6u8, 0x71u8, 0x73u8] }
+
+shareable extern service Shell32 {
+    @target(os = "windows")
+    fn SHGetKnownFolderPath(rfid: Guid, flags: u32, token: u64, mut path: u64) -> i32 = "SHGetKnownFolderPath"
+}
+
+pub shareable service ShellApi {
+    fn known_folder_path(folder: Guid) -> Result<str, WinError>
+}
+
+pub layer LiveShellApi: ShellApi needs { Shell32, ComOps, Memory } {
+    fn known_folder_path(folder: Guid) -> Result<str, WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "SHGetKnownFolderPath"))
+        }
+        let out: u64 = 0u64
+        let hr = Shell32.SHGetKnownFolderPath(folder, 0u32, 0u64, mut out)
+        if !hresult_succeeded(hr) {
+            return .Err(win_error_from_hresult(hr, "SHGetKnownFolderPath"))
+        }
+        if out == 0u64 {
+            return .Err(win_error_from_hresult(HRESULT_E_POINTER.to_i32(), "SHGetKnownFolderPath"))
+        }
+        let units = Vec.new<u16>()
+        let i: u64 = 0u64
+        let too_long = false
+        while i < 32768u64 {
+            let u = Memory.read_u16(out + i * 2u64)
+            if u == 0u16 {
+                break
+            }
+            units.push(u)
+            i += 1u64
+        }
+        if i >= 32768u64 {
+            too_long = true
+        }
+        com_task_mem_free(out)
+        if too_long {
+            return .Err(win_error_from_hresult(HRESULT_E_INVALIDARG.to_i32(), "SHGetKnownFolderPath"))
+        }
+        let wide = match Wide.from_units(units.view_of()) {
+            .Ok(w) => w,
+            .Err(e) => return .Err(WinError { source: .HResult, code: HRESULT_E_INVALIDARG, call: "SHGetKnownFolderPath", text: wide_error_text(e) }),
+        }
+        match wide.to_str() {
+            .Ok(s) => .Ok(s),
+            .Err(e) => .Err(WinError { source: .HResult, code: HRESULT_E_INVALIDARG, call: "SHGetKnownFolderPath", text: wide_error_text(e) }),
+        }
+    }
+}
+
+pub layer FakeShellApi(path: str, should_fail: bool): ShellApi {
+    fn known_folder_path(folder: Guid) -> Result<str, WinError> {
+        let _ = folder
+        if should_fail {
+            return .Err(win_error_from_hresult(HRESULT_E_FAIL.to_i32(), "SHGetKnownFolderPath"))
+        }
+        .Ok(path.clone())
+    }
+}
+
+pub fn shell_known_folder_path(folder: Guid) -> Result<str, WinError> needs { ShellApi } {
+    ShellApi.known_folder_path(folder)
+}
+
+/// Creates a real shell link COM object on the current STA thread. The owner
+/// releases it; the selftest uses this to prove COM activation, QI and Release.
+pub fn create_shell_link() -> Result<ComPtr, WinError> needs { ApartmentRuntime, ComOps } {
+    require_apartment(.Sta)?
+    com_create_instance(CLSID_SHELL_LINK, CLSCTX_INPROC_SERVER, IID_ISHELL_LINK_W)
+}

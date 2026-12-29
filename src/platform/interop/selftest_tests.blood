@@ -1,0 +1,96 @@
+namespace bloodtoys
+
+fn base_passing() -> SelftestResult {
+    SelftestResult {
+        text: "ok version_is_semver\nok cli_parser_round_trips\nselftest: ok\n",
+        ok: true,
+    }
+}
+
+test "interop selftest lines keep base checks and append results before final status" {
+    let checks: [InteropCheck] = [
+        InteropCheck { name: "interop_sta_shell_link", ok: true, detail: "" },
+        InteropCheck { name: "interop_com_loop", ok: true, detail: "rounds=100000 handles=4->4 private=100->100" },
+    ]
+    let res = selftest_text_with_interop(base_passing(), checks)
+    assert res.ok
+    assert !res.text.contains("selftest: ok\nselftest:")
+    assert res.text.contains("ok version_is_semver\n")
+    assert res.text.contains("ok cli_parser_round_trips\n")
+    assert res.text.contains("ok interop_sta_shell_link\n")
+    assert res.text.contains("ok interop_com_loop rounds=100000 handles=4->4 private=100->100\n")
+    assert res.text.ends_with("selftest: ok\n")
+    assert res.text.len() == "ok version_is_semver\nok cli_parser_round_trips\nok interop_sta_shell_link\nok interop_com_loop rounds=100000 handles=4->4 private=100->100\nselftest: ok\n".len()
+}
+
+test "interop selftest failures mark the combined result failed with the detail" {
+    let checks: [InteropCheck] = [
+        InteropCheck { name: "interop_winrt_async", ok: false, detail: "outcome=3" },
+        InteropCheck { name: "interop_known_folder", ok: true, detail: "" },
+    ]
+    let res = selftest_text_with_interop(base_passing(), checks)
+    assert !res.ok
+    assert res.text.ends_with("selftest: failed\n")
+    assert res.text.contains("FAIL interop_winrt_async: outcome=3\n")
+    assert res.text.contains("ok interop_known_folder\n")
+    assert !res.text.contains("selftest: ok")
+}
+
+test "interop selftest keeps a base failure failed even when every interop check passes" {
+    let base = SelftestResult { text: "FAIL version_is_semver\nselftest: failed\n", ok: false }
+    let checks: [InteropCheck] = [
+        InteropCheck { name: "interop_sta_message_loop", ok: true, detail: "" },
+    ]
+    let res = selftest_text_with_interop(base, checks)
+    assert !res.ok
+    assert res.text.contains("FAIL version_is_semver\n")
+    assert res.text.contains("ok interop_sta_message_loop\n")
+    assert res.text.ends_with("selftest: failed\n")
+}
+
+test "interop selftest leaves non-windows hosts with an empty check list" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { std.Unsafe } {
+        provide { MemoryLive } {
+            provide { std.tasks.PoolTasks } {
+                provide { FakeApartmentRuntime(.None, false), FakeMsgPump(0u32), FakeComOps(0u64, false), FakeWinRtOps(0u64, 0u64, false, "x", .Completed, false), FakeShellApi("", false), FakeHandleApi(0u64, 0u64, 0u64, ""), FakePerfCounters(ProcessSample {}), WinProbe, WinErrorApi } {
+                    let checks = run_interop_selftest()
+                    assert checks.len() == 0u64
+                }
+            }
+        }
+    }
+}
+
+test "selftest cli override emits the combined output and leaves other commands alone" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { std.Unsafe } {
+        provide { MemoryLive } {
+            provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+                provide {
+                    std.tasks.PoolTasks, FakeApartmentRuntime(.None, false), FakeMsgPump(0u32),
+                    FakeComOps(0u64, false), FakeWinRtOps(0u64, 0u64, false, "x", .Completed, false),
+                    FakeShellApi("", false), FakeHandleApi(0u64, 0u64, 0u64, ""),
+                    FakePerfCounters(ProcessSample {}), WinProbe, WinErrorApi
+                } {
+                    assert selftest_cli_override(["--version"]) is .None
+                    let code = match selftest_cli_override(["--selftest", "--report", "st.txt"]) {
+                        .Some(c) => c,
+                        .None => {
+                            assert false
+                            2u8
+                        }
+                    }
+                    assert code == 0u8
+                    let out = std.sys.Stdio.Capture.stdout_text()?
+                    assert out.ends_with("selftest: ok\n")
+                    assert std.sys.Fs.read_text("st.txt")? == out
+                }
+            }
+        }
+    }
+}

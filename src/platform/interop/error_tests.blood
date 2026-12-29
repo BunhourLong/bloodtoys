@@ -1,0 +1,112 @@
+namespace bloodtoys
+
+test "win error keeps source, code, call and short text for every common code" {
+    let hr = win_error_from_hresult(HRESULT_E_ACCESSDENIED.to_i32(), "OpenThing")
+    assert hr.source is .HResult
+    assert hr.code == HRESULT_E_ACCESSDENIED
+    assert hr.call == "OpenThing"
+    assert hr.text == "Access is denied."
+    let s = win_error_text(hr)
+    assert s.contains("OpenThing")
+    assert s.contains("0x80070005")
+
+    let w = win_error_from_win32(2u32, "CreateFileW")
+    assert w.source is .Win32
+    assert w.code == 2u32
+    assert w.call == "CreateFileW"
+    assert w.text == "The system cannot find the file specified."
+    assert win_error_text(w).contains("CreateFileW")
+    assert win_error_text(w).contains("2")
+
+    let nt = win_error_from_ntstatus(NTSTATUS_ACCESS_DENIED.to_i32(), "NtOpenFile")
+    assert nt.source is .NtStatus
+    assert nt.code == 0xC0000022u32
+    assert nt.call == "NtOpenFile"
+    assert nt.text == "Access is denied."
+    assert win_error_text(nt).contains("0xC0000022")
+}
+
+test "win error never swallows an unknown code" {
+    let hr = win_error_from_hresult(0x81234567u32.to_i32(), "Mystery")
+    assert hr.source is .HResult
+    assert hr.code == 0x81234567u32
+    assert hr.text.contains("0x81234567")
+    let w = win_error_from_win32(4321u32, "MysteryWin32")
+    assert w.code == 4321u32
+    assert w.text.contains("4321")
+    let nt = win_error_from_ntstatus(0xC0123456u32.to_i32(), "MysteryNt")
+    assert nt.code == 0xC0123456u32
+    assert nt.text.contains("0xC0123456")
+    assert win_error_text(hr).contains("0x81234567")
+    assert win_error_text(w).contains("4321")
+    assert win_error_text(nt).contains("0xC0123456")
+}
+
+test "win error success predicates and checked conversions" {
+    assert hresult_succeeded(0)
+    assert hresult_succeeded(1)
+    assert hresult_succeeded(0x7FFFFFFF)
+    assert !hresult_succeeded(0x80004005u32.to_i32())
+    assert !hresult_succeeded(0x80070005u32.to_i32())
+    assert !hresult_succeeded(0xFFFFFFFFu32.to_i32())
+    assert ntstatus_succeeded(0)
+    assert ntstatus_succeeded(1)
+    assert !ntstatus_succeeded(0xC0000022u32.to_i32())
+    assert win32_succeeded(0u32)
+    assert !win32_succeeded(1u32)
+
+    assert check_hresult(0, "Ok") is .Ok(())
+    assert check_hresult(1, "StillOk") is .Ok(())
+    let bad = check_hresult(0x80004005u32.to_i32(), "FailCall")
+    let .Err(e) = bad else {
+        assert false
+        return
+    }
+    assert e.code == 0x80004005u32
+    assert e.call == "FailCall"
+    assert e.text == "Unspecified error."
+
+    let value = check_hresult_value(77u64, 0, "ValueCall")
+    assert value is .Ok(77u64)
+    let .Err(e2) = check_hresult_value(0u64, 0x8007000Eu32.to_i32(), "ValueCall") else {
+        assert false
+        return
+    }
+    assert e2.code == 0x8007000Eu32
+    assert e2.text == "Not enough memory resources are available to process this command."
+}
+
+test "hresult_from_win32 maps Win32 codes into the HRESULT facility" {
+    assert hresult_from_win32(0u32) == 0i32
+    assert hresult_from_win32(5u32) == HRESULT_E_ACCESSDENIED.to_i32()
+    assert hresult_from_win32(2u32) == HRESULT_FROM_WIN32_FILE_NOT_FOUND.to_i32()
+    assert hresult_from_win32(0xFFFFu32) == 0x8007FFFFu32.to_i32()
+    assert hresult_from_win32(0x10005u32) == 0x80070005u32.to_i32()
+}
+
+test "last error conversion and immediate capture are distinct from HRESULT" {
+    provide { FakeLastError(0u32), FakeErrorText("") } {
+        assert last_error_checked(true, "CallOk") is .Ok(())
+        let .Err(e) = last_error_checked(false, "CallFail") else {
+            assert false
+            return
+        }
+        assert e.code == 0u32
+        assert e.call == "CallFail"
+    }
+    provide { FakeLastError(183u32), FakeErrorText("Custom text") } {
+        let .Err(e) = last_error_checked(false, "CreateThing") else {
+            assert false
+            return
+        }
+        assert e.source is .Win32
+        assert e.code == 183u32
+        assert e.call == "CreateThing"
+        assert e.text == "Custom text"
+    }
+    let e = last_error_from(5u32, "OpenFile")
+    assert e.source is .Win32
+    assert e.code == 5u32
+    assert e.call == "OpenFile"
+    assert e.text == "Access is denied."
+}

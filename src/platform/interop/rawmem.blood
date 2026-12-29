@@ -1,0 +1,138 @@
+namespace bloodtoys
+
+@c_fn("bt_raw_read_u64")
+fn bt_raw_read_u64(addr: u64) -> u64 {
+    provide { std.Unsafe } {
+        std.ffi.Ptr.from_raw<u64>(addr).read()
+    }
+}
+
+@c_fn("bt_raw_write_u64")
+fn bt_raw_write_u64(addr: u64, value: u64) {
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<u64>(addr).write(value)
+    }
+}
+
+@c_fn("bt_raw_read_u32")
+fn bt_raw_read_u32(addr: u64) -> u32 {
+    provide { std.Unsafe } {
+        std.ffi.Ptr.from_raw<u32>(addr).read()
+    }
+}
+
+@c_fn("bt_raw_write_u32")
+fn bt_raw_write_u32(addr: u64, value: u32) {
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<u32>(addr).write(value)
+    }
+}
+
+@c_fn("bt_raw_read_i32")
+fn bt_raw_read_i32(addr: u64) -> i32 {
+    provide { std.Unsafe } {
+        std.ffi.Ptr.from_raw<i32>(addr).read()
+    }
+}
+
+@c_fn("bt_raw_write_i32")
+fn bt_raw_write_i32(addr: u64, value: i32) {
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<i32>(addr).write(value)
+    }
+}
+
+@c_fn("bt_raw_read_u16")
+fn bt_raw_read_u16(addr: u64) -> u16 {
+    provide { std.Unsafe } {
+        std.ffi.Ptr.from_raw<u16>(addr).read()
+    }
+}
+
+@c_fn("bt_raw_write_u16")
+fn bt_raw_write_u16(addr: u64, value: u16) {
+    provide { std.Unsafe } {
+        std.ffi.MutPtr.from_raw<u16>(addr).write(value)
+    }
+}
+
+/// Indirect C-call transport for raw memory helpers. The pointer arithmetic
+/// and reads live only in the callbacks above; shareable layers call them
+/// without holding `std.Unsafe`.
+shareable extern service RawMem {
+    @indirect
+    fn read_u64(fp: u64, addr: u64) -> u64
+    @indirect
+    fn write_u64(fp: u64, addr: u64, value: u64)
+    @indirect
+    fn read_u32(fp: u64, addr: u64) -> u32
+    @indirect
+    fn write_u32(fp: u64, addr: u64, value: u32)
+    @indirect
+    fn read_i32(fp: u64, addr: u64) -> i32
+    @indirect
+    fn write_i32(fp: u64, addr: u64, value: i32)
+    @indirect
+    fn read_u16(fp: u64, addr: u64) -> u16
+    @indirect
+    fn write_u16(fp: u64, addr: u64, value: u16)
+}
+
+shareable extern service RawMemSyms {
+    @c_symbol("bt_raw_read_u64")
+    fn read_u64_sym() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("bt_raw_write_u64")
+    fn write_u64_sym() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("bt_raw_read_u32")
+    fn read_u32_sym() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bt_raw_write_u32")
+    fn write_u32_sym() -> std.ffi.CFn<fn(u64, u32) -> ()>
+    @c_symbol("bt_raw_read_i32")
+    fn read_i32_sym() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bt_raw_write_i32")
+    fn write_i32_sym() -> std.ffi.CFn<fn(u64, i32) -> ()>
+    @c_symbol("bt_raw_read_u16")
+    fn read_u16_sym() -> std.ffi.CFn<fn(u64) -> u16>
+    @c_symbol("bt_raw_write_u16")
+    fn write_u16_sym() -> std.ffi.CFn<fn(u64, u16) -> ()>
+}
+
+pub shareable service Memory {
+    fn read_u64(addr: u64) -> u64
+    fn write_u64(addr: u64, value: u64)
+    fn read_u32(addr: u64) -> u32
+    fn write_u32(addr: u64, value: u32)
+    fn read_i32(addr: u64) -> i32
+    fn write_i32(addr: u64, value: i32)
+    fn read_u16(addr: u64) -> u16
+    fn write_u16(addr: u64, value: u16)
+}
+
+pub layer LiveMemory: Memory needs { RawMem, RawMemSyms } {
+    fn read_u64(addr: u64) -> u64 {
+        RawMem.read_u64(std.ffi.CFn.raw(RawMemSyms.read_u64_sym()), addr)
+    }
+    fn write_u64(addr: u64, value: u64) {
+        RawMem.write_u64(std.ffi.CFn.raw(RawMemSyms.write_u64_sym()), addr, value)
+    }
+    fn read_u32(addr: u64) -> u32 {
+        RawMem.read_u32(std.ffi.CFn.raw(RawMemSyms.read_u32_sym()), addr)
+    }
+    fn write_u32(addr: u64, value: u32) {
+        RawMem.write_u32(std.ffi.CFn.raw(RawMemSyms.write_u32_sym()), addr, value)
+    }
+    fn read_i32(addr: u64) -> i32 {
+        RawMem.read_i32(std.ffi.CFn.raw(RawMemSyms.read_i32_sym()), addr)
+    }
+    fn write_i32(addr: u64, value: i32) {
+        RawMem.write_i32(std.ffi.CFn.raw(RawMemSyms.write_i32_sym()), addr, value)
+    }
+    fn read_u16(addr: u64) -> u16 {
+        RawMem.read_u16(std.ffi.CFn.raw(RawMemSyms.read_u16_sym()), addr)
+    }
+    fn write_u16(addr: u64, value: u16) {
+        RawMem.write_u16(std.ffi.CFn.raw(RawMemSyms.write_u16_sym()), addr, value)
+    }
+}
+
+pub bundle MemoryLive = { LiveMemory, RawMem, RawMemSyms }

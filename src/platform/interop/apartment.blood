@@ -1,0 +1,281 @@
+namespace bloodtoys
+
+/// Threading model required by a call: STA for shell dialogs, `IFileOperation`
+/// and shell links; MTA for WinRT activation and async waits.
+@derive(Copy, Eq, Show)
+pub enum ApartmentKind {
+    Sta
+    Mta
+}
+
+pub fn apartment_name(kind: ApartmentKind) -> str {
+    match kind {
+        .Sta => "STA",
+        .Mta => "MTA",
+    }
+}
+
+pub fn apartment_wrong(expected: ApartmentKind, actual: Option<ApartmentKind>) -> WinError {
+    let actual_text = match actual {
+        .Some(k) => apartment_name(k),
+        .None => "none",
+    }
+    WinError {
+        source: .HResult,
+        code: HRESULT_RPC_E_WRONG_THREAD,
+        call: "apartment: require ${apartment_name(expected)}",
+        text: "expected ${apartment_name(expected)} apartment, current is $actual_text",
+    }
+}
+
+/// The only place COM/WinRT initialization and the thread's apartment check
+/// live. Tests swap in `FakeApartmentRuntime` to prove wrong-apartment calls
+/// fail before touching FFI.
+pub shareable service ApartmentRuntime {
+    fn enter(kind: ApartmentKind) -> Result<(), WinError>
+    fn leave(kind: ApartmentKind)
+    fn current() -> Option<ApartmentKind>
+}
+
+/// Per-thread message queue support for the STA worker. `prepare_queue`
+/// creates the queue; `post_wake` posts `WM_APP + 1` to this thread;
+/// `pump_until_wake_or_quit` runs a real `GetMessageW` loop until that wake or
+/// WM_QUIT; `pump_pending` drains up to `max` queued messages without blocking.
+pub shareable service MsgPump {
+    fn prepare_queue() -> Result<(), WinError>
+    fn post_wake() -> Result<(), WinError>
+    fn pump_until_wake_or_quit() -> Result<u32, WinError>
+    fn pump_pending(max: u32) -> Result<u32, WinError>
+}
+
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2u32
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4u32
+pub const RO_INIT_MULTITHREADED: i32 = 1i32
+pub const WM_APP_WAKE: u32 = 0x8001u32
+pub const MSG_PM_NOREMOVE: u32 = 0x0000u32
+pub const MSG_PM_REMOVE: u32 = 0x0001u32
+
+/// Win32 message struct for the STA message loop (48 bytes on x64).
+@repr(C) @derive(Copy)
+pub struct WinInteropMsg {
+    hwnd: u64 = 0u64
+    message: u32 = 0u32
+    _pad0: u32 = 0u32
+    w_param: u64 = 0u64
+    l_param: i64 = 0i64
+    time: u32 = 0u32
+    pt_x: i32 = 0i32
+    pt_y: i32 = 0i32
+    _pad1: u32 = 0u32
+}
+
+shareable extern service WinMsgLoop {
+    @target(os = "windows")
+    fn PeekMessageW(mut msg: WinInteropMsg, hwnd: u64, filter_min: u32, filter_max: u32, remove: u32) -> i32 = "PeekMessageW"
+    @target(os = "windows")
+    fn GetMessageW(mut msg: WinInteropMsg, hwnd: u64, filter_min: u32, filter_max: u32) -> i32 = "GetMessageW"
+    @target(os = "windows")
+    fn TranslateMessage(msg: WinInteropMsg) -> i32 = "TranslateMessage"
+    @target(os = "windows")
+    fn DispatchMessageW(msg: WinInteropMsg) -> i64 = "DispatchMessageW"
+    @target(os = "windows")
+    fn PostThreadMessageW(tid: u32, msg: u32, w: u64, l: i64) -> i32 = "PostThreadMessageW"
+    @target(os = "windows")
+    fn GetCurrentThreadId() -> u32 = "GetCurrentThreadId"
+}
+
+pub layer LiveApartmentRuntime: ApartmentRuntime needs { Ole, WinRt } {
+    fn enter(kind: ApartmentKind) -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "apartment enter"))
+        }
+        match kind {
+            .Sta => {
+                let hr = Ole.CoInitializeEx(0u64, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                check_hresult(hr, "CoInitializeEx(STA)")
+            }
+            .Mta => {
+                let hr = WinRt.RoInitialize(RO_INIT_MULTITHREADED)
+                check_hresult(hr, "RoInitialize(MTA)")
+            }
+        }
+    }
+
+    fn leave(kind: ApartmentKind) {
+        if !(std.os.target() is .Windows) {
+            return
+        }
+        match kind {
+            .Sta => Ole.CoUninitialize(),
+            .Mta => WinRt.RoUninitialize(),
+        }
+    }
+
+    fn current() -> Option<ApartmentKind> {
+        if !(std.os.target() is .Windows) {
+            return .None
+        }
+        let kind: i32 = 0i32
+        let qual: i32 = 0i32
+        let hr = Ole.CoGetApartmentType(mut kind, mut qual)
+        if !hresult_succeeded(hr) {
+            return .None
+        }
+        if kind == 0i32 || kind == 3i32 {
+            .Some(.Sta)
+        } else if kind == 1i32 {
+            .Some(.Mta)
+        } else {
+            .None
+        }
+    }
+}
+
+pub layer FakeApartmentRuntime(slot: Option<ApartmentKind>, fail_enter: bool): ApartmentRuntime {
+    fn enter(kind: ApartmentKind) -> Result<(), WinError> {
+        let _ = kind
+        if fail_enter {
+            return .Err(win_error_from_hresult(HRESULT_E_FAIL.to_i32(), "apartment enter"))
+        }
+        .Ok(())
+    }
+
+    fn leave(kind: ApartmentKind) {
+        let _ = kind
+    }
+
+    fn current() -> Option<ApartmentKind> { slot }
+}
+
+pub layer LiveMsgPump: MsgPump needs { WinMsgLoop, WinErrorApi } {
+    fn prepare_queue() -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "PeekMessageW"))
+        }
+        let msg = WinInteropMsg {}
+        let _ = WinMsgLoop.PeekMessageW(mut msg, 0u64, 0u32, 0u32, MSG_PM_NOREMOVE)
+        .Ok(())
+    }
+
+    fn post_wake() -> Result<(), WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "PostThreadMessageW"))
+        }
+        let tid = WinMsgLoop.GetCurrentThreadId()
+        if WinMsgLoop.PostThreadMessageW(tid, WM_APP_WAKE, 0u64, 0i64) == 0i32 {
+            return .Err(last_error_from(WinErrorApi.GetLastError(), "PostThreadMessageW"))
+        }
+        .Ok(())
+    }
+
+    fn pump_until_wake_or_quit() -> Result<u32, WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "GetMessageW"))
+        }
+        let count: u32 = 0u32
+        let total = loop {
+            let msg = WinInteropMsg {}
+            let r = WinMsgLoop.GetMessageW(mut msg, 0u64, 0u32, 0u32)
+            if r < 0i32 {
+                return .Err(last_error_from(WinErrorApi.GetLastError(), "GetMessageW"))
+            }
+            if r == 0i32 {
+                break count
+            }
+            if msg.message == WM_APP_WAKE {
+                count += 1u32
+                break count
+            }
+            let _ = WinMsgLoop.TranslateMessage(msg)
+            let _ = WinMsgLoop.DispatchMessageW(msg)
+        }
+        .Ok(total)
+    }
+
+    fn pump_pending(max: u32) -> Result<u32, WinError> {
+        if !(std.os.target() is .Windows) {
+            return .Err(win_error_from_hresult(HRESULT_E_NOTIMPL.to_i32(), "PeekMessageW"))
+        }
+        let count: u32 = 0u32
+        while count < max {
+            let msg = WinInteropMsg {}
+            if WinMsgLoop.PeekMessageW(mut msg, 0u64, 0u32, 0u32, MSG_PM_REMOVE) == 0i32 {
+                break
+            }
+            let _ = WinMsgLoop.TranslateMessage(msg)
+            let _ = WinMsgLoop.DispatchMessageW(msg)
+            count += 1u32
+        }
+        .Ok(count)
+    }
+}
+
+pub layer FakeMsgPump(wake_count: u32): MsgPump {
+    fn prepare_queue() -> Result<(), WinError> { .Ok(()) }
+    fn post_wake() -> Result<(), WinError> { .Ok(()) }
+    fn pump_until_wake_or_quit() -> Result<u32, WinError> { .Ok(wake_count) }
+    fn pump_pending(max: u32) -> Result<u32, WinError> {
+        let _ = max
+        .Ok(wake_count)
+    }
+}
+
+/// Linear guard proving COM/WinRT was initialized on this thread. Leaving it
+/// is the only consumer; an early return with `defer` still uninitializes.
+pub linear struct ApartmentGuard {
+    priv kind: ApartmentKind
+}
+
+pub fn ApartmentGuard.kind(g: ApartmentGuard) -> ApartmentKind { g.kind }
+
+pub fn enter_apartment(kind: ApartmentKind) -> Result<ApartmentGuard, WinError> needs { ApartmentRuntime } {
+    match ApartmentRuntime.enter(kind) {
+        .Ok(()) => .Ok(ApartmentGuard { kind }),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn ApartmentGuard.leave(move g: ApartmentGuard) needs { ApartmentRuntime } {
+    let ApartmentGuard { kind } = g
+    ApartmentRuntime.leave(kind)
+}
+
+/// Fails with `RPC_E_WRONG_THREAD` when the current thread is not in the
+/// required apartment. This is the check every shell/WinRT helper calls.
+pub fn require_apartment(expected: ApartmentKind) -> Result<(), WinError> needs { ApartmentRuntime } {
+    let actual = ApartmentRuntime.current()
+    match actual {
+        .Some(k) if k == expected => .Ok(()),
+        _ => .Err(apartment_wrong(expected, actual)),
+    }
+}
+
+priv fn apartment_worker<R: std.Portable>(kind: ApartmentKind, job: () -> R) -> Result<R, WinError> needs { ApartmentRuntime, MsgPump } {
+    let guard = enter_apartment(kind)?
+    defer { ApartmentGuard.leave(move guard) }
+    if ApartmentGuard.kind(guard) is .Sta {
+        MsgPump.prepare_queue()?
+    }
+    let result = job()
+    if ApartmentGuard.kind(guard) is .Sta {
+        let pumped = MsgPump.pump_pending(64u32)
+        match pumped {
+            .Err(e) => {
+                let _ = result
+                return .Err(e)
+            }
+            .Ok(_) => (),
+        }
+    }
+    .Ok(result)
+}
+
+/// Runs `job` on a worker thread in the requested apartment. STA workers own a
+/// message queue and drain pending messages after the job; MTA workers are
+/// ready for WinRT activation. The job must only capture `Portable` values.
+pub fn run_in_apartment<R: std.Portable>(kind: ApartmentKind, job: () -> R) -> Result<R, WinError> needs { ApartmentRuntime, MsgPump, std.tasks.Tasks } {
+    scope {
+        let task = fork { apartment_worker(kind, job) }
+        task.join_ok()
+    }
+}

@@ -1,0 +1,220 @@
+namespace bloodtoys
+
+/// Pure UTF-16 conversion failures. NUL is refused everywhere a Win32 string
+/// is built; unpaired surrogates stay legal in `Wide` (NTFS file names use
+/// them) and are only refused by strict UTF-8 conversion.
+@derive(Copy, Eq, Show)
+pub enum WideError {
+    Empty
+    EmbeddedNul { at: u64 }
+    UnpairedSurrogate
+    InvalidWtf8
+    NotAbsolute
+    RelativeTooLong
+}
+
+pub const WIDE_MAX_PATH: u64 = 260u64
+
+pub fn wide_error_text(e: WideError) -> str {
+    match e {
+        .Empty => "path is empty",
+        .EmbeddedNul { at } => "embedded NUL at UTF-16 unit $at",
+        .UnpairedSurrogate => "unpaired UTF-16 surrogate has no UTF-8 form",
+        .InvalidWtf8 => "input is not well-formed WTF-8",
+        .NotAbsolute => "path is not an absolute drive or UNC path",
+        .RelativeTooLong => "long path is relative and cannot use the Win32 extended prefix",
+    }
+}
+
+/// Owned UTF-16 code units without a trailing NUL. The units are kept as-is,
+/// including unpaired surrogates, so NTFS names survive round trips.
+pub struct Wide {
+    units: Vec<u16>
+}
+
+priv fn wide_empty() -> Wide { Wide { units: Vec.new<u16>() } }
+
+priv fn wide_check_units(units: [u16]) -> Result<(), WideError> {
+    let i: u64 = 0
+    while i < units.len() {
+        if units[i] == 0u16 {
+            return .Err(.EmbeddedNul { at: i })
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn Wide.from_units(units: [u16]) -> Result<Wide, WideError> {
+    match wide_check_units(units) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e),
+    }
+    let out = Vec.with_capacity<u16>(units.len())
+    for u in units {
+        out.push(u)
+    }
+    .Ok(Wide { units: out })
+}
+
+priv fn wide_from_owned_units(move units: Vec<u16>) -> Result<Wide, WideError> {
+    match wide_check_units(units.view_of()) {
+        .Ok(()) => .Ok(Wide { units }),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn Wide.from_str(s: str) -> Result<Wide, WideError> {
+    let units = std.utf16.utf8_to_utf16(s)
+    wide_from_owned_units(move units)
+}
+
+priv fn wide_from_wtf8(bytes: [u8]) -> Result<Wide, WideError> {
+    let units: Vec<u16> = try {
+        std.utf16.wtf8_to_utf16(bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidWtf8),
+    }
+    wide_from_owned_units(move units)
+}
+
+priv fn wide_len(w: Wide) -> u64 { w.units.len() }
+
+priv fn wide_is_empty(w: Wide) -> bool { w.units.len() == 0u64 }
+
+priv fn wide_unit(w: Wide, i: u64) -> u16 { w.units[i] }
+
+pub fn Wide.to_str(w: Wide) -> Result<str, WideError> {
+    let text: str = try {
+        std.utf16.utf16_to_utf8_strict(w.units.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err(.UnpairedSurrogate),
+    }
+    .Ok(text)
+}
+
+priv fn wide_to_str_lossy(w: Wide) -> str {
+    std.utf16.utf16_to_utf8_lossy(w.units.view_of())
+}
+
+priv fn wide_to_wtf8(w: Wide) -> Vec<u8> {
+    std.utf16.utf16_to_wtf8(w.units.view_of())
+}
+
+pub fn Wide.to_nul_terminated(move w: Wide) -> Vec<u16> {
+    let Wide { units } = w
+    units.push(0u16)
+    units
+}
+
+pub fn Wide.into_units(move w: Wide) -> Vec<u16> {
+    let Wide { units } = w
+    units
+}
+
+pub fn Wide.with_suffix(w: Wide, suffix: [u16]) -> Result<Wide, WideError> {
+    match wide_check_units(suffix) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(e),
+    }
+    let out = Vec.with_capacity<u16>(w.units.len() + suffix.len())
+    for u in w.units.view_of() {
+        out.push(u)
+    }
+    for u in suffix {
+        out.push(u)
+    }
+    wide_from_owned_units(out)
+}
+
+priv fn wide_has_prefix(w: Wide, prefix: str) -> bool {
+    let p = std.utf16.utf8_to_utf16(prefix)
+    if w.units.len() < p.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < p.len() {
+        if w.units[i] != p[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wide_is_verbatim_path(w: Wide) -> bool {
+    wide_has_prefix(w, "\\\\?\\") || wide_has_prefix(w, "\\\\.\\")
+}
+
+priv fn wide_ascii_alpha(u: u16) -> bool {
+    (u >= 0x0041u16 && u <= 0x005Au16) || (u >= 0x0061u16 && u <= 0x007Au16)
+}
+
+priv fn wide_normalized_slashes(w: Wide) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(w.units.len())
+    for u in w.units.view_of() {
+        if u == 0x002Fu16 {
+            out.push(0x005Cu16)
+        } else {
+            out.push(u)
+        }
+    }
+    out
+}
+
+/// Always returns the `\\?\` / `\\?\UNC\` form for an absolute path, and
+/// leaves already-prefixed verbatim/device paths untouched. Relative paths
+/// cannot use the extended prefix.
+priv fn wide_extended_path(w: Wide) -> Result<Wide, WideError> {
+    if wide_is_empty(w) {
+        return .Err(.Empty)
+    }
+    if wide_is_verbatim_path(w) {
+        let copy = Wide.from_units(w.units.view_of())?
+        return .Ok(copy)
+    }
+    let normalized = wide_normalized_slashes(w)
+    let n = normalized.len()
+    if n >= 2u64 && normalized[0] == 0x005Cu16 && normalized[1] == 0x005Cu16 {
+        if n <= 2u64 {
+            return .Err(.NotAbsolute)
+        }
+        let out = std.utf16.utf8_to_utf16("\\\\?\\UNC\\")
+        for i in 2..n {
+            out.push(normalized[i])
+        }
+        return .Ok(Wide { units: out })
+    }
+    if n >= 3u64 && wide_ascii_alpha(normalized[0]) && normalized[1] == 0x003Au16 && normalized[2] == 0x005Cu16 {
+        let out = std.utf16.utf8_to_utf16("\\\\?\\")
+        for i in 0..n {
+            out.push(normalized[i])
+        }
+        return .Ok(Wide { units: out })
+    }
+    .Err(.NotAbsolute)
+}
+
+/// Prefix needed when a path is 260 or more UTF-16 units long, or already
+/// prefixed. Below the limit the path is returned unchanged.
+priv fn wide_needs_extended(w: Wide) -> bool {
+    if wide_is_verbatim_path(w) {
+        return false
+    }
+    w.units.len() >= WIDE_MAX_PATH
+}
+
+priv fn wide_win_path(w: Wide) -> Result<Wide, WideError> {
+    if wide_is_empty(w) {
+        return .Err(.Empty)
+    }
+    if !wide_needs_extended(w) {
+        let copy = Wide.from_units(w.units.view_of())?
+        return .Ok(copy)
+    }
+    match wide_extended_path(w) {
+        .Ok(ext) => .Ok(ext.clone()),
+        .Err(.NotAbsolute) => .Err(.RelativeTooLong),
+        .Err(other) => .Err(other),
+    }
+}

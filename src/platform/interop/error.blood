@@ -1,0 +1,275 @@
+namespace bloodtoys
+
+/// Where a Win32/COM/NT status code came from. Every failing code keeps its
+/// source, raw bits, call name and a short text in `WinError`.
+@derive(Copy, Eq, Show)
+pub enum ErrorSource {
+    HResult
+    Win32
+    NtStatus
+}
+
+/// One unified failure value for HRESULT, GetLastError and NTSTATUS codes.
+/// `code` stores the raw 32-bit pattern, so signed HRESULT/NTSTATUS values
+/// never lose their high bit.
+@derive(Eq, Show)
+pub struct WinError {
+    pub source: ErrorSource
+    pub code: u32
+    pub call: str
+    pub text: str
+}
+
+pub const HRESULT_E_NOTIMPL: u32 = 0x80004001u32
+pub const HRESULT_E_NOINTERFACE: u32 = 0x80004002u32
+pub const HRESULT_E_POINTER: u32 = 0x80004003u32
+pub const HRESULT_E_ABORT: u32 = 0x80004004u32
+pub const HRESULT_E_FAIL: u32 = 0x80004005u32
+pub const HRESULT_E_UNEXPECTED: u32 = 0x8000FFFFu32
+pub const HRESULT_E_OUTOFMEMORY: u32 = 0x8007000Eu32
+pub const HRESULT_E_ACCESSDENIED: u32 = 0x80070005u32
+pub const HRESULT_E_INVALIDARG: u32 = 0x80070057u32
+pub const HRESULT_E_OUTOFBOUNDS: u32 = 0x8000000Bu32
+pub const HRESULT_E_ILLEGAL_METHOD_CALL: u32 = 0x8000000Eu32
+pub const HRESULT_FROM_WIN32_FILE_NOT_FOUND: u32 = 0x80070002u32
+pub const HRESULT_CLASS_E_CLASSNOTAVAILABLE: u32 = 0x80040111u32
+pub const HRESULT_REGDB_E_CLASSNOTREG: u32 = 0x80040154u32
+pub const HRESULT_CO_E_NOTINITIALIZED: u32 = 0x800401F0u32
+pub const HRESULT_RPC_E_CHANGED_MODE: u32 = 0x80010106u32
+pub const HRESULT_RPC_E_WRONG_THREAD: u32 = 0x8001010Eu32
+
+pub const NTSTATUS_ACCESS_DENIED: u32 = 0xC0000022u32
+pub const NTSTATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC0000034u32
+pub const NTSTATUS_INVALID_HANDLE: u32 = 0xC0000008u32
+pub const NTSTATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000009Au32
+pub const NTSTATUS_NOT_SUPPORTED: u32 = 0xC00000BBu32
+
+pub const WIN32_ERROR_SUCCESS: u32 = 0u32
+pub const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const WIN32_ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const WIN32_ERROR_ACCESS_DENIED: u32 = 5u32
+pub const WIN32_ERROR_INVALID_HANDLE: u32 = 6u32
+pub const WIN32_ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const WIN32_ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const WIN32_ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const WIN32_ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const WIN32_ERROR_TIMEOUT: u32 = 1460u32
+pub const WIN32_ERROR_CANCELLED: u32 = 1223u32
+pub const WIN32_ERROR_OPERATION_ABORTED: u32 = 995u32
+pub const WIN32_ERROR_NOT_SUPPORTED: u32 = 50u32
+
+pub fn hresult_succeeded(code: i32) -> bool { code >= 0i32 }
+
+priv fn ntstatus_succeeded(code: i32) -> bool { code >= 0i32 }
+
+priv fn win32_succeeded(code: u32) -> bool { code == 0u32 }
+
+/// `HRESULT_FROM_WIN32` conversion; low 16 bits carry the Win32 code.
+priv fn hresult_from_win32(code: u32) -> i32 {
+    if code == 0u32 { 0i32 } else { (0x80070000u32 | (code & 0xFFFFu32)).to_i32() }
+}
+
+pub fn hex_u32(code: u32) -> str {
+    let out = ""
+    std.text.push_hex_u64_upper(mut out, code.to_u64(), 8u64)
+    out
+}
+
+pub fn describe_hresult(code: u32) -> str {
+    if code == 0u32 { return "The operation completed successfully."
+    } else if code == 1u32 { return "The operation completed successfully."
+    } else if code == HRESULT_E_NOTIMPL { return "Not implemented."
+    } else if code == HRESULT_E_NOINTERFACE { return "No such interface supported."
+    } else if code == HRESULT_E_POINTER { return "Invalid pointer."
+    } else if code == HRESULT_E_ABORT { return "Operation aborted."
+    } else if code == HRESULT_E_FAIL { return "Unspecified error."
+    } else if code == HRESULT_E_UNEXPECTED { return "Catastrophic failure."
+    } else if code == HRESULT_E_OUTOFMEMORY { return "Not enough memory resources are available to process this command."
+    } else if code == HRESULT_E_ACCESSDENIED { return "Access is denied."
+    } else if code == HRESULT_E_INVALIDARG { return "The parameter is incorrect."
+    } else if code == HRESULT_E_OUTOFBOUNDS { return "The operation attempted to access data outside the valid range."
+    } else if code == HRESULT_E_ILLEGAL_METHOD_CALL { return "The method call is invalid in the current state."
+    } else if code == HRESULT_CLASS_E_CLASSNOTAVAILABLE { return "Class not available."
+    } else if code == HRESULT_REGDB_E_CLASSNOTREG { return "Class not registered."
+    } else if code == HRESULT_CO_E_NOTINITIALIZED { return "CoInitialize has not been called."
+    } else if code == HRESULT_RPC_E_CHANGED_MODE { return "COM was already initialized with a different threading model."
+    } else if code == HRESULT_RPC_E_WRONG_THREAD { return "The application called an interface that was marshalled for a different thread."
+    }
+    "HRESULT 0x${hex_u32(code)}"
+}
+
+pub fn describe_win32(code: u32) -> str {
+    if code == WIN32_ERROR_SUCCESS { return "The operation completed successfully."
+    } else if code == WIN32_ERROR_FILE_NOT_FOUND { return "The system cannot find the file specified."
+    } else if code == WIN32_ERROR_PATH_NOT_FOUND { return "The system cannot find the path specified."
+    } else if code == WIN32_ERROR_ACCESS_DENIED { return "Access is denied."
+    } else if code == WIN32_ERROR_INVALID_HANDLE { return "The handle is invalid."
+    } else if code == WIN32_ERROR_NOT_ENOUGH_MEMORY { return "Not enough memory resources are available to process this command."
+    } else if code == WIN32_ERROR_INVALID_PARAMETER { return "The parameter is incorrect."
+    } else if code == WIN32_ERROR_INSUFFICIENT_BUFFER { return "The data area passed to a system call is too small."
+    } else if code == WIN32_ERROR_ALREADY_EXISTS { return "Cannot create a file when that file already exists."
+    } else if code == WIN32_ERROR_TIMEOUT { return "This operation returned because the timeout period expired."
+    } else if code == WIN32_ERROR_CANCELLED { return "The operation was canceled by the user."
+    } else if code == WIN32_ERROR_OPERATION_ABORTED { return "The I/O operation has been aborted."
+    } else if code == WIN32_ERROR_NOT_SUPPORTED { return "The request is not supported."
+    }
+    "Win32 error $code"
+}
+
+pub fn describe_ntstatus(code: u32) -> str {
+    if code == 0u32 { return "The operation completed successfully."
+    } else if code == NTSTATUS_ACCESS_DENIED { return "Access is denied."
+    } else if code == NTSTATUS_OBJECT_NAME_NOT_FOUND { return "The object name is not found."
+    } else if code == NTSTATUS_INVALID_HANDLE { return "An invalid HANDLE was specified."
+    } else if code == NTSTATUS_INSUFFICIENT_RESOURCES { return "Insufficient system resources exist to complete the requested service."
+    } else if code == NTSTATUS_NOT_SUPPORTED { return "The request is not supported."
+    }
+    "NTSTATUS 0x${hex_u32(code)}"
+}
+
+pub fn describe_code(source: ErrorSource, code: u32) -> str {
+    match source {
+        .HResult => describe_hresult(code),
+        .Win32 => describe_win32(code),
+        .NtStatus => describe_ntstatus(code),
+    }
+}
+
+pub fn win_error_from_hresult(code: i32, call: str) -> WinError {
+    let bits = code.to_u32()
+    WinError { source: .HResult, code: bits, call: call.clone(), text: describe_hresult(bits) }
+}
+
+pub fn win_error_from_win32(code: u32, call: str) -> WinError {
+    WinError { source: .Win32, code: code, call: call.clone(), text: describe_win32(code) }
+}
+
+priv fn win_error_from_ntstatus(code: i32, call: str) -> WinError {
+    let bits = code.to_u32()
+    WinError { source: .NtStatus, code: bits, call: call.clone(), text: describe_ntstatus(bits) }
+}
+
+pub fn last_error_from(code: u32, call: str) -> WinError {
+    win_error_from_win32(code, call)
+}
+
+pub fn check_hresult(code: i32, call: str) -> Result<(), WinError> {
+    if hresult_succeeded(code) { .Ok(()) } else { .Err(win_error_from_hresult(code, call)) }
+}
+
+priv fn check_hresult_value(value: u64, code: i32, call: str) -> Result<u64, WinError> {
+    if hresult_succeeded(code) { .Ok(value) } else { .Err(win_error_from_hresult(code, call)) }
+}
+
+priv fn win_error_text(e: WinError) -> str {
+    match e.source {
+        .HResult => "${e.call}: ${e.text} (HRESULT 0x${hex_u32(e.code)})",
+        .Win32 => "${e.call}: ${e.text} (Win32 ${e.code})",
+        .NtStatus => "${e.call}: ${e.text} (NTSTATUS 0x${hex_u32(e.code)})",
+    }
+}
+
+/// Which last-error value was captured. The live layer calls `GetLastError`
+/// immediately after the failed call; the fake layer returns scripted codes.
+pub shareable service LastError {
+    fn get() -> u32
+}
+
+/// Short text for a captured code. The live layer asks Windows first and
+/// falls back to the built-in table; tests use `TableErrorText` or fakes.
+pub shareable service ErrorText {
+    fn describe(source: ErrorSource, code: u32) -> str
+}
+
+pub layer LiveLastError: LastError needs { WinErrorApi } {
+    fn get() -> u32 {
+        if std.os.target() is .Windows { WinErrorApi.GetLastError() } else { 0u32 }
+    }
+}
+
+pub layer FakeLastError(code: u32): LastError {
+    fn get() -> u32 { code }
+}
+
+pub layer TableErrorText: ErrorText {
+    fn describe(source: ErrorSource, code: u32) -> str { describe_code(source, code) }
+}
+
+pub layer FakeErrorText(text: str): ErrorText {
+    fn describe(source: ErrorSource, code: u32) -> str {
+        let _ = source
+        let _ = code
+        text.clone()
+    }
+}
+
+priv fn trim_message_tail(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == '\r' || b == '\n' || b == ' ' || b == '\t' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+/// Windows system message lookup used by the live `ErrorText` layer. Returns
+/// an empty string when Windows has no message for the code.
+pub fn live_error_text(source: ErrorSource, code: u32) -> str needs { WinErrorApi } {
+    let _ = source
+    if !(std.os.target() is .Windows) {
+        return ""
+    }
+    let used_code = code
+    let buf = Vec.filled<u16>(512u64, 0u16)
+    let n = WinErrorApi.FormatMessageW(0x1200u32, 0u64, used_code, 0u32, mut buf, 512u32, 0u64)
+    if n == 0u32 {
+        return ""
+    }
+    let count = n.to_u64()
+    let units = Vec.new<u16>()
+    let limit = if count < buf.len() { count } else { buf.len() }
+    for i in 0..limit {
+        units.push(buf[i])
+    }
+    let text = std.utf16.utf16_to_utf8_lossy(units.view_of())
+    trim_message_tail(text)
+}
+
+pub layer LiveErrorText: ErrorText needs { WinErrorApi } {
+    fn describe(source: ErrorSource, code: u32) -> str {
+        let live = live_error_text(source, code)
+        if live.len() > 0u64 { live } else { describe_code(source, code) }
+    }
+}
+
+/// Captures `GetLastError` only when `ok` is false, maps it through the
+/// injected `ErrorText` service, and keeps success codes visible (code 0 is
+/// still an error with code 0, never silently treated as success).
+priv fn last_error_checked(ok: bool, call: str) -> Result<(), WinError> needs { LastError, ErrorText } {
+    if ok {
+        return .Ok(())
+    }
+    let code = LastError.get()
+    .Err(WinError { source: .Win32, code: code, call: call.clone(), text: ErrorText.describe(.Win32, code) })
+}
+
+pub fn last_error_text(call: str) -> WinError needs { LastError, ErrorText } {
+    let code = LastError.get()
+    WinError { source: .Win32, code: code, call: call.clone(), text: ErrorText.describe(.Win32, code) }
+}
+
+shareable extern service WinErrorApi {
+    @target(os = "windows")
+    fn GetLastError() -> u32 = "GetLastError"
+    @target(os = "windows")
+    fn SetLastError(code: u32) = "SetLastError"
+    // shortcut: FormatMessageW is variadic in C; we always pass no insert
+    // arguments and a null va_list, so this fixed 7-argument x64 shape is enough.
+    // Upgrade to a variadic extern if formatted inserts are ever needed.
+    @target(os = "windows")
+    fn FormatMessageW(flags: u32, source: u64, message_id: u32, language_id: u32, @ptr mut buffer: [u16], size: u32, args: u64) -> u32 = "FormatMessageW"
+}

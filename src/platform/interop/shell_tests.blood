@@ -1,0 +1,61 @@
+namespace bloodtoys
+
+test "shell known folder service returns the path or the failure" {
+    provide { FakeShellApi("C:\\Users\\demo", false) } {
+        assert shell_known_folder_path(FOLDERID_PROFILE) is .Ok("C:\\Users\\demo")
+    }
+    provide { FakeShellApi("", true) } {
+        let res = shell_known_folder_path(FOLDERID_PROFILE)
+        let e = match res {
+            .Err(e) => e,
+            .Ok(_) => {
+                assert false
+                return
+            }
+        }
+        assert e.source is .HResult
+        assert e.code == HRESULT_E_FAIL
+        assert e.call == "SHGetKnownFolderPath"
+    }
+}
+
+test "shell link creation requires STA and uses CoCreateInstance" {
+    provide { FakeApartmentRuntime(.Some(.Mta), false), FakeComOps(0x99u64, true) } {
+        let res = create_shell_link()
+        let e = match res {
+            .Err(e) => e,
+            .Ok(p) => {
+                let _ = ComPtr.release(move p)
+                assert false
+                return
+            }
+        }
+        assert e.code == HRESULT_RPC_E_WRONG_THREAD
+        assert e.call == "apartment: require STA"
+    }
+    provide { FakeApartmentRuntime(.Some(.Sta), false), FakeComOps(0x99u64, true) } {
+        let res = create_shell_link()
+        let link = match res {
+            .Ok(p) => p,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert ComPtr.raw(link) == 0x99u64
+        assert ComPtr.release(move link) == 0u32
+    }
+    provide { FakeApartmentRuntime(.Some(.Sta), false), FakeComOps(0u64, false) } {
+        let res = create_shell_link()
+        let e = match res {
+            .Err(e) => e,
+            .Ok(p) => {
+                let _ = ComPtr.release(move p)
+                assert false
+                return
+            }
+        }
+        assert e.code == HRESULT_CLASS_E_CLASSNOTAVAILABLE
+        assert e.call == "CoCreateInstance"
+    }
+}

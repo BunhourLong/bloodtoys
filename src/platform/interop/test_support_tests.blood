@@ -1,0 +1,345 @@
+namespace bloodtoys
+
+/// Test-only heap across macOS/Linux (malloc) and Windows (HeapAlloc). Only
+/// `*_tests.blood` use it; the product code stays on `HandleApi`/`WinSync`.
+shareable extern service InteropTestHeap {
+    @target(os = "macos")
+    fn posix_malloc(size: u64) -> u64 = "malloc"
+    @target(os = "macos")
+    fn posix_free(ptr: u64) = "free"
+    @target(os = "linux")
+    fn linux_malloc(size: u64) -> u64 = "malloc"
+    @target(os = "linux")
+    fn linux_free(ptr: u64) = "free"
+    @target(os = "windows")
+    fn win_get_process_heap() -> u64 = "GetProcessHeap"
+    @target(os = "windows")
+    fn win_heap_alloc(h: u64, flags: u32, size: u64) -> u64 = "HeapAlloc"
+    @target(os = "windows")
+    fn win_heap_free(h: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+}
+
+pub fn test_heap_alloc(size: u64) -> u64 needs { InteropTestHeap } {
+    if std.os.target() is .Windows {
+        InteropTestHeap.win_heap_alloc(InteropTestHeap.win_get_process_heap(), 8u32, size)
+    } else if std.os.target() is .Linux {
+        InteropTestHeap.linux_malloc(size)
+    } else {
+        InteropTestHeap.posix_malloc(size)
+    }
+}
+
+pub fn test_heap_free(ptr: u64) needs { InteropTestHeap } {
+    if ptr == 0u64 {
+        return
+    }
+    if std.os.target() is .Windows {
+        let _ = InteropTestHeap.win_heap_free(InteropTestHeap.win_get_process_heap(), 0u32, ptr)
+    } else if std.os.target() is .Linux {
+        InteropTestHeap.linux_free(ptr)
+    } else {
+        InteropTestHeap.posix_free(ptr)
+    }
+}
+
+@c_fn("bt_fake_qi")
+fn bt_fake_qi(this: u64, riid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let _ = riid
+        let accept = std.ffi.Ptr.from_raw<u32>(this + 24u64).read()
+        if accept == 0u32 {
+            std.ffi.MutPtr.from_raw<u64>(out).write(0u64)
+            return HRESULT_E_NOINTERFACE.to_i32()
+        }
+        let target = std.ffi.Ptr.from_raw<u64>(this + 32u64).read()
+        let t = if target == 0u64 { this } else { target }
+        let refs = std.ffi.MutPtr.from_raw<i32>(t + 8u64)
+        refs.write(refs.read() + 1i32)
+        let adds = std.ffi.MutPtr.from_raw<u32>(t + 20u64)
+        adds.write(adds.read() + 1u32)
+        std.ffi.MutPtr.from_raw<u64>(out).write(t)
+        0i32
+    }
+}
+
+@c_fn("bt_fake_addref")
+fn bt_fake_addref(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        let refs = std.ffi.MutPtr.from_raw<i32>(this + 8u64)
+        let n = refs.read() + 1i32
+        refs.write(n)
+        let adds = std.ffi.MutPtr.from_raw<u32>(this + 20u64)
+        adds.write(adds.read() + 1u32)
+        n.to_u32()
+    }
+}
+
+@c_fn("bt_fake_release")
+fn bt_fake_release(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        let rel = std.ffi.MutPtr.from_raw<u32>(this + 16u64)
+        rel.write(rel.read() + 1u32)
+        let refs = std.ffi.MutPtr.from_raw<i32>(this + 8u64)
+        let n = refs.read() - 1i32
+        refs.write(n)
+        n.to_u32()
+    }
+}
+
+fn bt_fake_fail(this: u64) -> i32 needs { std.Unsafe } {
+    provide { std.Unsafe } {
+        std.ffi.Ptr.from_raw<i32>(this + 52u64).read()
+    }
+}
+
+@c_fn("bt_fake_out_ptr")
+fn bt_fake_out_ptr(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let v = std.ffi.Ptr.from_raw<u64>(this + 40u64).read()
+        std.ffi.MutPtr.from_raw<u64>(out).write(v)
+        0i32
+    }
+}
+
+@c_fn("bt_fake_arg_out_ptr")
+fn bt_fake_arg_out_ptr(this: u64, arg: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let v = std.ffi.Ptr.from_raw<u64>(this + 40u64).read()
+        std.ffi.MutPtr.from_raw<u64>(out).write(v + arg)
+        0i32
+    }
+}
+
+@c_fn("bt_fake_out_u32")
+fn bt_fake_out_u32(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let v = std.ffi.Ptr.from_raw<u32>(this + 48u64).read()
+        std.ffi.MutPtr.from_raw<u32>(out).write(v)
+        0i32
+    }
+}
+
+@c_fn("bt_fake_arg_out_u32")
+fn bt_fake_arg_out_u32(this: u64, arg: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let v = std.ffi.Ptr.from_raw<u32>(this + 48u64).read()
+        std.ffi.MutPtr.from_raw<u32>(out).write(v + arg.to_u32())
+        0i32
+    }
+}
+
+@c_fn("bt_fake_cancel")
+fn bt_fake_cancel(this: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let c = std.ffi.MutPtr.from_raw<u32>(this + 56u64)
+        c.write(c.read() + 1u32)
+        0i32
+    }
+}
+
+@c_fn("bt_fake_close")
+fn bt_fake_close(this: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let c = std.ffi.MutPtr.from_raw<u32>(this + 60u64)
+        c.write(c.read() + 1u32)
+        0i32
+    }
+}
+
+@c_fn("bt_fake_put")
+fn bt_fake_put(this: u64, arg: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        std.ffi.MutPtr.from_raw<u64>(this + 64u64).write(arg)
+        0i32
+    }
+}
+
+
+@c_fn("bt_fake_create_out")
+fn bt_fake_create_out(this: u64, arg: u64, out: u64) -> i32 {
+    let _ = arg
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let v = std.ffi.Ptr.from_raw<u64>(this + 40u64).read()
+        std.ffi.MutPtr.from_raw<u64>(out).write(v)
+        0i32
+    }
+}
+
+
+@c_fn("bt_fake_status")
+fn bt_fake_status(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let v = std.ffi.Ptr.from_raw<u32>(this + 80u64).read()
+        std.ffi.MutPtr.from_raw<u32>(out).write(v)
+        0i32
+    }
+}
+
+@c_fn("bt_fake_error_code")
+fn bt_fake_error_code(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let fail = bt_fake_fail(this)
+        if fail != 0i32 {
+            return fail
+        }
+        let v = std.ffi.Ptr.from_raw<u32>(this + 84u64).read()
+        std.ffi.MutPtr.from_raw<u32>(out).write(v)
+        0i32
+    }
+}
+
+shareable extern service FakeSyms {
+    @c_symbol("bt_fake_qi")
+    fn qi() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bt_fake_addref")
+    fn addref() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bt_fake_release")
+    fn release() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("bt_fake_out_ptr")
+    fn out_ptr() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bt_fake_arg_out_ptr")
+    fn arg_out_ptr() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bt_fake_out_u32")
+    fn out_u32() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bt_fake_arg_out_u32")
+    fn arg_out_u32() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bt_fake_cancel")
+    fn cancel() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bt_fake_close")
+    fn close() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("bt_fake_put")
+    fn put() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bt_fake_create_out")
+    fn create_out() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("bt_fake_status")
+    fn status() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("bt_fake_error_code")
+    fn error_code() -> std.ffi.CFn<fn(u64, u64) -> i32>
+}
+
+pub fn fake_object_alloc() -> u64 needs { InteropTestHeap, FakeSyms, std.Unsafe } {
+    let obj = test_heap_alloc(128u64)
+    let vt = test_heap_alloc(128u64)
+    let mut_o = std.ffi.MutPtr.from_raw<u64>(obj)
+    let mut_v = std.ffi.MutPtr.from_raw<u64>(vt)
+    for i in 0..16u64 {
+        mut_o.write_at(i, 0u64)
+        mut_v.write_at(i, 0u64)
+    }
+    mut_v.write_at(0u64, std.ffi.CFn.raw(FakeSyms.qi()))
+    mut_v.write_at(1u64, std.ffi.CFn.raw(FakeSyms.addref()))
+    mut_v.write_at(2u64, std.ffi.CFn.raw(FakeSyms.release()))
+    mut_v.write_at(3u64, std.ffi.CFn.raw(FakeSyms.out_ptr()))
+    mut_v.write_at(4u64, std.ffi.CFn.raw(FakeSyms.arg_out_ptr()))
+    mut_v.write_at(5u64, std.ffi.CFn.raw(FakeSyms.out_u32()))
+    mut_v.write_at(6u64, std.ffi.CFn.raw(FakeSyms.arg_out_u32()))
+    mut_v.write_at(7u64, std.ffi.CFn.raw(FakeSyms.cancel()))
+    mut_v.write_at(8u64, std.ffi.CFn.raw(FakeSyms.close()))
+    mut_v.write_at(9u64, std.ffi.CFn.raw(FakeSyms.put()))
+    mut_v.write_at(10u64, std.ffi.CFn.raw(FakeSyms.create_out()))
+    mut_o.write(vt)
+    std.ffi.MutPtr.from_raw<i32>(obj + 8u64).write(1i32)
+    obj
+}
+
+pub fn fake_object_free(obj: u64) needs { InteropTestHeap, std.Unsafe } {
+    if obj == 0u64 {
+        return
+    }
+    let vt = std.ffi.Ptr.from_raw<u64>(obj).read()
+    test_heap_free(vt)
+    test_heap_free(obj)
+}
+
+pub fn fake_object_set_slot(obj: u64, slot: u64, fp: u64) needs { std.Unsafe } {
+    let vt = std.ffi.Ptr.from_raw<u64>(obj).read()
+    std.ffi.MutPtr.from_raw<u64>(vt).write_at(slot, fp)
+}
+
+pub fn fake_object_refs(obj: u64) -> i32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(obj + 8u64).read()
+}
+
+pub fn fake_object_release_calls(obj: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(obj + 16u64).read()
+}
+
+pub fn fake_object_addref_calls(obj: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(obj + 20u64).read()
+}
+
+pub fn fake_object_set_qi_accept(obj: u64, accept: bool) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(obj + 24u64).write(if accept { 1u32 } else { 0u32 })
+}
+
+pub fn fake_object_set_qi_target(obj: u64, target: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(obj + 32u64).write(target)
+}
+
+pub fn fake_object_set_out_ptr(obj: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(obj + 40u64).write(value)
+}
+
+pub fn fake_object_set_out_u32(obj: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(obj + 48u64).write(value)
+}
+
+pub fn fake_object_set_fail(obj: u64, hr: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(obj + 52u64).write(hr)
+}
+
+pub fn fake_object_cancel_calls(obj: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(obj + 56u64).read()
+}
+
+pub fn fake_object_close_calls(obj: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(obj + 60u64).read()
+}
+
+pub fn fake_object_put_arg(obj: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(obj + 64u64).read()
+}
+
+pub fn fake_object_set_status(obj: u64, status: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(obj + 80u64).write(status)
+}
+
+pub fn fake_object_set_error_code(obj: u64, code: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(obj + 84u64).write(code)
+}
