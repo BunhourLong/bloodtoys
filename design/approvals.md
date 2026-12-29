@@ -62,3 +62,29 @@ No UI code is written for a screen until it has a row here with **approved**.
 | Screen tools — Screen recorder · Live overlay | [screen-recorder.html?screen=live](prototypes/screen-recorder.html?screen=live) | 54 | waiting | 2026-12-29 | — |
 | Clipboard — Paste as menu with preview | [screen-paste.html?screen=pasteas](prototypes/screen-paste.html?screen=pasteas) | 56 | waiting | 2026-12-29 | — |
 | Clipboard — AI paste | [screen-paste.html?screen=ai](prototypes/screen-paste.html?screen=ai) | 57 | waiting | 2026-12-29 | — |
+| Files — Bulk rename A · Workbench | [files-rename-a.html?screen=rename](prototypes/files-rename-a.html?screen=rename) | 61 | waiting | 2026-12-29 | — |
+| Files — Bulk rename B · Review sheet | [files-rename-b.html?screen=rename](prototypes/files-rename-b.html?screen=rename) | 61 | waiting | 2026-12-29 | — |
+| System — System editors A · Workbench (Hosts, Environment, Registry) | [system-editors-a.html?screen=editors](prototypes/system-editors-a.html?screen=editors) | 66, 67, 68 | waiting | 2026-12-29 | — |
+| System — System editors B · Live diff (Hosts, Environment, Registry) | [system-editors-b.html?screen=editors](prototypes/system-editors-b.html?screen=editors) | 66, 67, 68 | waiting | 2026-12-29 | — |
+| Files — Peek · Preview window | [files-peek.html?screen=peek](prototypes/files-peek.html?screen=peek) | 59, 60 | waiting | 2026-12-29 | — |
+| Files — Image resize & convert | [files-image.html?screen=image](prototypes/files-image.html?screen=image) | 62 | waiting | 2026-12-29 | — |
+| Files — Who is using this file | [files-locksmith.html?screen=locksmith](prototypes/files-locksmith.html?screen=locksmith) | 63 | waiting | 2026-12-29 | — |
+| Files — New from template | [files-new.html?screen=new](prototypes/files-new.html?screen=new) | 64 | waiting | 2026-12-29 | — |
+| Files — Folder size map | [files-disk.html?screen=sizes](prototypes/files-disk.html?screen=sizes) | 65 | waiting | 2026-12-29 | — |
+| Files — Duplicate files | [files-disk.html?screen=dupes](prototypes/files-disk.html?screen=dupes) | 65 | waiting | 2026-12-29 | — |
+| System — Display & audio flyout · Display | [system-display-audio.html?screen=display](prototypes/system-display-audio.html?screen=display) | 70, 71 | waiting | 2026-12-29 | — |
+| System — Display & audio flyout · Audio | [system-display-audio.html?screen=audio](prototypes/system-display-audio.html?screen=audio) | 70, 71 | waiting | 2026-12-29 | — |
+| System — Keep awake | [system-awake-theme.html?screen=awake](prototypes/system-awake-theme.html?screen=awake) | 69 | waiting | 2026-12-29 | — |
+| System — Theme schedule | [system-awake-theme.html?screen=theme](prototypes/system-awake-theme.html?screen=theme) | 69 | waiting | 2026-12-29 | — |
+| Sharing — Shared PCs · Pairing | [system-shared.html?screen=pairing](prototypes/system-shared.html?screen=pairing) | 73 | waiting | 2026-12-29 | — |
+| Sharing — Shared PCs · Layout of screens | [system-shared.html?screen=layout](prototypes/system-shared.html?screen=layout) | 73, 74 | waiting | 2026-12-29 | — |
+| Sharing — Shared PCs · Connection states | [system-shared.html?screen=connection](prototypes/system-shared.html?screen=connection) | 73, 74 | waiting | 2026-12-29 | — |
+| Launch — Launcher rows · Service, process, registry key, terminal and WinGet | [files-launcher.html?screen=rows](prototypes/files-launcher.html?screen=rows) | 76 | waiting | 2026-12-29 | — |
+| Launch — Launcher rows · perf rows | [files-launcher.html?screen=perf](prototypes/files-launcher.html?screen=perf) | 76, 77 | waiting | 2026-12-29 | — |
+| Shell — Performance dock on each edge | [files-dock.html?screen=dock](prototypes/files-dock.html?screen=dock) | 77 | waiting | 2026-12-29 | — |
+| Shell — Extensions · List | [files-extensions.html?screen=extensions](prototypes/files-extensions.html?screen=extensions) | 78 | waiting | 2026-12-29 | — |
+| Shell — Extensions · Permission question | [files-extensions.html?screen=permission](prototypes/files-extensions.html?screen=permission) | 78 | waiting | 2026-12-29 | — |
+| Shell — Extensions · Extension stopped | [files-extensions.html?screen=stopped](prototypes/files-extensions.html?screen=stopped) | 78 | waiting | 2026-12-29 | — |
+| Shell — Move from PowerToys · Import | [files-backup.html?screen=import](prototypes/files-backup.html?screen=import) | 79 | waiting | 2026-12-29 | — |
+| Shell — Move from PowerToys · Backup | [files-backup.html?screen=backup](prototypes/files-backup.html?screen=backup) | 79 | waiting | 2026-12-29 | — |
+| Shell — Move from PowerToys · Restore | [files-backup.html?screen=restore](prototypes/files-backup.html?screen=restore) | 79 | waiting | 2026-12-29 | — |
