@@ -140,7 +140,7 @@ Checked in headless Chrome from `file://`: the keyboard-only journey passes in a
 
 ---
 
-# Window, mouse and keyboard tools — task 32 (waiting for user approval)
+# Window, mouse and keyboard tools — task 32 (approved 2026-12-29: user said “Approval for all”)
 
 The design gate for the window, mouse and keyboard tools (spec A12/A12a). Nothing under `src/` changed for it. Screens fit the approved **F, combined** shell (`suite-f.html`): tool pages use the 960×660 F window; preview/editor screens put preview left and controls right (1.18fr / 1fr for both zone editors, Add/Edit rule and Snippet editor; 1fr + 304–320px rail for the other preview screens), and list-centric screens (Workspaces, Remaps, Snippets library) use master-detail splits. Overlay scenes and the window switcher/focus scenes are shown in context on a 1040-wide desktop frame, and the shared overlay set from `suite-overlays.html` (toast, label, pill toolbar, selection, countdown, border) is reused with its exact tokens.
 
@@ -201,11 +201,11 @@ Q1 Zone editor direction (A Canvas / B Precision) — the main choice. Q2–Q7 d
 
 ## Limits and status
 
-Sample data only; no screen reader or real Windows tested. The list of Windows-owned chords (`Tab`, `F4`, `S`, `D`) is a hand-written sample — tasks 16/25/45 must verify it against Microsoft documentation and Windows APIs before using it in code. F theme tokens and the approved shared overlay token values are reused unchanged (`--ov-border`, `--ov-plate`, `--ov-scrim`, `--ov-bg`; label colours alias the approved plate/text). Preview-only mock-scene variables local to these prototypes — `--desk-1`, `--desk-2`, `--desk-3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border` — are listed here for approval and are not production F tokens. **Status: waiting for user approval.** Task 32 is `needs user approval` in `PLAN.md`; 24 rows are `waiting` in `design/approvals.md`; the user gets `design/review-windows.html`. No Blood UI code was written.
+Sample data only; no screen reader or real Windows tested. The list of Windows-owned chords (`Tab`, `F4`, `S`, `D`) is a hand-written sample — tasks 16/25/45 must verify it against Microsoft documentation and Windows APIs before using it in code. F theme tokens and the approved shared overlay token values are reused unchanged (`--ov-border`, `--ov-plate`, `--ov-scrim`, `--ov-bg`; label colours alias the approved plate/text). Preview-only mock-scene variables local to these prototypes — `--desk-1`, `--desk-2`, `--desk-3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border` — are listed here for approval and are not production F tokens. **Status: approved 2026-12-29** (user’s exact words: “Approval for all”; recorded in `design/approvals.md`; tokens in `plan/spec.md` Chosen design). Task 32 is `done` in `PLAN.md`; 24 rows are `approved`; review page `design/review-windows.html`; both directions are approved designs (A used by default where one direction is needed until chosen). No Blood UI code was written.
 
 ---
 
-# Screen and clipboard tools — task 48 (waiting for user approval)
+# Screen and clipboard tools — task 48 (approved 2026-12-29: user said “Approval for all”)
 
 The design gate for the colour picker, ruler, text/QR extractor, zoom and draw, break timer, recorder, paste-as and AI paste, plus the Capture and Clipboard flows (spec A12/A12a). Nothing under `src/` changed for it. Every screen fits the approved **F, combined** shell (`suite-f.html`): tool pages are 960 × 660 with preview left (1.18fr) and controls right (1fr), switching to one column at 200% text; overlay scenes sit in 1040 × 680 desktop context; list screens use a master-detail or list + rail split. The approved shared overlay set from `suite-overlays.html` (toast, label, pill toolbar, selection, countdown, border) is reused with its exact token values; no new shell tokens or layouts were introduced.
 
@@ -301,11 +301,11 @@ Q1 Capture flow direction (A Overlay strip / B Workbench). Q2 Clipboard panel di
 
 ## Limits and status
 
-Sample data only; no screen reader or real Windows tested. Tool pages use the 960 × 660 F frame; overlay scenes use 1040-wide desktop context. F theme tokens (`--app-bg`, `--panel`, `--accent`, …) and the approved shared overlay token values (`--ov-bg`, `--ov-border`, `--ov-plate`, `--ov-label-*`, `--ov-scrim`, `--ov-toast-bg`, `--ov-accent*`, `--ov-warn*`) are reused unchanged; the preview-only mock-scene variables from task 32 (`--desk-1/2/3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border`) are reused as-is. **Status: waiting for user approval.** Task 48 is `needs user approval` in `PLAN.md`; 15 rows are `waiting` in `design/approvals.md`; the user gets `design/review-screen.html`. No Blood UI code was written.
+Sample data only; no screen reader or real Windows tested. Tool pages use the 960 × 660 F frame; overlay scenes use 1040-wide desktop context. F theme tokens (`--app-bg`, `--panel`, `--accent`, …) and the approved shared overlay token values (`--ov-bg`, `--ov-border`, `--ov-plate`, `--ov-label-*`, `--ov-scrim`, `--ov-toast-bg`, `--ov-accent*`, `--ov-warn*`) are reused unchanged; the preview-only mock-scene variables from task 32 (`--desk-1/2/3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border`) are reused as-is. **Status: approved 2026-12-29** (user’s exact words: “Approval for all”; recorded in `design/approvals.md`; tokens in `plan/spec.md` Chosen design). Task 48 is `done` in `PLAN.md`; 15 rows are `approved`; review page `design/review-screen.html`; both directions are approved designs (A used by default where one direction is needed until chosen). No Blood UI code was written.
 
 ---
 
-# File, system and sharing tools — task 58 (waiting for user approval)
+# File, system and sharing tools — task 58 (approved 2026-12-29: user said “Approval for all”)
 
 > First-pass record. The **Task 58 change pass** section at the end supersedes where they differ: chosen directions (Q1 A / Q2 B), Q6 base32 6×5 = 150 bits, Q8 hash memory, 110 states / 162 screenshots, the shared keyboard grammar and the updated checks.
 
@@ -452,7 +452,7 @@ Q1 Bulk rename direction (A Workbench / B Review sheet — main choice). Q2 Syst
 
 ## Limits and status
 
-Sample data only; no screen reader or real Windows tested. F theme tokens (`--app-bg`, `--panel`, `--accent`, …) and the approved overlay tokens (`--ov-bg`, `--ov-border`, `--ov-plate`, `--ov-label-*`, `--ov-scrim`, `--ov-toast-bg`, `--ov-accent*`, `--ov-warn*`) are reused unchanged; preview-only mock-scene variables from task 32 (`--desk-1/2/3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border`) are reused as-is. Sample interface content (SVG photo/PDF page/logo, Explorer windows, UAC dialog, launcher rows, desktop wallpaper) is local mock content, not production tokens. **Status: waiting for user approval.** Task 58 is `needs user approval` in `PLAN.md`; 26 rows are `waiting` in `design/approvals.md`; the user gets `design/review-files.html`. No Blood UI code was written.
+Sample data only; no screen reader or real Windows tested. F theme tokens (`--app-bg`, `--panel`, `--accent`, …) and the approved overlay tokens (`--ov-bg`, `--ov-border`, `--ov-plate`, `--ov-label-*`, `--ov-scrim`, `--ov-toast-bg`, `--ov-accent*`, `--ov-warn*`) are reused unchanged; preview-only mock-scene variables from task 32 (`--desk-1/2/3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border`) are reused as-is. Sample interface content (SVG photo/PDF page/logo, Explorer windows, UAC dialog, launcher rows, desktop wallpaper) is local mock content, not production tokens. **Status: approved 2026-12-29** (user’s exact words: “Approval for all”; recorded in `design/approvals.md`; tokens in `plan/spec.md` Chosen design). Task 58 is `done` in `PLAN.md`; all 26 rows are `approved`; review page `design/review-files.html`. No Blood UI code was written.
 
 ---
 
@@ -549,4 +549,4 @@ One fresh reviewer (subagent, fresh context, same model/variant) confirmed 16 de
 
 ## Status
 
-**needs user approval** (change pass complete, awaiting final approval) — approvals rows in `design/approvals.md` stay `waiting`; PLAN row 58 remains `needs user approval`; no Blood UI code was written. Local commit(s) only, nothing pushed, nothing from `plan/` staged.
+**approved 2026-12-29** — user’s exact words: “Approval for all”. All 65 rows in `design/approvals.md` (tasks 32, 48, 58) are `approved`; PLAN rows 32, 48 and 58 are `done`; tokens recorded in `plan/spec.md` Chosen design. No Blood UI code was written. Local commit(s) only, nothing pushed, nothing from `plan/` staged.
