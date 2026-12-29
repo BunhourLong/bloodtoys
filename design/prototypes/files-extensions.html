@@ -420,6 +420,20 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
 
 .toast{pointer-events:none}
+
+/* ===== Shared dual-audience keyboard layer: hidden-until-used command/filter bar ===== */
+.bt-quick{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:75;display:flex;align-items:center;gap:7px;width:min(550px,calc(100% - 22px));padding:5px 10px;border-radius:8px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 14px 34px rgba(0,0,0,.5),inset 0 0 0 1px var(--window-highlight);color:var(--text);font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(11.5px*var(--ts));line-height:1.3}
+.bt-quick[hidden]{display:none}
+.bt-quick .bt-prefix{font-weight:700;color:var(--warning);flex:none}
+.bt-quick.bt-filter .bt-prefix{color:var(--accent)}
+.bt-quick .bt-input{flex:1;min-width:0;background:none;border:0;outline:0!important;color:var(--text);font:inherit;height:calc(22px*var(--ts));padding:0}
+.bt-quick .bt-input::placeholder{color:var(--text-muted)}
+.bt-quick .bt-hint{font-size:calc(9.5px*var(--ts));color:var(--text-3);white-space:nowrap;flex:none}
+.bt-quick .bt-mode{flex:none;font-size:calc(9px*var(--ts));font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);border:1px solid var(--border);border-radius:4px;padding:2px 5px}
+.bt-toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);z-index:80;max-width:min(480px,calc(100% - 28px));padding:7px 11px;border-radius:6px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 10px 28px rgba(0,0,0,.45);color:var(--text);font-size:calc(11.5px*var(--ts));line-height:1.4;pointer-events:none;text-align:center}
+.bt-toast[hidden]{display:none}
+.bt-cli{font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(9.5px*var(--ts))}
+.app[data-theme="hc"] .bt-quick,.app[data-theme="hc"] .bt-toast{border-width:2px}
 /* ===== Extensions ===== */
 .ex-list{flex:1;min-height:0;overflow:auto;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
 .ex-row{display:flex;align-items:center;gap:9px;padding:8px 9px;border:1px solid var(--border);border-radius:7px;background:var(--card)}
@@ -669,7 +683,7 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
 
 /* Keep keyboard focus on the same control when a prototype re-renders its app. */
 (function focusKeeper(){
-  let fkey = null;
+  let fkey = null; let fsel = null;
   function keyOf(el){
     if (!el || !el.getAttribute) return null;
     if (el.id) return '#' + el.id;
@@ -688,17 +702,293 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
   }
   document.addEventListener('focusin', e => {
     const el = e.target;
-    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; }
+    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; if (el.tagName === 'INPUT' && el.type === 'text' && el.selectionStart != null) fsel = [el.selectionStart, el.selectionEnd]; }
   });
   const app = document.getElementById('app');
   if (!app) return;
+  window.btClearFocusKeeper = () => { fkey = null; fsel = null; };
   new MutationObserver(() => {
     if (!fkey) return;
     const ae = document.activeElement;
     if (ae && ae !== document.body && ae.isConnected && ae.closest && ae.closest('#app')) return;
     let el = null;
     try { el = app.querySelector(fkey); } catch (e) { el = null; }
-    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (k && document.activeElement !== el) fkey = k; }
+    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (el.tagName === 'INPUT' && el.type === 'text' && fsel) { try { el.setSelectionRange(fsel[0], fsel[1]); } catch (err) {} } if (k && document.activeElement !== el) fkey = k; }
+  }).observe(app, { childList: true, subtree: true });
+})();
+
+/* ===== Shared dual-audience keyboard grammar across all Task 58 prototypes =====
+   Ctrl+J/K and j/k move selection, / opens Filter/Search, : opens a hidden-until-used
+   command bar, Enter runs the primary action, Ctrl+Enter writes/commits, Esc steps back.
+   Single-key shortcuts never fire while any text input/textarea/select has focus. */
+(function btSharedLayer(){
+  if (window.BT) return;
+  const app = document.getElementById('app');
+  if (!app) return;
+  const st = { mode: null, query: '', caret: null, filterActive: false, node: null, input: null, prefix: null, hint: null, modeEl: null, toastEl: null, toastTimer: null, lastFocus: null, hidden: new WeakMap(), busy: false };
+  const ITEM_SEL = '.sy-entry,.sy-pathrow,.dk-row,.dk-group,.ln-r,.sh-pcrow,.sh-node,.ex-row,.bk-row,.nt-row,.nt-menu .mrow,.pk-frow,.lk-holder,.dc-irow,.sy-regtbl tbody tr,.rnb-tbl tbody tr,.rn-tbl tbody tr,.tbl tbody tr,[data-bt-item]';
+
+  function buildNode(){
+    if (st.node) return;
+    const n = document.createElement('div');
+    n.id = 'btQuick'; n.className = 'bt-quick'; n.hidden = true; n.setAttribute('role', 'dialog');
+    n.innerHTML = '<span class="bt-mode" id="btMode">CMD</span><span class="bt-prefix" id="btPrefix">:</span><input class="bt-input" id="btInput" autocomplete="off" spellcheck="false" aria-label="Command"><span class="bt-hint" id="btHint">Enter run · Esc cancel</span>';
+    st.node = n; st.input = n.querySelector('#btInput'); st.prefix = n.querySelector('#btPrefix'); st.hint = n.querySelector('#btHint'); st.modeEl = n.querySelector('#btMode');
+    st.input.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); return; }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const v = st.input.value;
+        if (st.mode === 'filter') {
+          // Enter applies/closes the filter only; it never fires a destructive or network primary action.
+          st.query = v; st.filterActive = v.trim().length > 0;
+          if (typeof window.BT_FILTER !== 'function') applyGenericFilter(v);
+          close(true);
+        } else {
+          close(true);
+          runCommand(v);
+        }
+        return;
+      }
+    });
+    st.input.addEventListener('input', () => {
+      if (st.mode === 'filter') {
+        st.query = st.input.value;
+        try { st.caret = [st.input.selectionStart, st.input.selectionEnd]; } catch (err) { st.caret = null; }
+        st.filterActive = st.query.trim().length > 0;
+        applyFilter(st.query);
+      }
+    });
+  }
+  function ensureToast(){
+    if (st.toastEl) return;
+    const t = document.createElement('div'); t.className = 'bt-toast'; t.hidden = true; t.setAttribute('role', 'status'); st.toastEl = t;
+  }
+  function hint(msg){
+    ensureToast();
+    st.toastEl.textContent = msg;
+    if (st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    st.toastEl.hidden = false;
+    if (st.toastTimer) clearTimeout(st.toastTimer);
+    st.toastTimer = setTimeout(() => { if (st.toastEl) st.toastEl.hidden = true; }, 2400);
+  }
+  function attachOverlay(){
+    if (!st.node || !st.mode) return;
+    if (st.node.parentElement !== app) {
+      app.appendChild(st.node);
+      const c = st.caret;
+      try { st.input.focus(); if (st.mode === 'filter') { const p = c ? Math.min(c[0], st.input.value.length) : st.input.value.length; st.input.setSelectionRange(p, c ? Math.min(c[1], st.input.value.length) : p); } else st.input.setSelectionRange(st.input.value.length, st.input.value.length); } catch (err) {}
+    }
+  }
+  function open(mode, initial){
+    buildNode();
+    st.mode = mode;
+    const init = initial || '';
+    if (mode === 'filter') { st.query = init; st.caret = [init.length, init.length]; }
+    st.node.classList.toggle('bt-filter', mode === 'filter');
+    st.prefix.textContent = mode === 'filter' ? '/' : ':';
+    st.modeEl.textContent = mode === 'filter' ? 'FILTER' : 'CMD';
+    st.hint.textContent = mode === 'filter' ? 'Enter apply · Esc clear' : 'Enter run · Esc cancel';
+    st.input.placeholder = mode === 'filter' ? 'Filter or search… (Esc clears)' : 'w write · u undo · p problems · a all · r raw/regex · :hosts :env :reg :rename';
+    st.input.setAttribute('aria-label', mode === 'filter' ? 'Filter or search' : 'Command');
+    st.input.value = init;
+    st.node.hidden = false;
+    st.lastFocus = document.activeElement === document.body ? null : document.activeElement;
+    app.appendChild(st.node);
+    try { st.input.focus(); st.input.setSelectionRange(init.length, init.length); } catch (err) {}
+  }
+  function close(keepFilter){
+    if (st.mode === 'filter' && !keepFilter && st.query.trim()) st.filterActive = false;
+    st.mode = null;
+    if (st.node) st.node.hidden = true;
+    if (st.input && document.activeElement === st.input) { try { st.input.blur(); } catch (err) {} }
+  }
+  function applyGenericFilter(q){
+    const query = String(q || '').trim().toLowerCase();
+    app.querySelectorAll(ITEM_SEL).forEach(el => {
+      if (el.closest('#btQuick')) return;
+      if (!query) { const prev = st.hidden.get(el); if (prev !== undefined) { el.style.display = prev; st.hidden.delete(el); } return; }
+      const match = (el.innerText || '').toLowerCase().includes(query);
+      if (!st.hidden.has(el)) st.hidden.set(el, el.style.display || '');
+      el.style.display = match ? (st.hidden.get(el) || '') : 'none';
+    });
+  }
+  function applyFilter(q){
+    if (typeof window.BT_FILTER === 'function') { window.BT_FILTER(q); return; }
+    applyGenericFilter(q);
+  }
+  function dispatchSynthetic(key, extra){
+    const ev = new KeyboardEvent('keydown', Object.assign({ key, bubbles: true, cancelable: true }, extra || {}));
+    document.body.dispatchEvent(ev);
+    return ev;
+  }
+  function snapshot(){
+    return (app.innerHTML || '').length + ':' + (app.innerHTML || '').slice(0, 4000) + '|' + (document.activeElement ? document.activeElement.id + ':' + document.activeElement.className : '');
+  }
+  function focusables(){
+    return [...app.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')].filter(e => !e.disabled && e.offsetParent !== null && !e.closest('#btQuick') && e.type !== 'hidden');
+  }
+  function moveFocus(dir){
+    const list = focusables(); if (!list.length) return false;
+    const cur = document.activeElement; let i = list.indexOf(cur);
+    if (i < 0) i = dir > 0 ? -1 : list.length;
+    const next = list[(i + dir + list.length) % list.length];
+    if (next) { next.focus(); return true; }
+    return false;
+  }
+  function navigate(dir, ctrl){
+    const before = snapshot();
+    const hook = window.BT_KEYS && window.BT_KEYS[dir > 0 ? 'down' : 'up'];
+    let handled = false;
+    if (typeof hook === 'function') handled = hook(dir) !== false;
+    if (!handled) {
+      const ev = dispatchSynthetic(dir > 0 ? 'ArrowDown' : 'ArrowUp');
+      handled = ev.defaultPrevented || snapshot() !== before;
+    }
+    if (!handled && ctrl && !st.mode) moveFocus(dir);
+  }
+  function openSearch(){
+    if (typeof window.BT_SEARCH === 'function' && window.BT_SEARCH() !== false) return;
+    const own = [...app.querySelectorAll('[data-bt-search], input[type="search"], input.bt-filter')].find(e => e.offsetParent !== null && !e.closest('#btQuick'));
+    if (own) { own.focus(); if (own.select) own.select(); return; }
+    open('filter');
+  }
+  function runPrimary(){
+    if (typeof window.BT_PRIMARY === 'function' && window.BT_PRIMARY() !== false) return true;
+    const pri = [...app.querySelectorAll('.btn.pri, [data-bt-primary]')].find(b => !b.disabled && b.offsetParent !== null);
+    if (pri && pri.tagName === 'BUTTON') { pri.click(); return true; }
+    if (pri && typeof pri.click === 'function') { pri.click(); return true; }
+    return false;
+  }
+  function runCommit(){
+    if (typeof window.BT_COMMIT === 'function') { window.BT_COMMIT(); return; }
+    const before = snapshot();
+    const ev = dispatchSynthetic('Enter');
+    if (ev.defaultPrevented || snapshot() !== before) return;
+    runPrimary();
+  }
+  function runCommand(raw){
+    const c = String(raw || '').trim(); if (!c) return;
+    if (typeof window.BT_CMD === 'function' && window.BT_CMD(c) === true) return;
+    const lower = c.toLowerCase();
+    if (lower === 'cli') {
+      const b = app.querySelector('[data-bt-cli]');
+      if (b) { b.click(); return; }
+      hint('No CLI equivalent on this screen'); return;
+    }
+    if (lower === 'w' || lower === 'write') { runCommit(); return; }
+    if (lower === 'u' || lower === 'undo' || lower === 'restore') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /undo|restore/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('Nothing to undo or restore here'); return;
+    }
+    if (lower === 'p' || lower === 'problems') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /problem/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('No problems view on this screen'); return;
+    }
+    if (lower === 'a' || lower === 'all') {
+      st.query = ''; st.caret = null; st.filterActive = false;
+      if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (err) {} }
+      else applyGenericFilter('');
+      if (typeof window.BT_ALL === 'function' && window.BT_ALL() !== false) return;
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /^all\b/i.test(x.innerText.trim()));
+      if (b) { b.click(); return; }
+      hint('Filter cleared'); return;
+    }
+    if (lower === 'r' || lower === 'raw' || lower === 'regex') {
+      if (typeof window.BT_RAW === 'function' && window.BT_RAW(lower) !== false) return;
+      hint('Raw / regex view is not available on this screen'); return;
+    }
+    if (typeof window.BT_JUMP === 'function' && window.BT_JUMP(lower) === true) return;
+    const JUMPS = {
+      hosts: 'system-editors-b.html?screen=editors&state=hosts-list',
+      env: 'system-editors-b.html?screen=editors&state=env-edit',
+      reg: 'system-editors-b.html?screen=editors&state=registry',
+      rename: 'files-rename-a.html?screen=rename&state=preview',
+      peek: 'files-peek.html?screen=peek&state=picture',
+      resize: 'files-image.html?screen=image&state=resize',
+      locksmith: 'files-locksmith.html?screen=locksmith&state=locked',
+      foldermap: 'files-disk.html?screen=sizes&state=done',
+      extensions: 'files-extensions.html?screen=extensions&state=list',
+      backup: 'files-backup.html?screen=import&state=overview',
+      pair: 'system-shared.html?screen=pairing&state=show-code',
+      layout: 'system-shared.html?screen=layout&state=two',
+      connect: 'system-shared.html?screen=connection&state=connected',
+      awake: 'system-awake-theme.html?screen=awake&state=until',
+      theme: 'system-awake-theme.html?screen=theme&state=hours',
+      display: 'system-display-audio.html?screen=display&state=display',
+      audio: 'system-display-audio.html?screen=audio&state=audio'
+    };
+    if (JUMPS[lower]) { try { window.location.href = JUMPS[lower]; } catch (err) { hint('Jump :' + lower + ' failed'); } return; }
+    if (lower === 'q' || lower === 'close') { hint('Command bar closed'); return; }
+    hint('Unknown command :' + c + ' — try w u p a r, or :hosts :env :reg :rename');
+  }
+  function setFiltering(active){ st.filterActive = !!active; }
+  function clearFilter(){ st.query = ''; st.filterActive = false; if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (e) {} } else applyGenericFilter(''); }
+
+  window.BT = { open, openCmd: () => open('cmd'), openFilter: () => open('filter'), close: () => close(true), hint, clearFilter, isOpen: () => !!st.mode, runPrimary, runCommit, runCommand };
+
+  document.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key;
+    const lower = typeof key === 'string' ? key.toLowerCase() : '';
+    // Ctrl+J/K and Ctrl+Enter work even while the overlay filter or any other input is focused.
+    if (mod && !e.altKey && !e.shiftKey && (lower === 'j' || lower === 'k')) { e.preventDefault(); e.stopImmediatePropagation(); navigate(lower === 'j' ? 1 : -1, true); return; }
+    if (mod && key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); runCommit(); return; }
+    if (st.mode) return; // overlay input handles its own keys (typing j/k/a/:/ etc. stays normal text)
+    if (editable) return;
+    if (!mod && !e.altKey && !e.shiftKey && (key === 'j' || key === 'k')) {
+      if (app.querySelector('.backdrop')) return;
+      e.preventDefault(); e.stopImmediatePropagation(); navigate(key === 'j' ? 1 : -1, false); return;
+    }
+    if (!mod && key === '/') { e.preventDefault(); e.stopImmediatePropagation(); openSearch(); return; }
+    if (!mod && key === ':') { e.preventDefault(); e.stopImmediatePropagation(); open('cmd'); return; }
+  }, true);
+
+  // Window-level fallback after prototype handlers: Enter runs the primary action, Space toggles, Esc steps back.
+  window.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    if (st.mode) {
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); }
+      return;
+    }
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable)) return;
+    if (t && t.closest && t.closest('button,a,[role="button"],[role="switch"],label,[role="option"]')) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'Enter' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_PRIMARY === 'function') { if (window.BT_PRIMARY() !== false) e.preventDefault(); }
+      else if (runPrimary()) e.preventDefault();
+      return;
+    }
+    if (e.key === ' ' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_SPACE === 'function') { e.preventDefault(); window.BT_SPACE(); return; }
+      const before = snapshot(); const ev = dispatchSynthetic(' ');
+      if (ev.defaultPrevented || snapshot() !== before) e.preventDefault();
+      return;
+    }
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      e.preventDefault();
+      if (typeof window.BT_BACK === 'function') { if (window.BT_BACK() !== false) return; }
+      hint('Esc · nothing open to step back from here');
+    }
+  });
+
+  // Re-attach the transient overlay/toast and keep generic DOM filter applied after a prototype re-render.
+  new MutationObserver(() => {
+    if (st.mode) {
+      attachOverlay();
+      if (st.mode === 'filter' && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
+    }
+    if (st.toastEl && !st.toastEl.hidden && st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    if (st.filterActive && !st.mode && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
   }).observe(app, { childList: true, subtree: true });
 })();
 
@@ -729,46 +1019,55 @@ const EXTS = [
   { id: 'pomodoro', name: 'Pomodoro', ver: 'v0.9', icon: 'timer', cls: 'p', state: 'on', sub: 'Focus timer rows in the launcher and a toast when a block ends.', perms: ['Read the clipboard', 'Own storage 1 MB', 'Toast', 'Timers while visible'] },
   { id: 'stamp', name: 'Timestamp', ver: 'v1.0', icon: 'clock', cls: 'o', state: 'off', sub: 'Puts an ISO timestamp at the cursor in any app through insert text.', perms: ['Insert text'] }
 ];
-const S = { screen: 'extensions', state: 'list', sel: 0, toast: '', on: true, tries: 0 };
+const S = { screen: 'extensions', state: 'list', sel: 0, query: '', toast: '', on: true, tries: 0 };
 window.onShellState = function (screen, state) {
-  S.screen = screen; S.state = state; S.toast = ''; S.sel = 0; S.on = !(screen === 'extensions' && state === 'review') && screen !== 'stopped';
+  S.screen = screen; S.state = state; S.toast = ''; S.sel = 0; S.query = ''; S.on = !(screen === 'extensions' && state === 'review') && screen !== 'stopped';
   if (screen === 'extensions' && state === 'review') { S.sel = 2; }
 };
+function extVisible() { const q = S.query.trim().toLowerCase(); return EXTS.map((e, i) => ({ e, i })).filter(({ e }) => !q || (e.name + ' ' + e.ver + ' ' + e.sub + ' ' + e.perms.join(' ')).toLowerCase().includes(q)); }
 function extListLeft() {
-  return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">%APPDATA%\\BloodToys\\extensions</span><span class="small muted">${EXTS.length} folders</span><span class="spacer"></span><button type="button" class="btn sm" data-act="open-folder">${ic('folder-open','sm')} Open folder</button></div>
-    <div class="ex-list">${EXTS.map((e, i) => {
+  const vis = extVisible();
+  return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">%APPDATA%\\BloodToys\\extensions</span><span class="small muted">${S.query ? vis.length + ' of ' + EXTS.length + ' folders' : EXTS.length + ' folders'}</span><span class="spacer"></span><button type="button" class="btn sm" data-act="open-folder">${ic('folder-open','sm')} Open folder</button></div>
+    <div class="ex-list">${vis.map(({ e, i }) => {
       const changed = S.state === 'review' && e.id === 'pomodoro';
       const on = changed ? false : e.state === 'on';
       return `<div class="ex-row${i === S.sel ? ' sel' : ''}${changed ? ' changed' : ''}" data-ext="${i}">
         <span class="ex-icon ${e.cls}">${ic(e.icon)}</span>
-        <div class="grow" style="min-width:0"><div class="ex-nm">${esc(e.name)} <span class="ex-ver">${esc(e.ver)}</span>${changed ? `<span class="badge warn">${ic('alert','sm')} main.lua changed</span>` : ''}</div>
-        <div class="ex-sub">${changed ? 'main.lua changed on disk at 14:28 · BloodToys switched it off until you review it again.' : esc(e.sub)}</div>
+        <div class="grow" style="min-width:0"><div class="ex-nm">${esc(e.name)} <span class="ex-ver">${esc(e.ver)}</span>${changed ? `<span class="badge warn">${ic('alert','sm')} hash changed</span>` : ''}</div>
+        <div class="ex-sub">${changed ? 'main.lua changed on disk at 14:28 · file hash differs from the approved version · switched off until you review it again.' : esc(e.sub)}</div>
         <div class="ex-perms">${e.perms.length ? e.perms.map(p => `<span class="ex-perm${/Network|clipboard|Start/.test(p) ? ' warn' : ''}">${esc(p)}</span>`).join('') : '<span class="ex-perm">No permissions</span>'}</div></div>
         <div class="ex-actions">${changed ? `<button type="button" class="btn sm pri" data-act="review-pomodoro">${ic('shield','sm')} Review</button>` : `<span class="badge ${on ? 'ok' : ''}">${on ? 'On' : 'Off'}</span><button type="button" class="sw" role="switch" aria-checked="${on}" aria-label="Turn ${on ? 'off' : 'on'} ${esc(e.name)}" data-act="toggle-ext" data-i="${i}"></button>`}</div>
       </div>`;
-    }).join('')}</div>
-    <div class="sy-note">${ic('info','sm')}<span>New or changed extensions stay off until you review the files and switch them on. A changed file asks again — always. Nothing runs while the launcher is hidden except timers granted while visible.</span></div></div>`;
+    }).join('') || `<div class="sy-note" style="border:0">${ic('search','sm')}<span>No extensions match the filter. Esc clears it.</span></div>`}</div>
+    <div class="sy-note">${ic('info','sm')}<span>New extensions stay off until you review the files and switch them on. “Allow” is remembered and checked against the file hash; only when the hash differs does BloodToys ask again. Nothing runs while the launcher is hidden except timers granted while visible.</span></div></div>`;
 }
+function cliForExt() {
+  if (S.screen === 'permission') return 'bloodtoys extensions allow pomodoro --permissions clipboard,storage,toast,timers';
+  if (S.screen === 'stopped') return 'bloodtoys extensions log pomodoro --tail 3';
+  return 'bloodtoys extensions list --review';
+}
+function copyCli() { const cmd = cliForExt(); try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(cmd).catch(() => {}); } catch (e) {} S.toast = 'Copied CLI: ' + cmd; renderApp(); }
+const CLI_CHIP = `<button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button>`;
 function extRight() {
   const review = S.state === 'review';
   if (review) {
-    return `<div class="tp-rhead"><h2>Pomodoro changed</h2><span class="spacer"></span><span class="badge warn">Switched off</span></div>
+    return `<div class="tp-rhead"><h2>Pomodoro changed</h2><span class="spacer"></span>${CLI_CHIP}<span class="badge warn">Switched off</span></div>
       <div class="tp-rc scroll">
-        <div class="sy-card"><div class="ct warn-ic">${ic('alert','sm')} main.lua changed on disk</div><div class="sy-facts">The file changed at 14:28 (version still says v0.9). BloodToys switched the extension off so the new code cannot run until you read the permission list and allow it again.</div></div>
+        <div class="sy-card"><div class="ct warn-ic">${ic('alert','sm')} main.lua hash changed on disk</div><div class="sy-facts">The file changed at 14:28 and its hash no longer matches the version you allowed (version still says v0.9). BloodToys switched the extension off so the new code cannot run until you review and allow it again.</div></div>
         <div class="sy-card"><div class="ct">${ic('shield','sm')} What Pomodoro asks for</div><div class="sy-checks"><div class="ck warn">${ic('alert-circle','sm')}<span>Read the clipboard</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Own storage 1 MB · Toast · Timers while visible</span></div></div></div>
         <div class="ex-nope">${ic('shield-off','sm')}<div><b>No raw keyboard. No elevation. Ever.</b> Those two are not permissions any extension can request.</div></div>
         <div class="im-actions"><button type="button" class="btn pri" data-act="review-pomodoro">${ic('shield','sm')} Review permissions</button><button type="button" class="btn" data-act="keep-off">Keep off</button></div>
       </div>
-      <div class="tp-hintbar">${caps(['Enter'])}<span>Review</span>${caps(['Esc'])}<span>Keep off</span><span class="spacer"></span><span class="tiny muted">Changed files always ask again</span></div>`;
+      <div class="tp-hintbar">${caps(['Enter'])}<span>Review</span>${caps(['Esc'])}<span>Keep off</span><span class="spacer"></span><span class="tiny muted">Changed file hash asks again</span></div>`;
   }
-  return `<div class="tp-rhead"><h2>Extensions</h2><span class="spacer"></span><span class="badge info">${EXTS.filter(e => e.state === 'on').length} on · ${EXTS.length} installed</span></div>
+  return `<div class="tp-rhead"><h2>Extensions</h2><span class="spacer"></span>${CLI_CHIP}<span class="badge info">${EXTS.filter(e => e.state === 'on').length} on · ${EXTS.length} installed</span></div>
     <div class="tp-rc scroll">
       <div class="sy-card"><div class="ct">${ic('shield','sm')} What an extension can do</div><div class="sy-facts">Blood's Lua 5.1 sandbox with no system access and a step limit, using a random hash key for untrusted data. Everything it can touch is a permission you grant in plain words — read the clipboard, read named folders, start named programs with fixed arguments, network to named hosts by WinHTTP. No permission: the call fails with a clear error.</div></div>
       <div class="sy-card"><div class="ct">${ic('clock','sm')} Limits</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span><b>20 ms</b> per keystroke</span></div><div class="ck ok">${ic('check-circle','sm')}<span><b>2 s</b> per action</span></div><div class="ck ok">${ic('check-circle','sm')}<span><b>32 MB</b> memory</span></div></div><div class="sy-facts">Going over stops the script, shows its name and leaves the launcher smooth. After <b>three failures</b> the extension is switched off until you review it again.</div></div>
       <div class="sy-card"><div class="ct">${ic('folder','sm')} Shape of an extension</div><div class="sy-facts"><span class="mono-sm">extension.toml</span> — name, version, commands, permissions<br><span class="mono-sm">main.lua</span> — the script, run only when a command or prefix runs</div></div>
       <div class="im-actions"><button type="button" class="btn" data-act="import-ext">${ic('download','sm')} Import from folder…</button><button type="button" class="btn" data-act="open-folder">${ic('folder-open','sm')} Open extensions folder</button></div>
     </div>
-    <div class="tp-hintbar">${caps(['Tab'])}<span>Move</span>${caps(['Space'])}<span>Switch on/off</span><span class="spacer"></span><span class="tiny muted">Changed file always asks again</span></div>`;
+    <div class="tp-hintbar">${caps(['↑','↓'])}<span>Move</span>${caps(['Space'])}<span>Switch on/off</span>${caps(['/'])}<span>Filter</span>${caps([':'])}<span>Commands</span><span class="spacer"></span><span class="tiny muted">Allow remembered until a file hash changes</span></div>`;
 }
 function permLeft() {
   if (S.state === 'denied') {
@@ -786,13 +1085,13 @@ function permLeft() {
         <div class="ex-permrow"><span class="pic">${ic('timer')}</span><div><b>Timers while visible</b><span>Runs a 1 s timer only while its row or toast is on screen.</span></div></div>
       </div>
       <div class="ex-nope">${ic('shield-off')}<div><b>No raw keyboard, no elevation, ever.</b> Extensions cannot watch keys or ask for administrator rights; those are not on the list.</div></div>
-      <div class="tiny muted" style="text-align:center">“Allow once” lasts until the panel closes. “Allow” remembers until a file changes.</div>
+      <div class="tiny muted" style="text-align:center">“Allow once” lasts until the panel closes. “Allow” remembers this answer and the file hash; it asks again only when a file changes (hash differs).</div>
     </div>
     <div class="im-left-foot">${caps(['Tab'])}<span>Choose</span>${caps(['Enter'])}<span>Confirm</span><span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span></div></div>`;
 }
 function permRight() {
   if (S.state === 'denied') {
-    return `<div class="tp-rhead"><h2>Denied</h2><span class="spacer"></span><span class="badge">Off</span></div>
+    return `<div class="tp-rhead"><h2>Denied</h2><span class="spacer"></span>${CLI_CHIP}<span class="badge">Off</span></div>
       <div class="tp-rc scroll">
         <div class="sy-card"><div class="ct">${ic('shield','sm')} What Deny does</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>No permission is granted and no function is handed to Lua</span></div><div class="ck ok">${ic('check-circle','sm')}<span>The extension stays switched off</span></div><div class="ck ok">${ic('check-circle','sm')}<span>You can ask again from Extensions whenever you want</span></div></div></div>
         <div class="sy-facts">Other extensions keep working. Unit Converter needs no permissions and is unaffected.</div>
@@ -800,13 +1099,13 @@ function permRight() {
       </div>
       <div class="tp-hintbar">${caps(['Enter'])}<span>Back to extensions</span><span class="spacer"></span><span class="tiny muted">Permission denied</span></div>`;
   }
-  return `<div class="tp-rhead"><h2>Grant access</h2><span class="spacer"></span><span class="badge info">Lua sandbox</span></div>
+  return `<div class="tp-rhead"><h2>Grant access</h2><span class="spacer"></span>${CLI_CHIP}<span class="badge info">Lua sandbox</span></div>
     <div class="tp-rc scroll">
-      <div class="sy-card"><div class="ct">${ic('shield','sm')} What happens with each answer</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span><b>Allow</b> — grants these 4 functions until a file changes; the extension starts</span></div><div class="ck ok">${ic('check-circle','sm')}<span><b>Allow once</b> — until the panel closes; nothing is remembered</span></div><div class="ck warn">${ic('alert-circle','sm')}<span><b>Deny</b> — nothing granted, extension stays off</span></div></div></div>
+      <div class="sy-card"><div class="ct">${ic('shield','sm')} What happens with each answer</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span><b>Allow</b> — grants these 4 functions and remembers the file hash; asks again only when a hash differs</span></div><div class="ck ok">${ic('check-circle','sm')}<span><b>Allow once</b> — until the panel closes; nothing is remembered</span></div><div class="ck warn">${ic('alert-circle','sm')}<span><b>Deny</b> — nothing granted, extension stays off</span></div></div></div>
       <div class="sy-card"><div class="ct">${ic('zap','sm')} Limits that always apply</div><div class="sy-facts">20 ms per keystroke · 2 s per action · 32 MB memory. Going over stops the script, shows its name and leaves the launcher smooth. After three failures it is switched off.</div></div>
       <div class="im-actions"><button type="button" class="btn pri" data-act="allow">${ic('check','sm')} Allow</button><button type="button" class="btn" data-act="allow-once">Allow once</button><button type="button" class="btn danger" data-act="deny">${ic('x','sm')} Deny</button></div>
     </div>
-    <div class="tp-hintbar">${caps(['Enter'])}<span>Allow</span>${caps(['Esc'])}<span>Deny</span><span class="spacer"></span><span class="tiny muted">Asked again if a file changes</span></div>`;
+    <div class="tp-hintbar">${caps(['Enter'])}<span>Allow</span>${caps(['Esc'])}<span>Deny</span><span class="spacer"></span><span class="tiny muted">Remembered until a file hash changes</span></div>`;
 }
 function stoppedLeft() {
   const off = S.state === 'off';
@@ -824,7 +1123,7 @@ function stoppedLeft() {
 }
 function stoppedRight() {
   if (S.state === 'off') {
-    return `<div class="tp-rhead"><h2>Pomodoro switched off</h2><span class="spacer"></span><span class="badge bad">3 failures</span></div>
+    return `<div class="tp-rhead"><h2>Pomodoro switched off</h2><span class="spacer"></span>${CLI_CHIP}<span class="badge bad">3 failures</span></div>
       <div class="tp-rc scroll">
         <div class="sy-card"><div class="ct bad-ic">${ic('alert-circle','sm')} Three failures in a row</div>
           <div class="sy-checks">
@@ -833,12 +1132,12 @@ function stoppedRight() {
             <div class="ck warn">${ic('alert-circle','sm')}<span><b>14:19</b> — asked for more than 32 MB, call refused</span></div>
           </div>
         </div>
-        <div class="sy-card"><div class="ct">${ic('shield','sm')} What being off means</div><div class="sy-facts">The launcher ignores Pomodoro until you review it and switch it on again. Its files are unchanged in %APPDATA%\\BloodToys\\extensions\\pomodoro\\. A changed file will ask for permissions again.</div></div>
+        <div class="sy-card"><div class="ct">${ic('shield','sm')} What being off means</div><div class="sy-facts">The launcher ignores Pomodoro until you review it and switch it on again. Its files are unchanged in %APPDATA%\\BloodToys\\extensions\\pomodoro\\. A changed file hash will ask for permissions again.</div></div>
         <div class="im-actions"><button type="button" class="btn" data-act="show-log">${ic('file','sm')} Show log</button><button type="button" class="btn pri" data-act="enable-again">${ic('shield','sm')} Review &amp; turn on</button></div>
       </div>
       <div class="tp-hintbar">${caps(['Enter'])}<span>Review &amp; turn on</span><span class="spacer"></span><span class="tiny muted">Launcher stays smooth</span></div>`;
   }
-  return `<div class="tp-rhead"><h2>Limit exceeded</h2><span class="spacer"></span><span class="badge warn">Failure 1 of 3</span></div>
+  return `<div class="tp-rhead"><h2>Limit exceeded</h2><span class="spacer"></span>${CLI_CHIP}<span class="badge warn">Failure 1 of 3</span></div>
     <div class="tp-rc scroll">
       <div class="sy-card"><div class="ct warn-ic">${ic('clock','sm')} 20 ms per keystroke</div><div class="sy-facts">Pomodoro took <b>41 ms</b> to answer the query “: pom”. The call was stopped after the 20 ms budget so typing never waits for a script. Its row is replaced by “Pomodoro stopped” and the launcher lets you press Enter on the next row immediately.</div></div>
       <div class="sy-card"><div class="ct">${ic('shield','sm')} Limits</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span><b>20 ms</b> per keystroke</span></div><div class="ck ok">${ic('check-circle','sm')}<span><b>2 s</b> per action</span></div><div class="ck ok">${ic('check-circle','sm')}<span><b>32 MB</b> memory</span></div></div><div class="sy-facts">Going over stops the script, shows its name and leaves the launcher smooth. After three failures the extension is switched off.</div></div>
@@ -859,17 +1158,19 @@ window.renderApp = function () {
   </div>`;
 };
 function go(screen, state) { shell.screen = screen; shell.state = state; updateView(true); }
+function markPomodoro(on) { const p = EXTS.find(x => x.id === 'pomodoro'); if (p) p.state = on ? 'on' : 'off'; }
 document.getElementById('app').addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (b && !b.disabled) {
     const act = b.dataset.act;
+    if (act === 'cli') { copyCli(); return; }
     if (act === 'toggle-ext') { const i = +b.dataset.i; EXTS[i].state = EXTS[i].state === 'on' ? 'off' : 'on'; S.toast = EXTS[i].name + ' is now ' + EXTS[i].state; renderApp(); return; }
     if (act === 'review-pomodoro') { go('permission', 'ask'); return; }
-    if (act === 'keep-off') { go('extensions', 'list'); S.toast = 'Pomodoro stays off'; renderApp(); return; }
+    if (act === 'keep-off') { markPomodoro(false); go('extensions', 'list'); S.toast = 'Pomodoro stays off'; renderApp(); return; }
     if (act === 'open-folder') { S.toast = 'Opened %APPDATA%\\BloodToys\\extensions in Explorer'; renderApp(); return; }
     if (act === 'import-ext') { S.toast = 'Pick an extension folder · it stays off until you review it'; renderApp(); return; }
-    if (act === 'allow' || act === 'allow-once') { go('extensions', 'list'); S.toast = act === 'allow' ? 'Pomodoro allowed · 4 permissions · starts now' : 'Pomodoro allowed for this session only'; renderApp(); return; }
-    if (act === 'deny') { go('permission', 'denied'); return; }
+    if (act === 'allow' || act === 'allow-once') { markPomodoro(true); go('extensions', 'list'); S.toast = act === 'allow' ? 'Pomodoro allowed · 4 permissions · file hash remembered until a file changes' : 'Pomodoro allowed for this session only · nothing remembered'; renderApp(); return; }
+    if (act === 'deny') { markPomodoro(false); go('permission', 'denied'); return; }
     if (act === 'ask-again') { go('permission', 'ask'); return; }
     if (act === 'back-list') { go('extensions', 'list'); return; }
     if (act === 'show-log') { S.toast = 'log: %APPDATA%\\BloodToys\\extensions\\pomodoro\\log.txt · 3 lines'; renderApp(); return; }
@@ -884,11 +1185,54 @@ document.addEventListener('keydown', e => {
   if (tag === 'input' || tag === 'textarea') return;
   const onBtn = tag === 'button';
   if (onBtn && (e.key === ' ' || e.key === 'Enter')) return;
-  if (e.key === 'Escape' && S.screen === 'permission' && S.state === 'ask') { e.preventDefault(); go('permission', 'denied'); return; }
-  if (e.key === 'Escape' && S.screen === 'extensions' && S.state === 'review') { e.preventDefault(); go('extensions', 'list'); S.toast = 'Pomodoro stays off'; renderApp(); return; }
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && S.screen === 'extensions') { e.preventDefault(); if (e.key === 'ArrowDown') window.BT_KEYS.down(); else window.BT_KEYS.up(); return; }
+  if (e.key === 'Escape' && S.screen === 'permission' && S.state === 'ask') { e.preventDefault(); markPomodoro(false); go('permission', 'denied'); return; }
+  if (e.key === 'Escape' && S.screen === 'extensions' && S.state === 'review') { e.preventDefault(); markPomodoro(false); go('extensions', 'list'); S.toast = 'Pomodoro stays off'; renderApp(); return; }
   if (e.key === 'Enter' && S.screen === 'permission' && S.state === 'ask') { e.preventDefault(); const b = document.querySelector('[data-act="allow"]'); if (b) b.click(); return; }
   if (e.key === 'Enter' && S.screen === 'extensions' && S.state === 'review') { e.preventDefault(); const b = document.querySelector('[data-act="review-pomodoro"]'); if (b) b.click(); return; }
 });
+
+/* Dual-audience hooks for the shared keyboard layer */
+window.BT_KEYS = {
+  down() { if (S.screen !== 'extensions') return false; const list = extVisible().map(x => x.i); if (!list.length) return true; let k = list.indexOf(S.sel); if (k < 0) k = 0; S.sel = list[Math.min(list.length - 1, k + 1)]; renderApp(); return true; },
+  up() { if (S.screen !== 'extensions') return false; const list = extVisible().map(x => x.i); if (!list.length) return true; let k = list.indexOf(S.sel); if (k < 0) k = 0; S.sel = list[Math.max(0, k - 1)]; renderApp(); return true; }
+};
+window.BT_SPACE = () => {
+  if (S.screen === 'extensions' && S.state !== 'review') {
+    const e = EXTS[S.sel]; if (!e) return;
+    e.state = e.state === 'on' ? 'off' : 'on'; S.toast = e.name + ' is now ' + e.state; renderApp();
+  }
+};
+window.BT_SEARCH = () => { if (window.BT && window.BT.open) { window.BT.open('filter', S.query); return true; } return false; };
+window.BT_FILTER = q => { S.query = String(q || ''); const list = extVisible(); if (list.length && !list.some(x => x.i === S.sel)) S.sel = list[0].i; renderApp(); };
+window.BT_BACK = () => {
+  if (S.screen === 'permission') { if (S.state === 'ask' || S.state === 'denied') markPomodoro(false); go('extensions', 'list'); return; }
+  if (S.screen === 'stopped') { go('extensions', 'list'); return; }
+  if (S.screen === 'extensions' && S.state === 'review') { markPomodoro(false); go('extensions', 'list'); S.toast = 'Pomodoro stays off'; renderApp(); return; }
+  if (S.screen === 'extensions' && S.query) { S.query = ''; renderApp(); return; }
+};
+window.BT_CMD = c => {
+  const low = c.toLowerCase();
+  if (low === 'cli') { copyCli(); return true; }
+  if (low === 'list' || low === 'extensions') { go('extensions', 'list'); return true; }
+  if (low === 'review' || low === 'r') { go('extensions', 'review'); return true; }
+  if (low === 'p' || low === 'permission') { go('permission', 'ask'); return true; }
+  if (low === 'w' || low === 'write' || low === 'allow') {
+    if (S.screen === 'permission' && S.state === 'ask') { markPomodoro(true); go('extensions', 'list'); S.toast = 'Pomodoro allowed · 4 permissions · file hash remembered until a file changes'; renderApp(); }
+    else if (S.screen === 'stopped') go('permission', 'ask');
+    else if (S.screen === 'extensions' && S.state === 'review') go('permission', 'ask');
+    else window.BT.hint('Nothing to apply here');
+    return true;
+  }
+  if (low === 'u' || low === 'undo' || low === 'back') {
+    if (S.screen !== 'extensions') { go('extensions', 'list'); if (S.screen === 'merged') {} return true; }
+    if (S.query) { S.query = ''; renderApp(); return true; }
+    window.BT.hint('Nothing to undo here'); return true;
+  }
+  if (low === 'deny') { if (S.screen === 'permission') { markPomodoro(false); go('permission', 'denied'); return true; } }
+  if (low === 'rename') { try { window.location.href = 'files-rename-a.html?screen=rename&state=preview'; } catch (e) {} return true; }
+  return false;
+};
 
 boot();
 </script>

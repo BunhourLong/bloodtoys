@@ -420,6 +420,20 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
 
 .toast{pointer-events:none}
+
+/* ===== Shared dual-audience keyboard layer: hidden-until-used command/filter bar ===== */
+.bt-quick{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:75;display:flex;align-items:center;gap:7px;width:min(550px,calc(100% - 22px));padding:5px 10px;border-radius:8px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 14px 34px rgba(0,0,0,.5),inset 0 0 0 1px var(--window-highlight);color:var(--text);font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(11.5px*var(--ts));line-height:1.3}
+.bt-quick[hidden]{display:none}
+.bt-quick .bt-prefix{font-weight:700;color:var(--warning);flex:none}
+.bt-quick.bt-filter .bt-prefix{color:var(--accent)}
+.bt-quick .bt-input{flex:1;min-width:0;background:none;border:0;outline:0!important;color:var(--text);font:inherit;height:calc(22px*var(--ts));padding:0}
+.bt-quick .bt-input::placeholder{color:var(--text-muted)}
+.bt-quick .bt-hint{font-size:calc(9.5px*var(--ts));color:var(--text-3);white-space:nowrap;flex:none}
+.bt-quick .bt-mode{flex:none;font-size:calc(9px*var(--ts));font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);border:1px solid var(--border);border-radius:4px;padding:2px 5px}
+.bt-toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);z-index:80;max-width:min(480px,calc(100% - 28px));padding:7px 11px;border-radius:6px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 10px 28px rgba(0,0,0,.45);color:var(--text);font-size:calc(11.5px*var(--ts));line-height:1.4;pointer-events:none;text-align:center}
+.bt-toast[hidden]{display:none}
+.bt-cli{font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(9.5px*var(--ts))}
+.app[data-theme="hc"] .bt-quick,.app[data-theme="hc"] .bt-toast{border-width:2px}
 /* ===== Peek · preview window ===== */
 .pk-deskwin{position:absolute;left:22px;top:38px;width:430px;height:584px;background:var(--win-bg);border:1px solid var(--win-border);border-radius:8px;box-shadow:0 18px 42px rgba(0,0,0,.36);overflow:hidden;color:var(--text);z-index:1;display:flex;flex-direction:column}
 .pk-deskwin .mbar{height:30px;display:flex;align-items:center;gap:7px;padding:0 10px;background:var(--win-bar);border-bottom:1px solid var(--divider);font-size:11px;color:var(--text-2);flex:none}
@@ -446,6 +460,17 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .pk-body{flex:1;min-height:0;overflow:auto;position:relative;background:var(--panel);display:flex;flex-direction:column}
 .pk-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:7px 11px;border-top:1px solid var(--divider);font-size:calc(10px*var(--ts));color:var(--text-3);flex:none;background:var(--titlebar)}
 .pk-foot .spacer{flex:1}
+.pk-handoff{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:6px 9px;border-top:1px solid var(--divider);flex:none;background:var(--panel);font-size:calc(10px*var(--ts))}
+.pk-handoff .lbl{font:600 calc(8.5px*var(--ts))/1.2 'Cascadia Mono',Consolas,monospace;letter-spacing:.1em;text-transform:uppercase;color:var(--text-3);margin-right:2px}
+.pk-handoff .chipbtn{text-decoration:none;min-height:calc(23px*var(--ts));padding:0 7px;font-size:calc(9.5px*var(--ts));gap:4px;color:var(--text-2)}
+.pk-handoff a.chipbtn:hover{border-color:var(--accent-line);color:var(--text)}
+.pk-handoff .spacer{flex:1}
+.pk-rawbar{padding:7px 11px;border-bottom:1px solid var(--divider);font:500 calc(10px*var(--ts))/1.4 'Cascadia Mono',Consolas,monospace;color:var(--text-3);display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:none}
+.pk-rawbar b{color:var(--text-2);font-weight:600}
+.pk-rawwrap{flex:1;min-height:0;overflow:auto;padding:10px}
+.pk-rawwrap .pk-hex{max-width:none;width:100%}
+.pk-rawempty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:9px;text-align:center;padding:24px;color:var(--text-3);flex:1}
+.pk-rawempty h3{font-size:calc(13px*var(--ts));font-weight:600;color:var(--text)}
 /* mock document content stays at fixed pixel sizes (it shows another app's pixels) */
 .pk-doc{font-size:12px;line-height:1.45;color:var(--text-2);font-family:'Selawik','Segoe UI',sans-serif}
 .pk-pic{display:flex;flex-direction:column;flex:1;min-height:0;background:#0E141B}
@@ -714,7 +739,7 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
 
 /* Keep keyboard focus on the same control when a prototype re-renders its app. */
 (function focusKeeper(){
-  let fkey = null;
+  let fkey = null; let fsel = null;
   function keyOf(el){
     if (!el || !el.getAttribute) return null;
     if (el.id) return '#' + el.id;
@@ -733,20 +758,297 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
   }
   document.addEventListener('focusin', e => {
     const el = e.target;
-    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; }
+    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; if (el.tagName === 'INPUT' && el.type === 'text' && el.selectionStart != null) fsel = [el.selectionStart, el.selectionEnd]; }
   });
   const app = document.getElementById('app');
   if (!app) return;
+  window.btClearFocusKeeper = () => { fkey = null; fsel = null; };
   new MutationObserver(() => {
     if (!fkey) return;
     const ae = document.activeElement;
     if (ae && ae !== document.body && ae.isConnected && ae.closest && ae.closest('#app')) return;
     let el = null;
     try { el = app.querySelector(fkey); } catch (e) { el = null; }
-    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (k && document.activeElement !== el) fkey = k; }
+    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (el.tagName === 'INPUT' && el.type === 'text' && fsel) { try { el.setSelectionRange(fsel[0], fsel[1]); } catch (err) {} } if (k && document.activeElement !== el) fkey = k; }
   }).observe(app, { childList: true, subtree: true });
 })();
 
+/* ===== Shared dual-audience keyboard grammar across all Task 58 prototypes =====
+   Ctrl+J/K and j/k move selection, / opens Filter/Search, : opens a hidden-until-used
+   command bar, Enter runs the primary action, Ctrl+Enter writes/commits, Esc steps back.
+   Single-key shortcuts never fire while any text input/textarea/select has focus. */
+(function btSharedLayer(){
+  if (window.BT) return;
+  const app = document.getElementById('app');
+  if (!app) return;
+  const st = { mode: null, query: '', caret: null, filterActive: false, node: null, input: null, prefix: null, hint: null, modeEl: null, toastEl: null, toastTimer: null, lastFocus: null, hidden: new WeakMap(), busy: false };
+  const ITEM_SEL = '.sy-entry,.sy-pathrow,.dk-row,.dk-group,.ln-r,.sh-pcrow,.sh-node,.ex-row,.bk-row,.nt-row,.nt-menu .mrow,.pk-frow,.lk-holder,.dc-irow,.sy-regtbl tbody tr,.rnb-tbl tbody tr,.rn-tbl tbody tr,.tbl tbody tr,[data-bt-item]';
+
+  function buildNode(){
+    if (st.node) return;
+    const n = document.createElement('div');
+    n.id = 'btQuick'; n.className = 'bt-quick'; n.hidden = true; n.setAttribute('role', 'dialog');
+    n.innerHTML = '<span class="bt-mode" id="btMode">CMD</span><span class="bt-prefix" id="btPrefix">:</span><input class="bt-input" id="btInput" autocomplete="off" spellcheck="false" aria-label="Command"><span class="bt-hint" id="btHint">Enter run · Esc cancel</span>';
+    st.node = n; st.input = n.querySelector('#btInput'); st.prefix = n.querySelector('#btPrefix'); st.hint = n.querySelector('#btHint'); st.modeEl = n.querySelector('#btMode');
+    st.input.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); return; }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const v = st.input.value;
+        if (st.mode === 'filter') {
+          // Enter applies/closes the filter only; it never fires a destructive or network primary action.
+          st.query = v; st.filterActive = v.trim().length > 0;
+          if (typeof window.BT_FILTER !== 'function') applyGenericFilter(v);
+          close(true);
+        } else {
+          close(true);
+          runCommand(v);
+        }
+        return;
+      }
+    });
+    st.input.addEventListener('input', () => {
+      if (st.mode === 'filter') {
+        st.query = st.input.value;
+        try { st.caret = [st.input.selectionStart, st.input.selectionEnd]; } catch (err) { st.caret = null; }
+        st.filterActive = st.query.trim().length > 0;
+        applyFilter(st.query);
+      }
+    });
+  }
+  function ensureToast(){
+    if (st.toastEl) return;
+    const t = document.createElement('div'); t.className = 'bt-toast'; t.hidden = true; t.setAttribute('role', 'status'); st.toastEl = t;
+  }
+  function hint(msg){
+    ensureToast();
+    st.toastEl.textContent = msg;
+    if (st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    st.toastEl.hidden = false;
+    if (st.toastTimer) clearTimeout(st.toastTimer);
+    st.toastTimer = setTimeout(() => { if (st.toastEl) st.toastEl.hidden = true; }, 2400);
+  }
+  function attachOverlay(){
+    if (!st.node || !st.mode) return;
+    if (st.node.parentElement !== app) {
+      app.appendChild(st.node);
+      const c = st.caret;
+      try { st.input.focus(); if (st.mode === 'filter') { const p = c ? Math.min(c[0], st.input.value.length) : st.input.value.length; st.input.setSelectionRange(p, c ? Math.min(c[1], st.input.value.length) : p); } else st.input.setSelectionRange(st.input.value.length, st.input.value.length); } catch (err) {}
+    }
+  }
+  function open(mode, initial){
+    buildNode();
+    st.mode = mode;
+    const init = initial || '';
+    if (mode === 'filter') { st.query = init; st.caret = [init.length, init.length]; }
+    st.node.classList.toggle('bt-filter', mode === 'filter');
+    st.prefix.textContent = mode === 'filter' ? '/' : ':';
+    st.modeEl.textContent = mode === 'filter' ? 'FILTER' : 'CMD';
+    st.hint.textContent = mode === 'filter' ? 'Enter apply · Esc clear' : 'Enter run · Esc cancel';
+    st.input.placeholder = mode === 'filter' ? 'Filter or search… (Esc clears)' : 'w write · u undo · p problems · a all · r raw/regex · :hosts :env :reg :rename';
+    st.input.setAttribute('aria-label', mode === 'filter' ? 'Filter or search' : 'Command');
+    st.input.value = init;
+    st.node.hidden = false;
+    st.lastFocus = document.activeElement === document.body ? null : document.activeElement;
+    app.appendChild(st.node);
+    try { st.input.focus(); st.input.setSelectionRange(init.length, init.length); } catch (err) {}
+  }
+  function close(keepFilter){
+    if (st.mode === 'filter' && !keepFilter && st.query.trim()) st.filterActive = false;
+    st.mode = null;
+    if (st.node) st.node.hidden = true;
+    if (st.input && document.activeElement === st.input) { try { st.input.blur(); } catch (err) {} }
+  }
+  function applyGenericFilter(q){
+    const query = String(q || '').trim().toLowerCase();
+    app.querySelectorAll(ITEM_SEL).forEach(el => {
+      if (el.closest('#btQuick')) return;
+      if (!query) { const prev = st.hidden.get(el); if (prev !== undefined) { el.style.display = prev; st.hidden.delete(el); } return; }
+      const match = (el.innerText || '').toLowerCase().includes(query);
+      if (!st.hidden.has(el)) st.hidden.set(el, el.style.display || '');
+      el.style.display = match ? (st.hidden.get(el) || '') : 'none';
+    });
+  }
+  function applyFilter(q){
+    if (typeof window.BT_FILTER === 'function') { window.BT_FILTER(q); return; }
+    applyGenericFilter(q);
+  }
+  function dispatchSynthetic(key, extra){
+    const ev = new KeyboardEvent('keydown', Object.assign({ key, bubbles: true, cancelable: true }, extra || {}));
+    document.body.dispatchEvent(ev);
+    return ev;
+  }
+  function snapshot(){
+    return (app.innerHTML || '').length + ':' + (app.innerHTML || '').slice(0, 4000) + '|' + (document.activeElement ? document.activeElement.id + ':' + document.activeElement.className : '');
+  }
+  function focusables(){
+    return [...app.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')].filter(e => !e.disabled && e.offsetParent !== null && !e.closest('#btQuick') && e.type !== 'hidden');
+  }
+  function moveFocus(dir){
+    const list = focusables(); if (!list.length) return false;
+    const cur = document.activeElement; let i = list.indexOf(cur);
+    if (i < 0) i = dir > 0 ? -1 : list.length;
+    const next = list[(i + dir + list.length) % list.length];
+    if (next) { next.focus(); return true; }
+    return false;
+  }
+  function navigate(dir, ctrl){
+    const before = snapshot();
+    const hook = window.BT_KEYS && window.BT_KEYS[dir > 0 ? 'down' : 'up'];
+    let handled = false;
+    if (typeof hook === 'function') handled = hook(dir) !== false;
+    if (!handled) {
+      const ev = dispatchSynthetic(dir > 0 ? 'ArrowDown' : 'ArrowUp');
+      handled = ev.defaultPrevented || snapshot() !== before;
+    }
+    if (!handled && ctrl && !st.mode) moveFocus(dir);
+  }
+  function openSearch(){
+    if (typeof window.BT_SEARCH === 'function' && window.BT_SEARCH() !== false) return;
+    const own = [...app.querySelectorAll('[data-bt-search], input[type="search"], input.bt-filter')].find(e => e.offsetParent !== null && !e.closest('#btQuick'));
+    if (own) { own.focus(); if (own.select) own.select(); return; }
+    open('filter');
+  }
+  function runPrimary(){
+    if (typeof window.BT_PRIMARY === 'function' && window.BT_PRIMARY() !== false) return true;
+    const pri = [...app.querySelectorAll('.btn.pri, [data-bt-primary]')].find(b => !b.disabled && b.offsetParent !== null);
+    if (pri && pri.tagName === 'BUTTON') { pri.click(); return true; }
+    if (pri && typeof pri.click === 'function') { pri.click(); return true; }
+    return false;
+  }
+  function runCommit(){
+    if (typeof window.BT_COMMIT === 'function') { window.BT_COMMIT(); return; }
+    const before = snapshot();
+    const ev = dispatchSynthetic('Enter');
+    if (ev.defaultPrevented || snapshot() !== before) return;
+    runPrimary();
+  }
+  function runCommand(raw){
+    const c = String(raw || '').trim(); if (!c) return;
+    if (typeof window.BT_CMD === 'function' && window.BT_CMD(c) === true) return;
+    const lower = c.toLowerCase();
+    if (lower === 'cli') {
+      const b = app.querySelector('[data-bt-cli]');
+      if (b) { b.click(); return; }
+      hint('No CLI equivalent on this screen'); return;
+    }
+    if (lower === 'w' || lower === 'write') { runCommit(); return; }
+    if (lower === 'u' || lower === 'undo' || lower === 'restore') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /undo|restore/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('Nothing to undo or restore here'); return;
+    }
+    if (lower === 'p' || lower === 'problems') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /problem/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('No problems view on this screen'); return;
+    }
+    if (lower === 'a' || lower === 'all') {
+      st.query = ''; st.caret = null; st.filterActive = false;
+      if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (err) {} }
+      else applyGenericFilter('');
+      if (typeof window.BT_ALL === 'function' && window.BT_ALL() !== false) return;
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /^all\b/i.test(x.innerText.trim()));
+      if (b) { b.click(); return; }
+      hint('Filter cleared'); return;
+    }
+    if (lower === 'r' || lower === 'raw' || lower === 'regex') {
+      if (typeof window.BT_RAW === 'function' && window.BT_RAW(lower) !== false) return;
+      hint('Raw / regex view is not available on this screen'); return;
+    }
+    if (typeof window.BT_JUMP === 'function' && window.BT_JUMP(lower) === true) return;
+    const JUMPS = {
+      hosts: 'system-editors-b.html?screen=editors&state=hosts-list',
+      env: 'system-editors-b.html?screen=editors&state=env-edit',
+      reg: 'system-editors-b.html?screen=editors&state=registry',
+      rename: 'files-rename-a.html?screen=rename&state=preview',
+      peek: 'files-peek.html?screen=peek&state=picture',
+      resize: 'files-image.html?screen=image&state=resize',
+      locksmith: 'files-locksmith.html?screen=locksmith&state=locked',
+      foldermap: 'files-disk.html?screen=sizes&state=done',
+      extensions: 'files-extensions.html?screen=extensions&state=list',
+      backup: 'files-backup.html?screen=import&state=overview',
+      pair: 'system-shared.html?screen=pairing&state=show-code',
+      layout: 'system-shared.html?screen=layout&state=two',
+      connect: 'system-shared.html?screen=connection&state=connected',
+      awake: 'system-awake-theme.html?screen=awake&state=until',
+      theme: 'system-awake-theme.html?screen=theme&state=hours',
+      display: 'system-display-audio.html?screen=display&state=display',
+      audio: 'system-display-audio.html?screen=audio&state=audio'
+    };
+    if (JUMPS[lower]) { try { window.location.href = JUMPS[lower]; } catch (err) { hint('Jump :' + lower + ' failed'); } return; }
+    if (lower === 'q' || lower === 'close') { hint('Command bar closed'); return; }
+    hint('Unknown command :' + c + ' — try w u p a r, or :hosts :env :reg :rename');
+  }
+  function setFiltering(active){ st.filterActive = !!active; }
+  function clearFilter(){ st.query = ''; st.filterActive = false; if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (e) {} } else applyGenericFilter(''); }
+
+  window.BT = { open, openCmd: () => open('cmd'), openFilter: () => open('filter'), close: () => close(true), hint, clearFilter, isOpen: () => !!st.mode, runPrimary, runCommit, runCommand };
+
+  document.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key;
+    const lower = typeof key === 'string' ? key.toLowerCase() : '';
+    // Ctrl+J/K and Ctrl+Enter work even while the overlay filter or any other input is focused.
+    if (mod && !e.altKey && !e.shiftKey && (lower === 'j' || lower === 'k')) { e.preventDefault(); e.stopImmediatePropagation(); navigate(lower === 'j' ? 1 : -1, true); return; }
+    if (mod && key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); runCommit(); return; }
+    if (st.mode) return; // overlay input handles its own keys (typing j/k/a/:/ etc. stays normal text)
+    if (editable) return;
+    if (!mod && !e.altKey && !e.shiftKey && (key === 'j' || key === 'k')) {
+      if (app.querySelector('.backdrop')) return;
+      e.preventDefault(); e.stopImmediatePropagation(); navigate(key === 'j' ? 1 : -1, false); return;
+    }
+    if (!mod && key === '/') { e.preventDefault(); e.stopImmediatePropagation(); openSearch(); return; }
+    if (!mod && key === ':') { e.preventDefault(); e.stopImmediatePropagation(); open('cmd'); return; }
+  }, true);
+
+  // Window-level fallback after prototype handlers: Enter runs the primary action, Space toggles, Esc steps back.
+  window.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    if (st.mode) {
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); }
+      return;
+    }
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable)) return;
+    if (t && t.closest && t.closest('button,a,[role="button"],[role="switch"],label,[role="option"]')) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'Enter' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_PRIMARY === 'function') { if (window.BT_PRIMARY() !== false) e.preventDefault(); }
+      else if (runPrimary()) e.preventDefault();
+      return;
+    }
+    if (e.key === ' ' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_SPACE === 'function') { e.preventDefault(); window.BT_SPACE(); return; }
+      const before = snapshot(); const ev = dispatchSynthetic(' ');
+      if (ev.defaultPrevented || snapshot() !== before) e.preventDefault();
+      return;
+    }
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      e.preventDefault();
+      if (typeof window.BT_BACK === 'function') { if (window.BT_BACK() !== false) return; }
+      hint('Esc · nothing open to step back from here');
+    }
+  });
+
+  // Re-attach the transient overlay/toast and keep generic DOM filter applied after a prototype re-render.
+  new MutationObserver(() => {
+    if (st.mode) {
+      attachOverlay();
+      if (st.mode === 'filter' && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
+    }
+    if (st.toastEl && !st.toastEl.hidden && st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    if (st.filterActive && !st.mode && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
+  }).observe(app, { childList: true, subtree: true });
+})();
+
+const escA = esc;
 const CONFIG = {
   screens: [{ id: 'peek', label: 'Peek' }],
   states: {
@@ -754,6 +1056,7 @@ const CONFIG = {
       { id: 'picture', label: 'Picture' },
       { id: 'pdf', label: 'PDF' },
       { id: 'code', label: 'Code' },
+      { id: 'raw', label: 'Hex / raw view' },
       { id: 'folder', label: 'Folder' },
       { id: 'unsupported', label: 'Unsupported · hex' },
       { id: 'cloud', label: 'Cloud-only' },
@@ -770,17 +1073,19 @@ const FILES = [
   { name: 'Q3 plan.docx', kind: 'cloud', size: '0 B on disk', icon: 'cloud', state: 'cloud', date: 'Yesterday' },
   { name: 'passport-scan.pdf', kind: 'denied', size: '—', icon: 'lock', state: 'denied', date: '10 Jun 16:22' }
 ];
-const S = { i: 0, closed: false, toast: '' };
+const S = { i: 0, closed: false, raw: false, query: '', toast: '' };
 window.onShellState = function (screen, state) {
-  S.i = Math.max(0, FILES.findIndex(f => f.state === state));
-  S.closed = false; S.toast = '';
+  S.i = state === 'raw' ? 0 : Math.max(0, FILES.findIndex(f => f.state === state));
+  S.closed = false; S.raw = state === 'raw'; S.query = ''; S.toast = '';
 };
 function currentFile() { return FILES[S.i]; }
 function explorerHTML() {
-  const rows = FILES.map((f, i) => `<div class="pk-frow${i === S.i ? ' s' : ''}" data-file="${i}" role="option" aria-selected="${i === S.i}">${ic(f.icon)}<span class="nm">${esc(f.name)}</span><span class="sz">${esc(f.size)}</span></div>`).join('');
+  const q = S.query.trim().toLowerCase();
+  const vis = FILES.map((f, i) => ({ f, i })).filter(({ f }) => !q || f.name.toLowerCase().includes(q));
+  const rows = vis.map(({ f, i }) => `<div class="pk-frow${i === S.i ? ' s' : ''}" data-file="${i}" role="option" aria-selected="${i === S.i}">${ic(f.icon)}<span class="nm">${esc(f.name)}</span><span class="sz">${esc(f.size)}</span></div>`).join('') || `<div class="tiny muted" style="padding:8px">No files match “${escA(S.query)}”</div>`;
   return `<div class="pk-deskwin" role="region" aria-label="File Explorer sample">
     <div class="mbar">${ic('folder','sm')} File Explorer — Iceland 2024<span class="dots"><i></i><i></i><i></i></span></div>
-    <div class="pk-crumbbar"><span class="crumb">${ic('folder','sm')} Pictures</span>${ic('chevron','sm')}<span class="crumb">Iceland 2024</span><span style="margin-left:auto">7 of 40 items</span></div>
+    <div class="pk-crumbbar"><span class="crumb">${ic('folder','sm')} Pictures</span>${ic('chevron','sm')}<span class="crumb">Iceland 2024</span><span style="margin-left:auto">${S.query ? vis.length + ' of 7 match' : '7 of 40 items'}</span></div>
     <div class="pk-filerows" role="listbox" aria-label="Files in Iceland 2024">${rows}</div>
     <div class="pk-status">40 items · 1 selected · preview opens in the same window, no new app</div>
   </div>`;
@@ -891,8 +1196,60 @@ function deniedHTML() {
     <span class="tiny muted">D:\\Private\\passport-scan.pdf · NTFS permissions · 10 Jun 2024 16:22</span>
   </div></div>`;
 }
+function filePath(f) {
+  if (f.state === 'cloud') return 'C:\\Users\\oliver\\OneDrive\\Q3 plan.docx';
+  if (f.state === 'denied') return 'D:\\Private\\passport-scan.pdf';
+  if (f.kind === 'folder') return 'C:\\Users\\oliver\\Pictures\\Iceland 2024\\' + f.name;
+  return 'C:\\Users\\oliver\\Pictures\\Iceland 2024\\' + f.name;
+}
+function cliForFile(f) {
+  if (f.kind === 'picture') return 'bloodtoys peek "' + f.name + '" --raw --zoom fit';
+  if (f.kind === 'folder') return 'bloodtoys peek "' + f.name + '" --folder';
+  return 'bloodtoys peek "' + f.name + '" --raw';
+}
+function copyPath() {
+  const f = currentFile(); const p = filePath(f);
+  try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(p).catch(() => {}); } catch (e) {}
+  S.toast = 'Copied path: ' + p; renderApp();
+}
+function copyCli() {
+  const cmd = cliForFile(currentFile());
+  try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(cmd).catch(() => {}); } catch (e) {}
+  S.toast = 'Copied CLI: ' + cmd; renderApp();
+}
+function sampleBytes(f) {
+  const ascii = s => [...s].map(ch => ch.charCodeAt(0) & 0xFF);
+  if (f.kind === 'picture') return [0xFF,0xD8,0xFF,0xE0,0x00,0x10,0x4A,0x46,0x49,0x46,0x00,0x01,0x01,0x00,0x48,0x00, 0xFF,0xE1,0x00,0x46,0x45,0x78,0x69,0x66,0x00,0x00,0x4D,0x4D,0x00,0x2A,0x00,0x00, 0xFF,0xDB,0x00,0x43,0x00,0x08,0x06,0x06,0x07,0x06,0x05,0x08,0x07,0x07,0x07,0x09, ...ascii('\n\x00ISO 6000x4000 24MP  2024:06:14 09:14:22')];
+  if (f.kind === 'pdf') return ascii('%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 4 >>');
+  if (f.kind === 'code') return ascii('{\n  "hotkey": "Alt+Space",\n  "theme": "dark",\n  "tools": {\n    "zones": { "enabled": true, "gap": 12 },\n    "awake": { "until": "23:00", "display": true },\n    "hosts": { "backup": "hosts.bak", "bom": false }\n  },\n  "window": { "width": 960, "height": 660, "min_scale": 1 },\n  "cloud": false\n}');
+  if (f.kind === 'unsupported') return ascii('BLENDER-v400\x00\x00\x00\x00SYNCHRONIZE\x00{"app":"blender","version":"4.0"}');
+  return null;
+}
+function hexTable(bytes) {
+  const rows = [];
+  const lim = Math.min(bytes.length, 176);
+  for (let off = 0; off < lim; off += 16) {
+    const chunk = bytes.slice(off, off + 16);
+    const hex = chunk.map(b => b.toString(16).padStart(2, '0')).join(' ').toUpperCase().padEnd(47, ' ');
+    const asc = chunk.map(b => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('');
+    rows.push(`<div class="hx"><span class="off">${off.toString(16).padStart(8, '0')}</span><span class="by">${hex}</span><span class="as">${escA(asc)}</span></div>`);
+  }
+  return rows.join('');
+}
+function rawHTML(f) {
+  if (f.kind === 'folder' || f.kind === 'cloud' || f.kind === 'denied') {
+    const msg = f.kind === 'folder' ? 'A folder has no file bytes. The preview shows its size, count and kinds; raw hex is not available.' : f.kind === 'cloud' ? 'Cloud-only file: 0 bytes on disk, so there is nothing to dump. Peek never downloads it just to show raw bytes.' : 'Access denied: the bytes cannot be read. Nothing was opened or changed.';
+    return `<div class="pk-body pk-doc"><div class="pk-rawempty"><span class="sico" style="width:40px;height:40px;border-radius:10px;display:grid;place-items:center;background:var(--panel-2);border:1px solid var(--border);color:var(--text-3)">${ic('code')}</span><h3>No raw bytes to show</h3><p style="font-size:11.5px;line-height:1.45;max-width:42ch">${escA(msg)}</p><span class="tiny muted">Press h to return to the normal preview.</span></div></div>`;
+  }
+  const bytes = sampleBytes(f) || [];
+  return `<div class="pk-body pk-doc" style="background:var(--panel)">
+    <div class="pk-rawbar">${ic('code','sm')}<b>Hex / Raw view</b><span>· ${escA(f.name)} · ${escA(metaFor(f))}</span><span style="margin-left:auto">${bytes.length} bytes shown${bytes.length >= 176 ? ' of ' + f.size : ''}</span></div>
+    <div class="pk-rawwrap"><div class="pk-hex">${hexTable(bytes)}</div></div>
+  </div>`;
+}
 function previewBodyHTML() {
   const f = currentFile();
+  if (S.raw) return rawHTML(f);
   if (f.kind === 'picture') return pictureHTML();
   if (f.kind === 'pdf') return pdfHTML();
   if (f.kind === 'code') return codeHTML();
@@ -919,9 +1276,10 @@ window.renderApp = function () {
     main = `<div class="pk-closed"><span class="k">Space</span><div style="font-weight:600;font-size:calc(14px*var(--ts));color:var(--text)">Peek is closed</div><p>Select any file in Explorer and press Space to open the preview window again. Space or Esc closes it from anywhere.</p><div class="row gap6">${caps(['Space'])}<span class="tiny">Open preview</span></div></div>`;
   } else {
     main = `<div class="pk-win" role="dialog" aria-label="Preview window: ${esc(f.name)}">
-      <div class="pk-head"><span class="pk-fileicon">${ic(f.icon)}</span><div class="grow" style="min-width:0"><div class="pk-name">${esc(f.name)}</div><div class="pk-meta">${esc(metaFor(f))}</div></div><span class="badge">${kindLabel}</span><button type="button" class="iconbtn" data-act="close" aria-label="Close preview">${ic('x')}</button></div>
+      <div class="pk-head"><span class="pk-fileicon">${ic(f.icon)}</span><div class="grow" style="min-width:0"><div class="pk-name">${esc(f.name)}</div><div class="pk-meta">${esc(metaFor(f))}</div></div><button type="button" class="chipbtn" data-act="raw" aria-pressed="${S.raw}" title="Toggle Hex / Raw view (H)">${ic('code','sm')} Hex / Raw</button><span class="badge">${S.raw ? 'Hex / Raw' : kindLabel}</span><button type="button" class="iconbtn" data-act="close" aria-label="Close preview">${ic('x')}</button></div>
       ${previewBodyHTML()}
-      <div class="pk-foot">${caps(['←','→'])}<span>${S.i + 1} of 40</span><span class="spacer"></span>${caps(['Ctrl','C'])}<span>Copy</span>${caps(['Enter'])}<span>Open</span>${caps(['Esc'])}<span>Close</span></div>
+      <div class="pk-handoff" aria-label="Hand off this file to another tool"><span class="lbl">Send to</span><a class="chipbtn" href="files-image.html?screen=image&amp;state=resize" title="Open in Image tools with this photo">${ic('image','sm')} Resize image</a><a class="chipbtn" href="files-rename-a.html?screen=rename&amp;state=preview" title="Open Bulk rename">${ic('edit','sm')} Bulk rename</a><a class="chipbtn" href="files-locksmith.html?screen=locksmith&amp;state=locked" title="See which program holds this file">${ic('lock','sm')} Who is using this file</a><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button></div>
+      <div class="pk-foot">${caps(['←','→'])}<span>${S.i + 1} of 40</span>${caps(['Space'])}<span>${S.closed ? 'Open' : 'Close'}</span><span class="spacer"></span>${caps(['H'])}<span>Hex / Raw</span>${caps(['Y'])}<span>Copy path</span>${caps(['Ctrl','C'])}<span>Copy</span>${caps(['Enter'])}<span>Open</span>${caps(['Esc'])}<span>Close</span></div>
     </div>`;
   }
   app.innerHTML = `${explorerHTML()}
@@ -937,6 +1295,8 @@ document.getElementById('app').addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (b) {
     const act = b.dataset.act;
+    if (act === 'raw') { S.closed = false; S.raw = !S.raw; S.toast = ''; renderApp(); return; }
+    if (act === 'cli') { copyCli(); return; }
     if (act === 'close') { S.closed = true; S.toast = 'Peek closed · press Space to open again'; renderApp(); return; }
     if (act === 'retry') { S.toast = 'Still access denied · the permission was not changed'; renderApp(); return; }
     if (act === 'download') { S.toast = 'Downloading Q3 plan.docx to this PC · preview follows when it arrives'; renderApp(); return; }
@@ -960,8 +1320,34 @@ document.addEventListener('keydown', e => {
   if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { e.preventDefault(); move(-1); return; }
   if (e.key === 'Escape') { e.preventDefault(); S.closed = true; S.toast = 'Peek closed · press Space to open again'; shell.state = currentFile().state; renderBar(); renderApp(); return; }
   if (modKey(e) && e.key.toLowerCase() === 'c') { e.preventDefault(); S.toast = 'Copied ' + currentFile().name + ' to the clipboard'; renderApp(); return; }
+  if (!modKey(e) && !e.altKey && e.key.toLowerCase() === 'h') { e.preventDefault(); S.raw = !S.raw; S.closed = false; S.toast = ''; renderApp(); return; }
+  if (!modKey(e) && !e.altKey && e.key.toLowerCase() === 'y') { e.preventDefault(); copyPath(); return; }
   if (e.key === 'Enter') { e.preventDefault(); if (currentFile().kind === 'cloud') { S.toast = 'Downloading ' + currentFile().name + ' · Peek does not download silently'; renderApp(); } else if (currentFile().kind === 'denied') { S.toast = 'Still access denied'; renderApp(); } else { S.toast = 'Opened ' + currentFile().name + ' in the default app'; renderApp(); } }
 });
+
+/* Dual-audience hooks for the shared keyboard layer */
+window.BT_SEARCH = () => { if (window.BT && window.BT.open) { window.BT.open('filter', S.query); return true; } return false; };
+window.BT_FILTER = q => {
+  S.query = String(q || '');
+  const qq = S.query.trim().toLowerCase();
+  if (qq && !currentFile().name.toLowerCase().includes(qq)) {
+    const idx = FILES.findIndex(f => f.name.toLowerCase().includes(qq));
+    if (idx >= 0) { S.i = idx; S.closed = false; shell.state = currentFile().state; renderBar(); }
+  }
+  renderApp();
+};
+window.BT_RAW = () => { S.closed = false; S.raw = !S.raw; S.toast = ''; renderApp(); return true; };
+window.BT_CMD = c => {
+  const low = c.toLowerCase();
+  if (low === 'r' || low === 'raw' || low === 'h' || low === 'hex') { S.closed = false; S.raw = true; S.toast = ''; renderApp(); return true; }
+  if (low === 'copy' || low === 'y') { copyPath(); return true; }
+  if (low === 'rename') { try { window.location.href = 'files-rename-a.html?screen=rename&state=preview'; } catch (e) {} return true; }
+  if (low === 'resize' || low === 'image') { try { window.location.href = 'files-image.html?screen=image&state=resize'; } catch (e) {} return true; }
+  if (low === 'lock' || low === 'locksmith') { try { window.location.href = 'files-locksmith.html?screen=locksmith&state=locked'; } catch (e) {} return true; }
+  if (low === 'cli') { copyCli(); return true; }
+  if (low === 'q' || low === 'close') { S.closed = true; S.toast = 'Peek closed · press Space to open again'; renderApp(); return true; }
+  return false;
+};
 
 boot();
 </script>

@@ -307,6 +307,8 @@ Sample data only; no screen reader or real Windows tested. Tool pages use the 96
 
 # File, system and sharing tools — task 58 (waiting for user approval)
 
+> First-pass record. The **Task 58 change pass** section at the end supersedes where they differ: chosen directions (Q1 A / Q2 B), Q6 base32 6×5 = 150 bits, Q8 hash memory, 110 states / 162 screenshots, the shared keyboard grammar and the updated checks.
+
 The design gate for Bulk rename, the system editors (Hosts, Environment variables, Registry files), Peek, image resize & convert, Who is using this file, New from template, folder size & duplicates, the display & audio flyout, Keep awake & theme schedule, Shared PCs, the new launcher rows, the performance dock, extensions and PowerToys import / backup / restore (spec A12/A12a). Nothing under `src/` changed for it. Every screen fits the approved **F, combined** shell (`suite-f.html`): tool pages are 960 × 660 with preview left (1.18fr) and controls right (1fr), switching to one column at 200% text; list screens use a master-detail or list + 304–336px rail split; the launcher and flyout sit in 1040 × 680 desktop context and reuse the approved 680px launcher look from `suite-f.html` and the approved overlay surface tokens from `suite-overlays.html`. No new shell tokens or layouts were introduced.
 
 ## Open this first
@@ -451,3 +453,100 @@ Q1 Bulk rename direction (A Workbench / B Review sheet — main choice). Q2 Syst
 ## Limits and status
 
 Sample data only; no screen reader or real Windows tested. F theme tokens (`--app-bg`, `--panel`, `--accent`, …) and the approved overlay tokens (`--ov-bg`, `--ov-border`, `--ov-plate`, `--ov-label-*`, `--ov-scrim`, `--ov-toast-bg`, `--ov-accent*`, `--ov-warn*`) are reused unchanged; preview-only mock-scene variables from task 32 (`--desk-1/2/3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border`) are reused as-is. Sample interface content (SVG photo/PDF page/logo, Explorer windows, UAC dialog, launcher rows, desktop wallpaper) is local mock content, not production tokens. **Status: waiting for user approval.** Task 58 is `needs user approval` in `PLAN.md`; 26 rows are `waiting` in `design/approvals.md`; the user gets `design/review-files.html`. No Blood UI code was written.
+
+---
+
+# Task 58 change pass — recorded picks and the dual-audience keyboard layer (2026-12-29, awaiting final approval)
+
+This is a change pass on the approved shell (`F`) prototypes; it is **not final approval**. `design/approvals.md` rows stay `waiting` and task 58 stays `needs user approval`. The temporary reference draft `design/dual-audience-proposal.html` was only used to port the interaction ideas; it was moved out of the repo to `$TMPDIR/opencode/t58/reference/` and is not staged or committed.
+
+## User picks recorded (change pass)
+
+- Q1 Bulk rename: **A · Workbench** (chosen).
+- Q2 System editors: **B · Live diff** (chosen).
+- Q3 Peek close key: **A** (`Space` toggles, `Esc` also closes).
+- Q4 Image batch cancel: **A** (keep finished files + resume/remove copies; originals untouched).
+- Q5 Folder size default: **A** (largest first + visible kind/age filters).
+- Q6 Shared PCs pairing code: **B** (6 groups × 5 base32 characters = 30 chars, 150 bits).
+- Q7 Launcher perf height: **A** (grows to 600 px so all 6 counters + top 5 show without scrolling).
+- Q8 Extension permissions: **B** (remember Allow until a file hash changes; ask again only when the hash differs).
+
+The chosen prototypes were updated to match these picks; the unchosen alternatives (`files-rename-b.html`, `system-editors-a.html`) remain available and receive the shared keyboard layer.
+
+## What changed on the chosen prototypes
+
+- **Bulk rename A · Workbench** (`files-rename-a.html`):
+  - visible filter input in the preview ( `/` focuses it; `Esc` clears and returns focus to the list; typing `j`/`k`/`:` stays text; `Ctrl+J`/`Ctrl+K` move selection underneath while the input stays focused; filtering combines with Problems);
+  - **Regex :s** chip / `:s` or `:r` switches the recipe to an <code>s/pattern/replacement/</code> editor with live validation and live preview (new state `regex`; default `s/IMG_(\d+)/2024-06-14_$1/` gives 39 will change, 1 locked);
+  - **CLI** chip (also `:cli`) copies the equivalent `bloodtoys rename --date --pad 3 *.jpg` or `bloodtoys rename --expr "…" *.jpg` and shows it in a toast;
+  - hidden `:` command bar: `:w` applies/writes, `:u` undoes, `:p` Problems, `:a` All, `:r`/`:s` regex, `:rename` back to preview, `:cli` copy; new state `command` shows the overlay over the preview; Enter and Ctrl+Enter both apply/commit.
+- **System editors B · Live diff** (`system-editors-b.html`):
+  - **Enter** and **Ctrl+Enter** write/commit directly from the edit states to the BloodToys admin prompt (12 actions / 42 physical keys on the Hosts job, one fewer Enter than the sheet path); the raw full-file diff is one key away via `r`, `:r` or the **Raw diff :r** chip (state relabelled Raw full-file diff; new state `command` shows the overlay);
+  - `/` opens the transient filter bar: filters Hosts entries, PATH rows or registry file lines (Esc clears); `Ctrl+J`/`Ctrl+K` move the selection while the filter input stays focused; typing in the filter never triggers `a` (Add entry);
+  - **CLI** chip copies `bloodtoys hosts apply --atomic --backup` / `bloodtoys env path add "C:\Tools\ripgrep" --scope user --atomic --backup` / `bloodtoys reg import setup-workstation.reg --backup`;
+  - `:hosts`, `:env`, `:reg` jump within the editor; `:rename` jumps to Bulk rename A; `:w` writes/commits; `:u`/restore; `:cli` copies.
+- **Peek** (`files-peek.html`):
+  - **Hex / Raw** chip and `h` toggle the byte view for picture, PDF, code and unsupported files (new state `raw`), with clear no-bytes messages for folder, cloud-only and access-denied files; `y` copies the file path;
+  - **Send to** handoff chips open the real prototypes with the previewed file context: Resize image → `files-image.html?screen=image&state=resize`, Bulk rename → `files-rename-a.html?screen=rename&state=preview`, Who is using this file → `files-locksmith.html?screen=locksmith&state=locked`; **CLI** chip copies `bloodtoys peek …`;
+  - `/` filters the Explorer file rows and selects the first match; `Ctrl+J`/`Ctrl+K` keep moving files while the filter input is focused; `:h`/`:r` raw, `:copy`, `:q` close, `:rename`/`:resize`/`:lock` handoffs; Q3 A `Space`/`Esc` behaviour unchanged.
+- **Shared PCs** (`system-shared.html`), Q6 B:
+  - pairing code now **6 groups of 5 base32 characters** (`A–Z`, `2–7`), 30 chars = **150 random bits** (e.g. `K7QFM – 3M2XW – VDRTH – WA4TP – KQ2EJ – 7XJMC`), 6 code inputs maxlength 5; mismatch sample last group `7XJMD`; security copy says “At least 128 random bits from CNG (150-bit base32 code here)”; new-code toast uses 6 base32 groups; CLI chip (`bloodtoys shared pair --show` etc.);
+  - layout selection moves with `j`/`k` and `Ctrl+J`/`Ctrl+K`, `Space` toggles wrap, `:` commands `:pair`, `:layout`, `:connect` jump screens, `Esc` steps back (enter-code/mismatch → show-code, locked → two, lost/public → connected).
+- **Extensions** (`files-extensions.html`), Q8 B:
+  - copy and state labels reflect “Allow is remembered and checked against the file hash; only when the hash differs does BloodToys ask again”: list note, Changed file review (“main.lua hash changed on disk … hash no longer matches the version you allowed”, badge “hash changed”), permission explanation (Allow remembers file hash / Allow once / Deny) and allow toast; CLI chip (`bloodtoys extensions list --review` etc.); `j`/`k` + `Ctrl+J`/`Ctrl+K` move extension selection, `Space` toggles the selected extension, `/` filters, `:` runs `:list`, `:review`, `:permission`, `:w`/allow, `:u`, `:deny`, `:cli`.
+- **Launcher rows** (`files-launcher.html`): new state `quick` shows direct tool quick actions after `:`: `:awake 2h` (runs `awake --time-limit 120 --display-on`), `:rename` (Bulk rename on the current Explorer selection, 12 items), `:hosts`, `:env`, `:reg`, `:peek`, `:perf`; command bar `:awake 2h` and quick rows run with feedback; existing provider and `perf` states unchanged (perf 600 px, Q7 A).
+
+## One shared keyboard grammar across all 16 prototypes
+
+Implemented once in the shared build layer (`extra.js` / `extra.css`, embedded in every prototype) with small per-tool hooks; no permanent status bars or extra cards were added — the command/filter bar is not in the DOM until pressed and uses F surface tokens (`--ov-bg`, `--ov-border`, `--text`, `--accent`, `--warning`).
+
+- `Ctrl+J` / `Ctrl+K` and `↑`/`↓` move selection in every tool, including while a filter/search input (or the transient filter bar) is focused; on tools without list selection they move focus among the visible controls.
+- `j` / `k` move list selection when not typing; inside any text input/textarea/select/contenteditable they type normally and never hijack text input. Typing is verified in Bulk rename filter/regex, editor filter and shared code inputs.
+- `/` jumps to Filter/Search: Bulk rename focuses its filter field; the rest open the transient filter bar (or use a dedicated search input); typing filters visible rows (`Esc` clears); the bar is hidden when not in use.
+- `Space` toggles (skip/include, on/off, Peek open/close, wrap, selected extension, dock item); native Space still works on focused buttons/checkboxes.
+- `Enter` runs the primary action; `Ctrl+Enter` writes/commits (Bulk rename applies, System editors B opens admin write); `Esc` steps back/clears/closes without trapping users.
+- `:` in any tool opens the hidden command bar: `:w` apply/write/commit, `:u` undo/restore, `:p` problems, `:a` all, `:r` regex/raw, `:s/pat/repl/` regex (Bulk rename), `:hosts` `:env` `:reg` `:rename` (plus `:peek` `:resize` `:locksmith` `:awake` `:theme` `:display` `:audio` `:pair` `:layout` `:connect` `:extensions` `:backup` `:cli`) jumps; Enter runs · Esc cancels; unknown commands show a hint.
+
+## New and updated states/screenshots
+
+- 16 prototypes, 26 screens, **110 states** (was 105), **162 PNGs** in `design/screens/files-*.png` (110 dark state shots + 26 light + 26 at 200% text). New states: `files-rename-a` `regex` and `command`; `system-editors-b` `command`; `files-peek` `raw`; `files-launcher` `quick`.
+- `design/review-files.html` regenerated: 162 images, 434 links, Q1–Q8 picks recorded and applied, new “Dual-audience keyboard grammar” section, updated proof and direction cards. `design/approvals.md` untouched: 26 rows stay `waiting`.
+
+## Keyboard jobs after the grammar change (headless Chrome 159, CDP input, 3 runs each)
+
+- Bulk rename A (chosen) keyboard: `P P ↓ ↓ Space Space Enter Ctrl+Z` — 8 actions / 9 physical keys, 343–378 ms; mouse 6 clicks, 1056–1069 ms. Bulk rename B alternative: 9 actions / 10 keys, 398–418 ms; mouse 7 clicks, 1204–1222 ms.
+- System editors B (chosen) keyboard: `↓ Space` (ads off) → `A` → type `10.10.0.5` → `Tab` → type `intranet.contoso.local` → `Enter` (add) → `Ctrl+Enter` (write → admin prompt) → `Enter` (Windows asks) → `Enter` (Yes → result) → `R` (restore) → `Enter` (confirm): 12 actions / 42 physical keys, 1611–1696 ms; mouse 10 clicks + 31 typed keys, 2944–2976 ms. System editors A alternative: 13 actions / 43 keys, 1703–1749 ms; mouse 11 clicks + 31 keys, 3116–3131 ms.
+
+## Checks (scripts in $TMPDIR/opencode/t58, not committed)
+
+- `smoke.mjs`: 188 load combinations (110 states dark + light, high contrast and 200% text per screen) across 16 prototypes → 0 console errors, 0 external requests, 0 unlabelled buttons, exact frames (1,153 buttons inspected).
+- `bar.mjs`: 255 review-bar screen/state/theme/scale clicks → 0 failures.
+- `interact.mjs`: 85/85 mouse/DOM checks; `keyboard.mjs`: 30/30 keyboard-only checks; `newchecks.mjs`: **111/111** change-pass checks (including 16 regression checks for the fresh-review findings; covers (hidden overlay only until used on all 16 prototypes; Ctrl+J/K and Ctrl+K respond on all 16; `/` opens Filter/Search and Esc clears; typing j/k in inputs stays text; Ctrl+J/K moves selection while the filter bar is focused; Bulk rename filter/regex/CLI/commands; System editors raw diff/filter/CLI/Enter/Ctrl+Enter/jumps; Peek raw view/handoffs/CLI/filter/:h/:q; Shared base32 6×5 150-bit code + commands/j/k/Space; Extensions hash-memory copy/filter/commands; launcher quick rows and :awake 2h; dock j/k/Space/:right; remaining prototype filter/navigation checks; overlay focus/Esc traps, :a clears filters, Extensions Keep off/Deny persist Off, merged PATH label, wrong shared code via body Enter, plain ↑↓ on Extensions/Shared/Dock, locked Enter/show-code Esc/150-bit copy/New-code card/paired selection, filter Enter never firing primary actions, caret preservation, launcher 612 px perf height and Esc-close panel).
+- `journey.mjs`: 16 end-to-end runs in each of 3 repeat sets → all passed, 0 console errors; ranges above.
+- `huge.mjs`: all 1,340 interactive controls across 110 states at 200% text reachable, 0 zero-size, 0 app/body horizontal overflow.
+- `capture.mjs`: 162 PNGs written; `links.mjs`: review page 434 links, 0 missing, 0 external; 162 images, 162 unique, 0 broken; 0 duplicate ids; 0 external resource refs in the 16 prototypes and review page.
+- Blood gates unchanged (no product files touched): `blood check --frozen` → `ok: check`; `blood lint` → `ok: 0 lint findings`; `blood test` → `ok listed=0 picked=312 executed=179 passed=312 failed=0 skipped=0 refused=0 cached=133`.
+
+## Fresh-context review (change pass)
+
+One fresh reviewer (subagent, fresh context, same model/variant) confirmed 16 defects; all were fixed and covered with regression checks, screenshots recaptured (162), review page regenerated, and the full suite re-run:
+1. Filter overlay lost focus on Ctrl+J/K in tools with no list handler and stayed open after Esc → Ctrl+J/K no longer falls back to focus-move while the overlay is open, and window-level Esc always closes the overlay regardless of focused element.
+2. `:a` did not clear active filters on generic prototypes and could re-filter by the letter `a`; Rename A `:a` left its query → shared filter state and command input are separated, `:a` clears `BT_FILTER('')`/generic filter and resets `S.query`; Rename A `setFilterMode('all')`/`:a` clears its query.
+3. Extensions Keep off / Esc review / Deny left Pomodoro visibly On → `markPomodoro(false)` persists Off on keep-off, Esc review, Deny and permission back; Allow sets On.
+4. Editors B env pane said “PATH editor · User” over merged rows → labelled “PATH editor · merged” with “origin shown per row (User or System)” note.
+5. Shared enter-code accepted a wrong code via Enter on unfocused body → all Enter paths call `tryPair()` which compares `S.entered.join('') === CODE_STR`.
+6. Plain ↑/↓ selection was dead on Extensions, Shared layout and Dock → ArrowUp/ArrowDown handlers added alongside BT_KEYS.
+7. Shared locked screen Enter looked for a non-existent `lock-now` button → now clicks `[data-act="unlock"]`.
+8. Shared show-code hinted `Esc Close` but Esc did nothing → `BT_BACK` closes pairing back to paired PCs with “Pairing closed · code discarded”.
+9. Shared mismatch copy said “128-bit code” for the 150-bit base32 code → now says “150-bit code”.
+10. Shared “New code” only toasted a different code while the card stayed the same → new code toggles to the second predefined base32 code, updates the displayed card, inputs and toast consistently.
+11. Shared paired-list j/k selection was invisible → `S.pcSel` state, `.sh-pcrow.sel` styling and click selection make it visible and persistent.
+12. Filter-bar Enter also fired the primary action (Peek cloud download, editors B admin, Rename A apply) → Enter in filter mode only applies/closes the filter; Rename A filter Enter blurs/applies the filter without renaming; `Ctrl+Enter` remains the explicit commit.
+13. Filter overlay caret jumped to end after each keystroke → caret position is captured on input and restored when the overlay is re-attached after re-render.
+14. Launcher perf 600 px panel still clipped the last row by 9 px → perf panel is 612 px (top 16), all six counters and top five programs show without scrolling.
+15. Launcher Esc only toasted while leaving the panel open → Esc closes the panel to a small “Panel closed · Alt+Space or Enter opens it again” card with an Open panel button; Enter/Space/Alt+Space reopens.
+16. Review page editors B keyboard-path paragraph still described the old 43-key flow → paragraph now distinguishes A (13 actions / 43 keys) from chosen B (12 actions / 42 keys, Ctrl+Enter commits directly; raw full-file diff is `r`/`:r`).
+
+## Status
+
+**needs user approval** (change pass complete, awaiting final approval) — approvals rows in `design/approvals.md` stay `waiting`; PLAN row 58 remains `needs user approval`; no Blood UI code was written. Local commit(s) only, nothing pushed, nothing from `plan/` staged.

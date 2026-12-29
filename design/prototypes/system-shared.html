@@ -420,6 +420,20 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
 
 .toast{pointer-events:none}
+
+/* ===== Shared dual-audience keyboard layer: hidden-until-used command/filter bar ===== */
+.bt-quick{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:75;display:flex;align-items:center;gap:7px;width:min(550px,calc(100% - 22px));padding:5px 10px;border-radius:8px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 14px 34px rgba(0,0,0,.5),inset 0 0 0 1px var(--window-highlight);color:var(--text);font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(11.5px*var(--ts));line-height:1.3}
+.bt-quick[hidden]{display:none}
+.bt-quick .bt-prefix{font-weight:700;color:var(--warning);flex:none}
+.bt-quick.bt-filter .bt-prefix{color:var(--accent)}
+.bt-quick .bt-input{flex:1;min-width:0;background:none;border:0;outline:0!important;color:var(--text);font:inherit;height:calc(22px*var(--ts));padding:0}
+.bt-quick .bt-input::placeholder{color:var(--text-muted)}
+.bt-quick .bt-hint{font-size:calc(9.5px*var(--ts));color:var(--text-3);white-space:nowrap;flex:none}
+.bt-quick .bt-mode{flex:none;font-size:calc(9px*var(--ts));font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);border:1px solid var(--border);border-radius:4px;padding:2px 5px}
+.bt-toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);z-index:80;max-width:min(480px,calc(100% - 28px));padding:7px 11px;border-radius:6px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 10px 28px rgba(0,0,0,.45);color:var(--text);font-size:calc(11.5px*var(--ts));line-height:1.4;pointer-events:none;text-align:center}
+.bt-toast[hidden]{display:none}
+.bt-cli{font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(9.5px*var(--ts))}
+.app[data-theme="hc"] .bt-quick,.app[data-theme="hc"] .bt-toast{border-width:2px}
 /* ===== Shared PCs ===== */
 .sh-stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;padding:14px;background:linear-gradient(135deg,var(--desk-1),var(--desk-2) 48%,var(--desk-3));overflow:hidden}
 .sh-stage::before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 70% 16%,var(--desk-glow),transparent 58%);pointer-events:none}
@@ -476,6 +490,7 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .sh-pcrow{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--card);font-size:calc(11px*var(--ts))}
 .sh-pcrow .pi{width:calc(24px*var(--ts));height:calc(24px*var(--ts));border-radius:5px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);flex:none}
 .sh-pcrow .pi .ico{width:calc(13px*var(--ts));height:calc(13px*var(--ts))}
+.sh-pcrow.sel{border-color:var(--accent-line);background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
 .sh-pcrow .nm{font-weight:600;line-height:1.3}
 .sh-pcrow .sub{font-size:calc(9.5px*var(--ts));color:var(--text-3);line-height:1.3}
 .sh-fpbox{border:1px solid var(--border);border-radius:6px;background:var(--input-bg);padding:7px 9px;font:500 calc(9.5px*var(--ts))/1.55 'Cascadia Mono',Consolas,monospace;color:var(--text-2);overflow-wrap:anywhere}
@@ -693,7 +708,7 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
 
 /* Keep keyboard focus on the same control when a prototype re-renders its app. */
 (function focusKeeper(){
-  let fkey = null;
+  let fkey = null; let fsel = null;
   function keyOf(el){
     if (!el || !el.getAttribute) return null;
     if (el.id) return '#' + el.id;
@@ -712,17 +727,293 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
   }
   document.addEventListener('focusin', e => {
     const el = e.target;
-    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; }
+    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; if (el.tagName === 'INPUT' && el.type === 'text' && el.selectionStart != null) fsel = [el.selectionStart, el.selectionEnd]; }
   });
   const app = document.getElementById('app');
   if (!app) return;
+  window.btClearFocusKeeper = () => { fkey = null; fsel = null; };
   new MutationObserver(() => {
     if (!fkey) return;
     const ae = document.activeElement;
     if (ae && ae !== document.body && ae.isConnected && ae.closest && ae.closest('#app')) return;
     let el = null;
     try { el = app.querySelector(fkey); } catch (e) { el = null; }
-    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (k && document.activeElement !== el) fkey = k; }
+    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (el.tagName === 'INPUT' && el.type === 'text' && fsel) { try { el.setSelectionRange(fsel[0], fsel[1]); } catch (err) {} } if (k && document.activeElement !== el) fkey = k; }
+  }).observe(app, { childList: true, subtree: true });
+})();
+
+/* ===== Shared dual-audience keyboard grammar across all Task 58 prototypes =====
+   Ctrl+J/K and j/k move selection, / opens Filter/Search, : opens a hidden-until-used
+   command bar, Enter runs the primary action, Ctrl+Enter writes/commits, Esc steps back.
+   Single-key shortcuts never fire while any text input/textarea/select has focus. */
+(function btSharedLayer(){
+  if (window.BT) return;
+  const app = document.getElementById('app');
+  if (!app) return;
+  const st = { mode: null, query: '', caret: null, filterActive: false, node: null, input: null, prefix: null, hint: null, modeEl: null, toastEl: null, toastTimer: null, lastFocus: null, hidden: new WeakMap(), busy: false };
+  const ITEM_SEL = '.sy-entry,.sy-pathrow,.dk-row,.dk-group,.ln-r,.sh-pcrow,.sh-node,.ex-row,.bk-row,.nt-row,.nt-menu .mrow,.pk-frow,.lk-holder,.dc-irow,.sy-regtbl tbody tr,.rnb-tbl tbody tr,.rn-tbl tbody tr,.tbl tbody tr,[data-bt-item]';
+
+  function buildNode(){
+    if (st.node) return;
+    const n = document.createElement('div');
+    n.id = 'btQuick'; n.className = 'bt-quick'; n.hidden = true; n.setAttribute('role', 'dialog');
+    n.innerHTML = '<span class="bt-mode" id="btMode">CMD</span><span class="bt-prefix" id="btPrefix">:</span><input class="bt-input" id="btInput" autocomplete="off" spellcheck="false" aria-label="Command"><span class="bt-hint" id="btHint">Enter run · Esc cancel</span>';
+    st.node = n; st.input = n.querySelector('#btInput'); st.prefix = n.querySelector('#btPrefix'); st.hint = n.querySelector('#btHint'); st.modeEl = n.querySelector('#btMode');
+    st.input.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); return; }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const v = st.input.value;
+        if (st.mode === 'filter') {
+          // Enter applies/closes the filter only; it never fires a destructive or network primary action.
+          st.query = v; st.filterActive = v.trim().length > 0;
+          if (typeof window.BT_FILTER !== 'function') applyGenericFilter(v);
+          close(true);
+        } else {
+          close(true);
+          runCommand(v);
+        }
+        return;
+      }
+    });
+    st.input.addEventListener('input', () => {
+      if (st.mode === 'filter') {
+        st.query = st.input.value;
+        try { st.caret = [st.input.selectionStart, st.input.selectionEnd]; } catch (err) { st.caret = null; }
+        st.filterActive = st.query.trim().length > 0;
+        applyFilter(st.query);
+      }
+    });
+  }
+  function ensureToast(){
+    if (st.toastEl) return;
+    const t = document.createElement('div'); t.className = 'bt-toast'; t.hidden = true; t.setAttribute('role', 'status'); st.toastEl = t;
+  }
+  function hint(msg){
+    ensureToast();
+    st.toastEl.textContent = msg;
+    if (st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    st.toastEl.hidden = false;
+    if (st.toastTimer) clearTimeout(st.toastTimer);
+    st.toastTimer = setTimeout(() => { if (st.toastEl) st.toastEl.hidden = true; }, 2400);
+  }
+  function attachOverlay(){
+    if (!st.node || !st.mode) return;
+    if (st.node.parentElement !== app) {
+      app.appendChild(st.node);
+      const c = st.caret;
+      try { st.input.focus(); if (st.mode === 'filter') { const p = c ? Math.min(c[0], st.input.value.length) : st.input.value.length; st.input.setSelectionRange(p, c ? Math.min(c[1], st.input.value.length) : p); } else st.input.setSelectionRange(st.input.value.length, st.input.value.length); } catch (err) {}
+    }
+  }
+  function open(mode, initial){
+    buildNode();
+    st.mode = mode;
+    const init = initial || '';
+    if (mode === 'filter') { st.query = init; st.caret = [init.length, init.length]; }
+    st.node.classList.toggle('bt-filter', mode === 'filter');
+    st.prefix.textContent = mode === 'filter' ? '/' : ':';
+    st.modeEl.textContent = mode === 'filter' ? 'FILTER' : 'CMD';
+    st.hint.textContent = mode === 'filter' ? 'Enter apply · Esc clear' : 'Enter run · Esc cancel';
+    st.input.placeholder = mode === 'filter' ? 'Filter or search… (Esc clears)' : 'w write · u undo · p problems · a all · r raw/regex · :hosts :env :reg :rename';
+    st.input.setAttribute('aria-label', mode === 'filter' ? 'Filter or search' : 'Command');
+    st.input.value = init;
+    st.node.hidden = false;
+    st.lastFocus = document.activeElement === document.body ? null : document.activeElement;
+    app.appendChild(st.node);
+    try { st.input.focus(); st.input.setSelectionRange(init.length, init.length); } catch (err) {}
+  }
+  function close(keepFilter){
+    if (st.mode === 'filter' && !keepFilter && st.query.trim()) st.filterActive = false;
+    st.mode = null;
+    if (st.node) st.node.hidden = true;
+    if (st.input && document.activeElement === st.input) { try { st.input.blur(); } catch (err) {} }
+  }
+  function applyGenericFilter(q){
+    const query = String(q || '').trim().toLowerCase();
+    app.querySelectorAll(ITEM_SEL).forEach(el => {
+      if (el.closest('#btQuick')) return;
+      if (!query) { const prev = st.hidden.get(el); if (prev !== undefined) { el.style.display = prev; st.hidden.delete(el); } return; }
+      const match = (el.innerText || '').toLowerCase().includes(query);
+      if (!st.hidden.has(el)) st.hidden.set(el, el.style.display || '');
+      el.style.display = match ? (st.hidden.get(el) || '') : 'none';
+    });
+  }
+  function applyFilter(q){
+    if (typeof window.BT_FILTER === 'function') { window.BT_FILTER(q); return; }
+    applyGenericFilter(q);
+  }
+  function dispatchSynthetic(key, extra){
+    const ev = new KeyboardEvent('keydown', Object.assign({ key, bubbles: true, cancelable: true }, extra || {}));
+    document.body.dispatchEvent(ev);
+    return ev;
+  }
+  function snapshot(){
+    return (app.innerHTML || '').length + ':' + (app.innerHTML || '').slice(0, 4000) + '|' + (document.activeElement ? document.activeElement.id + ':' + document.activeElement.className : '');
+  }
+  function focusables(){
+    return [...app.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')].filter(e => !e.disabled && e.offsetParent !== null && !e.closest('#btQuick') && e.type !== 'hidden');
+  }
+  function moveFocus(dir){
+    const list = focusables(); if (!list.length) return false;
+    const cur = document.activeElement; let i = list.indexOf(cur);
+    if (i < 0) i = dir > 0 ? -1 : list.length;
+    const next = list[(i + dir + list.length) % list.length];
+    if (next) { next.focus(); return true; }
+    return false;
+  }
+  function navigate(dir, ctrl){
+    const before = snapshot();
+    const hook = window.BT_KEYS && window.BT_KEYS[dir > 0 ? 'down' : 'up'];
+    let handled = false;
+    if (typeof hook === 'function') handled = hook(dir) !== false;
+    if (!handled) {
+      const ev = dispatchSynthetic(dir > 0 ? 'ArrowDown' : 'ArrowUp');
+      handled = ev.defaultPrevented || snapshot() !== before;
+    }
+    if (!handled && ctrl && !st.mode) moveFocus(dir);
+  }
+  function openSearch(){
+    if (typeof window.BT_SEARCH === 'function' && window.BT_SEARCH() !== false) return;
+    const own = [...app.querySelectorAll('[data-bt-search], input[type="search"], input.bt-filter')].find(e => e.offsetParent !== null && !e.closest('#btQuick'));
+    if (own) { own.focus(); if (own.select) own.select(); return; }
+    open('filter');
+  }
+  function runPrimary(){
+    if (typeof window.BT_PRIMARY === 'function' && window.BT_PRIMARY() !== false) return true;
+    const pri = [...app.querySelectorAll('.btn.pri, [data-bt-primary]')].find(b => !b.disabled && b.offsetParent !== null);
+    if (pri && pri.tagName === 'BUTTON') { pri.click(); return true; }
+    if (pri && typeof pri.click === 'function') { pri.click(); return true; }
+    return false;
+  }
+  function runCommit(){
+    if (typeof window.BT_COMMIT === 'function') { window.BT_COMMIT(); return; }
+    const before = snapshot();
+    const ev = dispatchSynthetic('Enter');
+    if (ev.defaultPrevented || snapshot() !== before) return;
+    runPrimary();
+  }
+  function runCommand(raw){
+    const c = String(raw || '').trim(); if (!c) return;
+    if (typeof window.BT_CMD === 'function' && window.BT_CMD(c) === true) return;
+    const lower = c.toLowerCase();
+    if (lower === 'cli') {
+      const b = app.querySelector('[data-bt-cli]');
+      if (b) { b.click(); return; }
+      hint('No CLI equivalent on this screen'); return;
+    }
+    if (lower === 'w' || lower === 'write') { runCommit(); return; }
+    if (lower === 'u' || lower === 'undo' || lower === 'restore') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /undo|restore/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('Nothing to undo or restore here'); return;
+    }
+    if (lower === 'p' || lower === 'problems') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /problem/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('No problems view on this screen'); return;
+    }
+    if (lower === 'a' || lower === 'all') {
+      st.query = ''; st.caret = null; st.filterActive = false;
+      if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (err) {} }
+      else applyGenericFilter('');
+      if (typeof window.BT_ALL === 'function' && window.BT_ALL() !== false) return;
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /^all\b/i.test(x.innerText.trim()));
+      if (b) { b.click(); return; }
+      hint('Filter cleared'); return;
+    }
+    if (lower === 'r' || lower === 'raw' || lower === 'regex') {
+      if (typeof window.BT_RAW === 'function' && window.BT_RAW(lower) !== false) return;
+      hint('Raw / regex view is not available on this screen'); return;
+    }
+    if (typeof window.BT_JUMP === 'function' && window.BT_JUMP(lower) === true) return;
+    const JUMPS = {
+      hosts: 'system-editors-b.html?screen=editors&state=hosts-list',
+      env: 'system-editors-b.html?screen=editors&state=env-edit',
+      reg: 'system-editors-b.html?screen=editors&state=registry',
+      rename: 'files-rename-a.html?screen=rename&state=preview',
+      peek: 'files-peek.html?screen=peek&state=picture',
+      resize: 'files-image.html?screen=image&state=resize',
+      locksmith: 'files-locksmith.html?screen=locksmith&state=locked',
+      foldermap: 'files-disk.html?screen=sizes&state=done',
+      extensions: 'files-extensions.html?screen=extensions&state=list',
+      backup: 'files-backup.html?screen=import&state=overview',
+      pair: 'system-shared.html?screen=pairing&state=show-code',
+      layout: 'system-shared.html?screen=layout&state=two',
+      connect: 'system-shared.html?screen=connection&state=connected',
+      awake: 'system-awake-theme.html?screen=awake&state=until',
+      theme: 'system-awake-theme.html?screen=theme&state=hours',
+      display: 'system-display-audio.html?screen=display&state=display',
+      audio: 'system-display-audio.html?screen=audio&state=audio'
+    };
+    if (JUMPS[lower]) { try { window.location.href = JUMPS[lower]; } catch (err) { hint('Jump :' + lower + ' failed'); } return; }
+    if (lower === 'q' || lower === 'close') { hint('Command bar closed'); return; }
+    hint('Unknown command :' + c + ' — try w u p a r, or :hosts :env :reg :rename');
+  }
+  function setFiltering(active){ st.filterActive = !!active; }
+  function clearFilter(){ st.query = ''; st.filterActive = false; if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (e) {} } else applyGenericFilter(''); }
+
+  window.BT = { open, openCmd: () => open('cmd'), openFilter: () => open('filter'), close: () => close(true), hint, clearFilter, isOpen: () => !!st.mode, runPrimary, runCommit, runCommand };
+
+  document.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key;
+    const lower = typeof key === 'string' ? key.toLowerCase() : '';
+    // Ctrl+J/K and Ctrl+Enter work even while the overlay filter or any other input is focused.
+    if (mod && !e.altKey && !e.shiftKey && (lower === 'j' || lower === 'k')) { e.preventDefault(); e.stopImmediatePropagation(); navigate(lower === 'j' ? 1 : -1, true); return; }
+    if (mod && key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); runCommit(); return; }
+    if (st.mode) return; // overlay input handles its own keys (typing j/k/a/:/ etc. stays normal text)
+    if (editable) return;
+    if (!mod && !e.altKey && !e.shiftKey && (key === 'j' || key === 'k')) {
+      if (app.querySelector('.backdrop')) return;
+      e.preventDefault(); e.stopImmediatePropagation(); navigate(key === 'j' ? 1 : -1, false); return;
+    }
+    if (!mod && key === '/') { e.preventDefault(); e.stopImmediatePropagation(); openSearch(); return; }
+    if (!mod && key === ':') { e.preventDefault(); e.stopImmediatePropagation(); open('cmd'); return; }
+  }, true);
+
+  // Window-level fallback after prototype handlers: Enter runs the primary action, Space toggles, Esc steps back.
+  window.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    if (st.mode) {
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); }
+      return;
+    }
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable)) return;
+    if (t && t.closest && t.closest('button,a,[role="button"],[role="switch"],label,[role="option"]')) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'Enter' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_PRIMARY === 'function') { if (window.BT_PRIMARY() !== false) e.preventDefault(); }
+      else if (runPrimary()) e.preventDefault();
+      return;
+    }
+    if (e.key === ' ' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_SPACE === 'function') { e.preventDefault(); window.BT_SPACE(); return; }
+      const before = snapshot(); const ev = dispatchSynthetic(' ');
+      if (ev.defaultPrevented || snapshot() !== before) e.preventDefault();
+      return;
+    }
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      e.preventDefault();
+      if (typeof window.BT_BACK === 'function') { if (window.BT_BACK() !== false) return; }
+      hint('Esc · nothing open to step back from here');
+    }
+  });
+
+  // Re-attach the transient overlay/toast and keep generic DOM filter applied after a prototype re-render.
+  new MutationObserver(() => {
+    if (st.mode) {
+      attachOverlay();
+      if (st.mode === 'filter' && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
+    }
+    if (st.toastEl && !st.toastEl.hidden && st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    if (st.filterActive && !st.mode && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
   }).observe(app, { childList: true, subtree: true });
 })();
 
@@ -751,20 +1042,26 @@ const CONFIG = {
     ]
   }
 };
-const CODE = ['9F3A', 'C71D', '4E8B', '2A60', '7D15', 'B9C4', '03E6', '8A2F']; // 32 hex chars = 128 bits
-const CODE_STR = CODE.join('');
-const S = { screen: 'pairing', state: 'show-code', entered: CODE.slice(), selPc: 0, toast: '', lock: false, wrap: true, extraKey: false };
+const CODES = [
+  ['K7QFM', '3M2XW', 'VDRTH', 'WA4TP', 'KQ2EJ', '7XJMC'],
+  ['M4K7Q', '2XW3M', 'THVDR', '4TPWA', '2EJKQ', 'XJMC7']
+]; // 6 groups of 5 base32 chars = 30 chars = 150 bits (A-Z, 2-7)
+let codeIdx = 0;
+let CODE = CODES[0].slice();
+let CODE_STR = CODE.join('');
+const S = { screen: 'pairing', state: 'show-code', entered: CODE.slice(), selPc: 'a', pcSel: 0, toast: '', lock: false, wrap: true, extraKey: false };
 window.onShellState = function (screen, state) {
+  codeIdx = 0; CODE = CODES[0].slice(); CODE_STR = CODE.join('');
   S.screen = screen; S.state = state; S.toast = '';
   S.entered = state === 'enter-code' ? CODE.slice() : CODE.map(() => '');
-  S.selPc = 0; S.lock = state === 'locked'; S.wrap = true; S.extraKey = state === 'four';
+  S.selPc = 'a'; S.pcSel = 0; S.lock = state === 'locked'; S.wrap = true; S.extraKey = state === 'four';
 };
 function pairingLeft() {
   if (S.state === 'show-code') {
     return `<div class="sh-card">
       <h3>${ic('shield')} Show this code on DESKTOP-OLIVER</h3>
       <div class="sh-code" aria-label="Pairing code">${CODE.map(g => `<b>${g}</b>`).join('<span class="dash">–</span>')}</div>
-      <div class="sh-meta"><span class="sh-pill">${ic('clock','sm')} Valid for 4:32</span><span class="sh-pill">${ic('lock','sm')} One use only</span><span class="sh-pill">${ic('key','sm')} 32 hex chars = 128 random bits</span></div>
+      <div class="sh-meta"><span class="sh-pill">${ic('clock','sm')} Valid for 4:32</span><span class="sh-pill">${ic('lock','sm')} One use only</span><span class="sh-pill">${ic('key','sm')} 30 base32 chars = 150 random bits</span></div>
       <div class="sh-steps">
         <div class="st"><b>1</b><span>On the other PC open <b>Shared PCs → Enter code</b>.</span></div>
         <div class="st"><b>2</b><span>Type this code there within 5 minutes. It works once.</span></div>
@@ -777,15 +1074,15 @@ function pairingLeft() {
     return `<div class="sh-card">
       <h3>${ic('key')} Enter the code from DESKTOP-7K2</h3>
       <p>The other PC shows a code like this. Type it here within 5 minutes; it works once and expires right after.</p>
-      <div class="sh-codeinput" role="group" aria-label="Pairing code">${CODE.map((_, i) => `<input data-ci="${i}" value="${esc(S.entered[i] || '')}" maxlength="4" aria-label="Code group ${i + 1}" autocomplete="off" spellcheck="false">`).join('<span class="dash">–</span>')}</div>
-      <div class="sh-steps"><div class="st"><b>1</b><span>Type 8 groups of 4 hex characters (128 bits) · Enter pairs</span></div><div class="st"><b>2</b><span>Each side proves the code with an HMAC over both fingerprints and its role</span></div><div class="st"><b>3</b><span>Mutual TLS 1.3 (TLS 1.2 ECDHE + AES-GCM on Windows 10) follows</span></div></div>
+      <div class="sh-codeinput" role="group" aria-label="Pairing code">${CODE.map((_, i) => `<input data-ci="${i}" value="${esc(S.entered[i] || '')}" maxlength="5" aria-label="Code group ${i + 1}" autocomplete="off" spellcheck="false">`).join('<span class="dash">–</span>')}</div>
+      <div class="sh-steps"><div class="st"><b>1</b><span>Type 6 groups of 5 base32 characters (150 bits) · Enter pairs</span></div><div class="st"><b>2</b><span>Each side proves the code with an HMAC over both fingerprints and its role</span></div><div class="st"><b>3</b><span>Mutual TLS 1.3 (TLS 1.2 ECDHE + AES-GCM on Windows 10) follows</span></div></div>
       <p class="tiny muted">A wrong code or a third PC in the middle fails the proof: nothing is trusted, nothing is remembered.</p>
     </div>`;
   }
   if (S.state === 'mismatch') {
     return `<div class="sh-card">
       <h3 style="color:var(--danger)">${ic('alert-circle')} Pairing failed</h3>
-      <div class="sh-codeinput" role="group" aria-label="Pairing code" style="opacity:.65">${CODE.map((g, i) => `<input value="${i === CODE.length - 1 ? '8A2E' : g}" disabled aria-label="Code group ${i + 1}">`).join('<span class="dash">–</span>')}</div>
+      <div class="sh-codeinput" role="group" aria-label="Pairing code" style="opacity:.65">${CODE.map((g, i) => `<input value="${i === CODE.length - 1 ? '7XJMD' : g}" disabled aria-label="Code group ${i + 1}">`).join('<span class="dash">–</span>')}</div>
       <p><b>The other PC could not prove it knows the code.</b> Nothing was trusted and the code is now used up. Another PC on the network cannot imitate your PC without knowing the code and both certificate fingerprints.</p>
       <div class="sh-meta"><span class="sh-pill bad">${ic('x','sm')} Man-in-the-middle check failed</span><span class="sh-pill">${ic('refresh','sm')} A new code is needed</span></div>
     </div>`;
@@ -801,19 +1098,25 @@ function pairingLeft() {
     <div class="sh-meta"><span class="sh-pill ok">${ic('key','sm')} 2 of 4 PCs paired</span><span class="sh-pill">${ic('lock','sm')} Private key non-exportable</span></div>
   </div>`;
 }
+function cliForShared() {
+  if (S.screen === 'pairing') return S.state === 'show-code' ? 'bloodtoys shared pair --show' : S.state === 'enter-code' ? 'bloodtoys shared pair --enter' : S.state === 'mismatch' ? 'bloodtoys shared pair --retry' : 'bloodtoys shared pair --list';
+  if (S.screen === 'layout') return 'bloodtoys shared layout --edit';
+  return 'bloodtoys shared connect --status';
+}
+function copyCli() { const cmd = cliForShared(); try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(cmd).catch(() => {}); } catch (e) {} S.toast = 'Copied CLI: ' + cmd; renderApp(); }
 function pairingRight() {
   if (S.state === 'show-code') {
-    return `<div class="tp-rhead"><h2>Pair another PC</h2><span class="spacer"></span><span class="badge info">Waiting for the other PC</span></div>
+    return `<div class="tp-rhead"><h2>Pair another PC</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge info">Waiting for the other PC</span></div>
       <div class="tp-rc scroll">
         <div class="sh-pcs"><div class="sh-pcrow"><span class="pi">${ic('monitor','sm')}</span><div class="grow"><div class="nm">DESKTOP-OLIVER · this PC</div><div class="sub">Certificate in the Windows key store · private key not exportable</div></div><span class="badge ok">Ready</span></div></div>
-        <div class="sy-card"><div class="ct">${ic('shield','sm')} Security of the code</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>At least 128 random bits from CNG; valid 5 minutes; one use</span></div><div class="ck ok">${ic('check-circle','sm')}<span>HMAC over both certificate fingerprints and its role</span></div><div class="ck ok">${ic('check-circle','sm')}<span>After pairing: only pinned certificates are accepted</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Listens only while Shared PCs is on, and only on private networks</span></div></div></div>
+        <div class="sy-card"><div class="ct">${ic('shield','sm')} Security of the code</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>At least 128 random bits from CNG (150-bit base32 code here); valid 5 minutes; one use</span></div><div class="ck ok">${ic('check-circle','sm')}<span>HMAC over both certificate fingerprints and its role</span></div><div class="ck ok">${ic('check-circle','sm')}<span>After pairing: only pinned certificates are accepted</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Listens only while Shared PCs is on, and only on private networks</span></div></div></div>
         <div class="sy-facts">Firewall rule made once through the one-time helper for <b>private profile, local subnet</b>, and removed together with the tool. Never on public networks.</div>
         <div class="im-actions"><button type="button" class="btn" data-act="new-code">${ic('refresh','sm')} New code</button><button type="button" class="btn pri" data-act="tab-pairing" data-v="enter-code">${ic('key','sm')} Enter code from other PC</button></div>
       </div>
       <div class="tp-hintbar">${caps(['Esc'])}<span>Close</span><span class="spacer"></span><span class="tiny muted">Pairing · 5 min · one use</span></div>`;
   }
   if (S.state === 'enter-code') {
-    return `<div class="tp-rhead"><h2>Pair with a code</h2><span class="spacer"></span><span class="badge warn">4:32 left</span></div>
+    return `<div class="tp-rhead"><h2>Pair with a code</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge warn">4:32 left</span></div>
       <div class="tp-rc scroll">
         <div class="sh-pcs"><div class="sh-pcrow"><span class="pi">${ic('monitor','sm')}</span><div class="grow"><div class="nm">This PC: DESKTOP-OLIVER</div><div class="sub">Will be paired as A · role is part of the proof</div></div></div></div>
         <div class="sy-card"><div class="ct">${ic('shield','sm')} What happens when you press Pair</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>Both sides send their certificate fingerprint and role, signed with the code</span></div><div class="ck ok">${ic('check-circle','sm')}<span>If either proof fails, nothing is trusted and the code is spent</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Then mutual TLS; certificates pinned on both sides</span></div></div></div>
@@ -822,19 +1125,19 @@ function pairingRight() {
       <div class="tp-hintbar">${caps(['Enter'])}<span>Pair</span>${caps(['Esc'])}<span>Cancel</span><span class="spacer"></span><span class="tiny muted">Wrong code → mismatch, nothing trusted</span></div>`;
   }
   if (S.state === 'mismatch') {
-    return `<div class="tp-rhead"><h2>Nothing was trusted</h2><span class="spacer"></span><span class="badge bad">Failed</span></div>
+    return `<div class="tp-rhead"><h2>Nothing was trusted</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge bad">Failed</span></div>
       <div class="tp-rc scroll">
-        <div class="sy-card"><div class="ct bad-ic">${ic('alert-circle','sm')} Why the proof failed</div><div class="sy-facts">One side could not prove it knows the 128-bit code over <b>both</b> certificate fingerprints and its own role. This is the same check that stops a man in the middle: an attacker who can see the network cannot answer the HMAC for the other PC's fingerprint.</div></div>
+        <div class="sy-card"><div class="ct bad-ic">${ic('alert-circle','sm')} Why the proof failed</div><div class="sy-facts">One side could not prove it knows the 150-bit code over <b>both</b> certificate fingerprints and its own role. This is the same check that stops a man in the middle: an attacker who can see the network cannot answer the HMAC for the other PC's fingerprint.</div></div>
         <div class="sy-card"><div class="ct">${ic('shield','sm')} What stayed safe</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>No certificate was pinned, no key was exchanged</span></div><div class="ck ok">${ic('check-circle','sm')}<span>The used code is invalid now; a new one is random again</span></div></div></div>
         <div class="im-actions"><button type="button" class="btn pri" data-act="tab-pairing" data-v="enter-code">${ic('refresh','sm')} Try again with a new code</button><button type="button" class="btn" data-act="tab-pairing" data-v="show-code">Show a new code</button></div>
       </div>
       <div class="tp-hintbar">${caps(['Tab'])}<span>Move</span>${caps(['Enter'])}<span>Try again</span><span class="spacer"></span><span class="tiny muted">Man-in-the-middle fails here</span></div>`;
   }
-  return `<div class="tp-rhead"><h2>Paired PCs</h2><span class="spacer"></span><span class="badge ok">2 of 4 paired</span></div>
+  return `<div class="tp-rhead"><h2>Paired PCs</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge ok">2 of 4 paired</span></div>
     <div class="tp-rc scroll">
       <div class="sh-pcs">
-        <div class="sh-pcrow"><span class="pi">${ic('monitor','sm')}</span><div class="grow"><div class="nm">DESKTOP-7K2 <span class="badge ok" style="margin-left:4px">Pinned today</span></div><div class="sub">Living room · 1 monitor · 192.168.1.24</div></div><button type="button" class="btn sm gho" data-act="unpair">Remove</button></div>
-        <div class="sh-pcrow"><span class="pi">${ic('monitor','sm')}</span><div class="grow"><div class="nm">LAPTOP-MIRA</div><div class="sub">Office · 2 Dec 2026 · 192.168.1.31</div></div><button type="button" class="btn sm gho" data-act="unpair">Remove</button></div>
+        <div class="sh-pcrow${S.pcSel === 0 ? ' sel' : ''}" data-pcrow="0"><span class="pi">${ic('monitor','sm')}</span><div class="grow"><div class="nm">DESKTOP-7K2 <span class="badge ok" style="margin-left:4px">Pinned today</span></div><div class="sub">Living room · 1 monitor · 192.168.1.24</div></div><button type="button" class="btn sm gho" data-act="unpair">Remove</button></div>
+        <div class="sh-pcrow${S.pcSel === 1 ? ' sel' : ''}" data-pcrow="1"><span class="pi">${ic('monitor','sm')}</span><div class="grow"><div class="nm">LAPTOP-MIRA</div><div class="sub">Office · 2 Dec 2026 · 192.168.1.31</div></div><button type="button" class="btn sm gho" data-act="unpair">Remove</button></div>
       </div>
       <div class="sy-card"><div class="ct">${ic('key','sm')} Pinned fingerprint · DESKTOP-7K2</div><div class="sh-fpbox">SHA-256 9F:3A:71:C4:0E:BB:52:18:6D:E0:44:9A:2F:C1:78:03:ED:6C:B1:20:4F:AA:95:17:8C:0D:33:E4:7B:62:1D:C2</div><div class="sy-facts">Only a certificate with this fingerprint is accepted. Unknown PCs are refused without showing a trust prompt.</div></div>
       <div class="im-actions"><button type="button" class="btn pri" data-act="tab-pairing" data-v="show-code">${ic('plus','sm')} Pair another PC</button><button type="button" class="btn" data-act="tab-layout">${ic('layout','sm')} Arrange screens</button></div>
@@ -876,7 +1179,7 @@ function layoutLeft() {
 }
 function layoutRight() {
   if (S.state === 'locked') {
-    return `<div class="tp-rhead"><h2>Locked to this PC</h2><span class="spacer"></span><span class="badge warn">${ic('lock','sm')} Control stays here</span></div>
+    return `<div class="tp-rhead"><h2>Locked to this PC</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge warn">${ic('lock','sm')} Control stays here</span></div>
       <div class="tp-rc scroll">
         <div class="sy-card"><div class="ct">${ic('lock','sm')} What locking does</div><div class="sy-facts">The pointer cannot leave this PC at any edge, even if it touches the edge of the screen. Other PCs keep showing “Connection paused by DESKTOP-OLIVER”.</div></div>
         <div class="sy-card"><div class="ct">${ic('keyboard','sm')} Hotkey</div><div class="sy-facts">${caps(['Ctrl','Alt','Space'])} toggles the lock from anywhere. The tray icon and the approved on-screen label show when it is on.</div></div>
@@ -885,7 +1188,7 @@ function layoutRight() {
       <div class="tp-hintbar">${caps(['Ctrl','Alt','Space'])}<span>Lock / unlock</span><span class="spacer"></span><span class="tiny muted">Selected: ${S.selPc === 'a' ? 'DESKTOP-OLIVER' : 'other PC'}</span></div>`;
   }
   const four = S.state === 'four';
-  return `<div class="tp-rhead"><h2>Layout of screens</h2><span class="spacer"></span><span class="badge ok">${four ? '4 PCs' : '2 PCs'}</span></div>
+  return `<div class="tp-rhead"><h2>Layout of screens</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge ok">${four ? '4 PCs' : '2 PCs'}</span></div>
     <div class="tp-rc scroll">
       <div class="sy-card"><div class="ct">${ic('layout','sm')} Arrange by dragging</div><div class="sy-facts">${four ? 'DESKTOP-OLIVER sits top-left with 2 monitors; DESKTOP-7K2 top-right, LAPTOP-MIRA bottom-left, SURFACE-KAI bottom-right.' : 'DESKTOP-OLIVER is on the left with 2 monitors, DESKTOP-7K2 on the right with 1. Drag a PC to change sides.'}</div></div>
       <div class="sh-optrow"><label class="im-check" style="min-height:0"><input type="checkbox" data-act="sh-wrap" ${S.wrap ? 'checked' : ''}><span>Wrap around screen edges</span></label></div>
@@ -930,7 +1233,7 @@ function connectionLeft() {
 }
 function connectionRight() {
   if (S.state === 'lost') {
-    return `<div class="tp-rhead"><h2>Link down</h2><span class="spacer"></span><span class="badge bad">${ic('wifi-off','sm')} Disconnected</span></div>
+    return `<div class="tp-rhead"><h2>Link down</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge bad">${ic('wifi-off','sm')} Disconnected</span></div>
       <div class="tp-rc scroll">
         <div class="sy-card"><div class="ct">${ic('shield','sm')} Release on a lost link</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>Receiving PC releases every key and mouse button within 1 s</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Controlling PC gets its pointer back immediately</span></div><div class="ck ok">${ic('check-circle','sm')}<span>The panic hotkey ${caps(['Ctrl','Alt','Esc'])} brings control back always</span></div></div></div>
         <div class="sy-card"><div class="ct">${ic('info','sm')} Why it dropped</div><div class="sy-facts">DESKTOP-7K2 stopped answering (sleep, Wi-Fi drop or cable). It wakes the link when it is back; pinned certificates mean no re-pairing is needed.</div></div>
@@ -939,7 +1242,7 @@ function connectionRight() {
       <div class="tp-hintbar">${caps(['Enter'])}<span>Reconnect</span>${caps(['Ctrl','Alt','Esc'])}<span>Panic: control back</span><span class="spacer"></span><span class="tiny muted">No stuck keys</span></div>`;
   }
   if (S.state === 'public') {
-    return `<div class="tp-rhead"><h2>Network block</h2><span class="spacer"></span><span class="badge warn">Public network</span></div>
+    return `<div class="tp-rhead"><h2>Network block</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge warn">Public network</span></div>
       <div class="tp-rc scroll">
         <div class="sy-card"><div class="ct">${ic('wifi-off','sm')} Why it is blocked</div><div class="sy-facts">Shared PCs listens only while the tool is on and only on private networks (Windows network category). A public network gets no listener and no firewall rule. The firewall rule is made once through the one-time helper for the private profile and local subnet, and removed with the tool.</div></div>
         <div class="sy-card"><div class="ct">${ic('shield','sm')} What is still safe</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>No port is open on this Wi-Fi</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Other PCs cannot see this PC or try to pair</span></div></div></div>
@@ -947,7 +1250,7 @@ function connectionRight() {
       </div>
       <div class="tp-hintbar">${caps(['Tab'])}<span>Move</span><span class="spacer"></span><span class="tiny muted">Private networks only</span></div>`;
   }
-  return `<div class="tp-rhead"><h2>Connection</h2><span class="spacer"></span><span class="badge ok">${ic('shield','sm')} Connected</span></div>
+  return `<div class="tp-rhead"><h2>Connection</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge ok">${ic('shield','sm')} Connected</span></div>
     <div class="tp-rc scroll">
       <div class="sh-pcs">
         <div class="sh-pcrow"><span class="pi">${ic('monitor','sm')}</span><div class="grow"><div class="nm">DESKTOP-7K2</div><div class="sub">Living room · 1 monitor · 192.168.1.24 · connected 12 min</div></div><span class="badge ok">Pinned</span></div>
@@ -975,11 +1278,12 @@ document.getElementById('app').addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (b && !b.disabled) {
     const act = b.dataset.act;
+    if (act === 'cli') { copyCli(); return; }
     if (act === 'tab-pairing') { shell.screen = 'pairing'; shell.state = b.dataset.v; updateView(true); return; }
     if (act === 'tab-layout') { shell.screen = 'layout'; shell.state = b.dataset.v || 'two'; updateView(true); return; }
     if (act === 'tab-connection') { shell.screen = 'connection'; shell.state = b.dataset.v; updateView(true); return; }
-    if (act === 'new-code') { S.toast = 'New code: 4B7E – 91C2 – D05A – 6F38 – 2E94 – A17B – C63D – 50F9 · valid 5:00 · one use'; renderApp(); return; }
-    if (act === 'pair-submit') { const ok = S.entered.join('') === CODE_STR; shell.state = ok ? 'paired' : 'mismatch'; updateView(true); if (ok) { S.toast = 'Paired with DESKTOP-7K2 · certificate pinned'; renderApp(); } return; }
+    if (act === 'new-code') { codeIdx = (codeIdx + 1) % CODES.length; CODE = CODES[codeIdx].slice(); CODE_STR = CODE.join(''); S.entered = CODE.slice(); S.toast = 'New code: ' + CODE.join(' – ') + ' · valid 5 min · one use'; renderApp(); return; }
+    if (act === 'pair-submit') { tryPair(); return; }
     if (act === 'unpair') { S.toast = 'Removed PC · its certificate is no longer accepted'; renderApp(); return; }
     if (act === 'lock-now') { shell.state = 'locked'; updateView(true); S.toast = 'Control locked to this PC · Ctrl+Alt+Space unlocks'; renderApp(); return; }
     if (act === 'unlock') { shell.state = 'two'; updateView(true); S.toast = 'Control unlocked · pointer can cross again'; renderApp(); return; }
@@ -988,12 +1292,14 @@ document.getElementById('app').addEventListener('click', e => {
     if (act === 'recheck-net') { S.toast = 'Still on “CoffeeShop” · Windows still marks it Public'; renderApp(); return; }
   }
   const pc = e.target.closest('[data-pc]');
-  if (pc) { S.selPc = pc.dataset.pc; renderApp(); }
+  if (pc) { S.selPc = pc.dataset.pc; renderApp(); return; }
+  const pr = e.target.closest('[data-pcrow]');
+  if (pr && !e.target.closest('button')) { S.pcSel = +pr.dataset.pcrow; renderApp(); }
 });
 document.getElementById('app').addEventListener('input', e => {
   const ci = e.target.dataset.ci;
   if (ci != null) {
-    const i = +ci; S.entered[i] = e.target.value.toUpperCase().replace(/[^0-9A-F]/g, '').slice(0, 4);
+    const i = +ci; S.entered[i] = e.target.value.toUpperCase().replace(/[^A-Z2-7]/g, '').slice(0, 5);
     renderApp();
     const el = document.querySelector('[data-ci="' + i + '"]'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
   }
@@ -1002,17 +1308,69 @@ document.getElementById('app').addEventListener('change', e => {
   if (e.target.dataset.act === 'sh-wrap') { S.wrap = e.target.checked; renderApp(); }
   if (e.target.dataset.act === 'sh-extra') { S.extraKey = e.target.checked; renderApp(); }
 });
+function tryPair() {
+  const ok = S.entered.join('') === CODE_STR;
+  shell.state = ok ? 'paired' : 'mismatch'; updateView(true);
+  if (ok) { S.toast = 'Paired with DESKTOP-7K2 · certificate pinned'; renderApp(); }
+}
+function layoutOrder() { return S.state === 'four' ? ['a','b','c','d'] : ['a','b']; }
+function moveLayout(dir) { const order = layoutOrder(); const i = order.indexOf(S.selPc); S.selPc = order[(i + dir + order.length) % order.length]; renderApp(); }
+function movePaired(dir) { const n = 2; S.pcSel = (S.pcSel + dir + n) % n; renderApp(); }
 document.addEventListener('keydown', e => {
   const tag = (e.target.tagName || '').toLowerCase();
   const onBtn = tag === 'button';
   if (tag === 'input') {
-    if (e.key === 'Enter' && S.screen === 'pairing' && S.state === 'enter-code') { e.preventDefault(); shell.state = S.entered.join('') === CODE_STR ? 'paired' : 'mismatch'; updateView(true); if (shell.state === 'paired') { S.toast = 'Paired with DESKTOP-7K2 · certificate pinned'; renderApp(); } return; }
+    if (e.key === 'Enter' && S.screen === 'pairing' && S.state === 'enter-code') { e.preventDefault(); tryPair(); return; }
     return;
   }
   if (onBtn && (e.key === ' ' || e.key === 'Enter')) return;
-  if (S.screen === 'pairing' && S.state === 'enter-code' && e.key === 'Enter') { e.preventDefault(); shell.state = 'paired'; updateView(true); S.toast = 'Paired with DESKTOP-7K2 · certificate pinned'; renderApp(); return; }
-  if (S.screen === 'layout' && S.state === 'locked' && e.key === 'Enter') { e.preventDefault(); const b = document.querySelector('[data-act="lock-now"]'); if (b) b.click(); return; }
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && S.screen === 'layout') { e.preventDefault(); moveLayout(e.key === 'ArrowDown' ? 1 : -1); return; }
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && S.screen === 'pairing' && S.state === 'paired') { e.preventDefault(); movePaired(e.key === 'ArrowDown' ? 1 : -1); return; }
+  if (S.screen === 'pairing' && S.state === 'enter-code' && e.key === 'Enter') { e.preventDefault(); tryPair(); return; }
+  if (S.screen === 'layout' && S.state === 'locked' && e.key === 'Enter') { e.preventDefault(); const b = document.querySelector('[data-act="unlock"]'); if (b) b.click(); return; }
 });
+
+/* Dual-audience hooks for the shared keyboard layer */
+function go(screen, state) { shell.screen = screen; shell.state = state; updateView(true); }
+window.BT_KEYS = {
+  down() {
+    if (S.screen === 'layout') { moveLayout(1); return true; }
+    if (S.screen === 'pairing' && S.state === 'paired') { movePaired(1); return true; }
+    return false;
+  },
+  up() {
+    if (S.screen === 'layout') { moveLayout(-1); return true; }
+    if (S.screen === 'pairing' && S.state === 'paired') { movePaired(-1); return true; }
+    return false;
+  }
+};
+window.BT_SPACE = () => {
+  if (S.screen === 'layout' && S.state !== 'locked') { S.wrap = !S.wrap; renderApp(); return; }
+};
+window.BT_BACK = () => {
+  if (S.screen === 'pairing' && S.state === 'show-code') { shell.state = 'paired'; updateView(true); S.toast = 'Pairing closed · code discarded'; renderApp(); return; }
+  if (S.screen === 'pairing' && S.state === 'enter-code') { shell.state = 'show-code'; updateView(true); return; }
+  if (S.screen === 'pairing' && S.state === 'mismatch') { shell.state = 'enter-code'; updateView(true); return; }
+  if (S.screen === 'layout' && S.state === 'locked') { shell.state = 'two'; updateView(true); return; }
+  if (S.screen === 'connection' && S.state === 'lost') { shell.state = 'connected'; updateView(true); return; }
+  if (S.screen === 'connection' && S.state === 'public') { shell.state = 'connected'; updateView(true); return; }
+};
+window.BT_CMD = c => {
+  const low = c.toLowerCase();
+  if (low === 'cli') { copyCli(); return true; }
+  if (low === 'pair' || low === 'hosts') { go('pairing', S.screen === 'pairing' && S.state === 'enter-code' ? 'enter-code' : 'show-code'); return true; }
+  if (low === 'layout') { go('layout', 'two'); return true; }
+  if (low === 'connect' || low === 'link') { go('connection', 'connected'); return true; }
+  if (low === 'w' || low === 'write') { if (S.screen === 'pairing' && S.state === 'enter-code') { tryPair(); } return true; }
+  if (low === 'u' || low === 'undo' || low === 'restore') { if (S.screen === 'connection') { go('connection', 'connected'); return true; } if (S.screen === 'layout') { go('layout', 'two'); return true; } return false; }
+  return false;
+};
+window.BT_JUMP = low => {
+  if (low === 'pair') { go('pairing', 'show-code'); return true; }
+  if (low === 'layout') { go('layout', 'two'); return true; }
+  if (low === 'connect') { go('connection', 'connected'); return true; }
+  return false;
+};
 
 boot();
 </script>

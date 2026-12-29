@@ -420,6 +420,20 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
 
 .toast{pointer-events:none}
+
+/* ===== Shared dual-audience keyboard layer: hidden-until-used command/filter bar ===== */
+.bt-quick{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:75;display:flex;align-items:center;gap:7px;width:min(550px,calc(100% - 22px));padding:5px 10px;border-radius:8px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 14px 34px rgba(0,0,0,.5),inset 0 0 0 1px var(--window-highlight);color:var(--text);font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(11.5px*var(--ts));line-height:1.3}
+.bt-quick[hidden]{display:none}
+.bt-quick .bt-prefix{font-weight:700;color:var(--warning);flex:none}
+.bt-quick.bt-filter .bt-prefix{color:var(--accent)}
+.bt-quick .bt-input{flex:1;min-width:0;background:none;border:0;outline:0!important;color:var(--text);font:inherit;height:calc(22px*var(--ts));padding:0}
+.bt-quick .bt-input::placeholder{color:var(--text-muted)}
+.bt-quick .bt-hint{font-size:calc(9.5px*var(--ts));color:var(--text-3);white-space:nowrap;flex:none}
+.bt-quick .bt-mode{flex:none;font-size:calc(9px*var(--ts));font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);border:1px solid var(--border);border-radius:4px;padding:2px 5px}
+.bt-toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);z-index:80;max-width:min(480px,calc(100% - 28px));padding:7px 11px;border-radius:6px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 10px 28px rgba(0,0,0,.45);color:var(--text);font-size:calc(11.5px*var(--ts));line-height:1.4;pointer-events:none;text-align:center}
+.bt-toast[hidden]{display:none}
+.bt-cli{font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(9.5px*var(--ts))}
+.app[data-theme="hc"] .bt-quick,.app[data-theme="hc"] .bt-toast{border-width:2px}
 /* ===== System editors B · Live diff ===== */
 .sy-tabs{display:flex;align-items:center;gap:2px;padding:0 10px;border-bottom:1px solid var(--divider);flex:none;min-height:36px;background:var(--panel)}
 .sy-tab{padding:7px 10px;border-bottom:2px solid transparent;font-size:calc(12px*var(--ts));color:var(--text-3);font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
@@ -732,7 +746,7 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
 
 /* Keep keyboard focus on the same control when a prototype re-renders its app. */
 (function focusKeeper(){
-  let fkey = null;
+  let fkey = null; let fsel = null;
   function keyOf(el){
     if (!el || !el.getAttribute) return null;
     if (el.id) return '#' + el.id;
@@ -751,17 +765,293 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
   }
   document.addEventListener('focusin', e => {
     const el = e.target;
-    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; }
+    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; if (el.tagName === 'INPUT' && el.type === 'text' && el.selectionStart != null) fsel = [el.selectionStart, el.selectionEnd]; }
   });
   const app = document.getElementById('app');
   if (!app) return;
+  window.btClearFocusKeeper = () => { fkey = null; fsel = null; };
   new MutationObserver(() => {
     if (!fkey) return;
     const ae = document.activeElement;
     if (ae && ae !== document.body && ae.isConnected && ae.closest && ae.closest('#app')) return;
     let el = null;
     try { el = app.querySelector(fkey); } catch (e) { el = null; }
-    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (k && document.activeElement !== el) fkey = k; }
+    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (el.tagName === 'INPUT' && el.type === 'text' && fsel) { try { el.setSelectionRange(fsel[0], fsel[1]); } catch (err) {} } if (k && document.activeElement !== el) fkey = k; }
+  }).observe(app, { childList: true, subtree: true });
+})();
+
+/* ===== Shared dual-audience keyboard grammar across all Task 58 prototypes =====
+   Ctrl+J/K and j/k move selection, / opens Filter/Search, : opens a hidden-until-used
+   command bar, Enter runs the primary action, Ctrl+Enter writes/commits, Esc steps back.
+   Single-key shortcuts never fire while any text input/textarea/select has focus. */
+(function btSharedLayer(){
+  if (window.BT) return;
+  const app = document.getElementById('app');
+  if (!app) return;
+  const st = { mode: null, query: '', caret: null, filterActive: false, node: null, input: null, prefix: null, hint: null, modeEl: null, toastEl: null, toastTimer: null, lastFocus: null, hidden: new WeakMap(), busy: false };
+  const ITEM_SEL = '.sy-entry,.sy-pathrow,.dk-row,.dk-group,.ln-r,.sh-pcrow,.sh-node,.ex-row,.bk-row,.nt-row,.nt-menu .mrow,.pk-frow,.lk-holder,.dc-irow,.sy-regtbl tbody tr,.rnb-tbl tbody tr,.rn-tbl tbody tr,.tbl tbody tr,[data-bt-item]';
+
+  function buildNode(){
+    if (st.node) return;
+    const n = document.createElement('div');
+    n.id = 'btQuick'; n.className = 'bt-quick'; n.hidden = true; n.setAttribute('role', 'dialog');
+    n.innerHTML = '<span class="bt-mode" id="btMode">CMD</span><span class="bt-prefix" id="btPrefix">:</span><input class="bt-input" id="btInput" autocomplete="off" spellcheck="false" aria-label="Command"><span class="bt-hint" id="btHint">Enter run · Esc cancel</span>';
+    st.node = n; st.input = n.querySelector('#btInput'); st.prefix = n.querySelector('#btPrefix'); st.hint = n.querySelector('#btHint'); st.modeEl = n.querySelector('#btMode');
+    st.input.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); return; }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const v = st.input.value;
+        if (st.mode === 'filter') {
+          // Enter applies/closes the filter only; it never fires a destructive or network primary action.
+          st.query = v; st.filterActive = v.trim().length > 0;
+          if (typeof window.BT_FILTER !== 'function') applyGenericFilter(v);
+          close(true);
+        } else {
+          close(true);
+          runCommand(v);
+        }
+        return;
+      }
+    });
+    st.input.addEventListener('input', () => {
+      if (st.mode === 'filter') {
+        st.query = st.input.value;
+        try { st.caret = [st.input.selectionStart, st.input.selectionEnd]; } catch (err) { st.caret = null; }
+        st.filterActive = st.query.trim().length > 0;
+        applyFilter(st.query);
+      }
+    });
+  }
+  function ensureToast(){
+    if (st.toastEl) return;
+    const t = document.createElement('div'); t.className = 'bt-toast'; t.hidden = true; t.setAttribute('role', 'status'); st.toastEl = t;
+  }
+  function hint(msg){
+    ensureToast();
+    st.toastEl.textContent = msg;
+    if (st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    st.toastEl.hidden = false;
+    if (st.toastTimer) clearTimeout(st.toastTimer);
+    st.toastTimer = setTimeout(() => { if (st.toastEl) st.toastEl.hidden = true; }, 2400);
+  }
+  function attachOverlay(){
+    if (!st.node || !st.mode) return;
+    if (st.node.parentElement !== app) {
+      app.appendChild(st.node);
+      const c = st.caret;
+      try { st.input.focus(); if (st.mode === 'filter') { const p = c ? Math.min(c[0], st.input.value.length) : st.input.value.length; st.input.setSelectionRange(p, c ? Math.min(c[1], st.input.value.length) : p); } else st.input.setSelectionRange(st.input.value.length, st.input.value.length); } catch (err) {}
+    }
+  }
+  function open(mode, initial){
+    buildNode();
+    st.mode = mode;
+    const init = initial || '';
+    if (mode === 'filter') { st.query = init; st.caret = [init.length, init.length]; }
+    st.node.classList.toggle('bt-filter', mode === 'filter');
+    st.prefix.textContent = mode === 'filter' ? '/' : ':';
+    st.modeEl.textContent = mode === 'filter' ? 'FILTER' : 'CMD';
+    st.hint.textContent = mode === 'filter' ? 'Enter apply · Esc clear' : 'Enter run · Esc cancel';
+    st.input.placeholder = mode === 'filter' ? 'Filter or search… (Esc clears)' : 'w write · u undo · p problems · a all · r raw/regex · :hosts :env :reg :rename';
+    st.input.setAttribute('aria-label', mode === 'filter' ? 'Filter or search' : 'Command');
+    st.input.value = init;
+    st.node.hidden = false;
+    st.lastFocus = document.activeElement === document.body ? null : document.activeElement;
+    app.appendChild(st.node);
+    try { st.input.focus(); st.input.setSelectionRange(init.length, init.length); } catch (err) {}
+  }
+  function close(keepFilter){
+    if (st.mode === 'filter' && !keepFilter && st.query.trim()) st.filterActive = false;
+    st.mode = null;
+    if (st.node) st.node.hidden = true;
+    if (st.input && document.activeElement === st.input) { try { st.input.blur(); } catch (err) {} }
+  }
+  function applyGenericFilter(q){
+    const query = String(q || '').trim().toLowerCase();
+    app.querySelectorAll(ITEM_SEL).forEach(el => {
+      if (el.closest('#btQuick')) return;
+      if (!query) { const prev = st.hidden.get(el); if (prev !== undefined) { el.style.display = prev; st.hidden.delete(el); } return; }
+      const match = (el.innerText || '').toLowerCase().includes(query);
+      if (!st.hidden.has(el)) st.hidden.set(el, el.style.display || '');
+      el.style.display = match ? (st.hidden.get(el) || '') : 'none';
+    });
+  }
+  function applyFilter(q){
+    if (typeof window.BT_FILTER === 'function') { window.BT_FILTER(q); return; }
+    applyGenericFilter(q);
+  }
+  function dispatchSynthetic(key, extra){
+    const ev = new KeyboardEvent('keydown', Object.assign({ key, bubbles: true, cancelable: true }, extra || {}));
+    document.body.dispatchEvent(ev);
+    return ev;
+  }
+  function snapshot(){
+    return (app.innerHTML || '').length + ':' + (app.innerHTML || '').slice(0, 4000) + '|' + (document.activeElement ? document.activeElement.id + ':' + document.activeElement.className : '');
+  }
+  function focusables(){
+    return [...app.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')].filter(e => !e.disabled && e.offsetParent !== null && !e.closest('#btQuick') && e.type !== 'hidden');
+  }
+  function moveFocus(dir){
+    const list = focusables(); if (!list.length) return false;
+    const cur = document.activeElement; let i = list.indexOf(cur);
+    if (i < 0) i = dir > 0 ? -1 : list.length;
+    const next = list[(i + dir + list.length) % list.length];
+    if (next) { next.focus(); return true; }
+    return false;
+  }
+  function navigate(dir, ctrl){
+    const before = snapshot();
+    const hook = window.BT_KEYS && window.BT_KEYS[dir > 0 ? 'down' : 'up'];
+    let handled = false;
+    if (typeof hook === 'function') handled = hook(dir) !== false;
+    if (!handled) {
+      const ev = dispatchSynthetic(dir > 0 ? 'ArrowDown' : 'ArrowUp');
+      handled = ev.defaultPrevented || snapshot() !== before;
+    }
+    if (!handled && ctrl && !st.mode) moveFocus(dir);
+  }
+  function openSearch(){
+    if (typeof window.BT_SEARCH === 'function' && window.BT_SEARCH() !== false) return;
+    const own = [...app.querySelectorAll('[data-bt-search], input[type="search"], input.bt-filter')].find(e => e.offsetParent !== null && !e.closest('#btQuick'));
+    if (own) { own.focus(); if (own.select) own.select(); return; }
+    open('filter');
+  }
+  function runPrimary(){
+    if (typeof window.BT_PRIMARY === 'function' && window.BT_PRIMARY() !== false) return true;
+    const pri = [...app.querySelectorAll('.btn.pri, [data-bt-primary]')].find(b => !b.disabled && b.offsetParent !== null);
+    if (pri && pri.tagName === 'BUTTON') { pri.click(); return true; }
+    if (pri && typeof pri.click === 'function') { pri.click(); return true; }
+    return false;
+  }
+  function runCommit(){
+    if (typeof window.BT_COMMIT === 'function') { window.BT_COMMIT(); return; }
+    const before = snapshot();
+    const ev = dispatchSynthetic('Enter');
+    if (ev.defaultPrevented || snapshot() !== before) return;
+    runPrimary();
+  }
+  function runCommand(raw){
+    const c = String(raw || '').trim(); if (!c) return;
+    if (typeof window.BT_CMD === 'function' && window.BT_CMD(c) === true) return;
+    const lower = c.toLowerCase();
+    if (lower === 'cli') {
+      const b = app.querySelector('[data-bt-cli]');
+      if (b) { b.click(); return; }
+      hint('No CLI equivalent on this screen'); return;
+    }
+    if (lower === 'w' || lower === 'write') { runCommit(); return; }
+    if (lower === 'u' || lower === 'undo' || lower === 'restore') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /undo|restore/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('Nothing to undo or restore here'); return;
+    }
+    if (lower === 'p' || lower === 'problems') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /problem/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('No problems view on this screen'); return;
+    }
+    if (lower === 'a' || lower === 'all') {
+      st.query = ''; st.caret = null; st.filterActive = false;
+      if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (err) {} }
+      else applyGenericFilter('');
+      if (typeof window.BT_ALL === 'function' && window.BT_ALL() !== false) return;
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /^all\b/i.test(x.innerText.trim()));
+      if (b) { b.click(); return; }
+      hint('Filter cleared'); return;
+    }
+    if (lower === 'r' || lower === 'raw' || lower === 'regex') {
+      if (typeof window.BT_RAW === 'function' && window.BT_RAW(lower) !== false) return;
+      hint('Raw / regex view is not available on this screen'); return;
+    }
+    if (typeof window.BT_JUMP === 'function' && window.BT_JUMP(lower) === true) return;
+    const JUMPS = {
+      hosts: 'system-editors-b.html?screen=editors&state=hosts-list',
+      env: 'system-editors-b.html?screen=editors&state=env-edit',
+      reg: 'system-editors-b.html?screen=editors&state=registry',
+      rename: 'files-rename-a.html?screen=rename&state=preview',
+      peek: 'files-peek.html?screen=peek&state=picture',
+      resize: 'files-image.html?screen=image&state=resize',
+      locksmith: 'files-locksmith.html?screen=locksmith&state=locked',
+      foldermap: 'files-disk.html?screen=sizes&state=done',
+      extensions: 'files-extensions.html?screen=extensions&state=list',
+      backup: 'files-backup.html?screen=import&state=overview',
+      pair: 'system-shared.html?screen=pairing&state=show-code',
+      layout: 'system-shared.html?screen=layout&state=two',
+      connect: 'system-shared.html?screen=connection&state=connected',
+      awake: 'system-awake-theme.html?screen=awake&state=until',
+      theme: 'system-awake-theme.html?screen=theme&state=hours',
+      display: 'system-display-audio.html?screen=display&state=display',
+      audio: 'system-display-audio.html?screen=audio&state=audio'
+    };
+    if (JUMPS[lower]) { try { window.location.href = JUMPS[lower]; } catch (err) { hint('Jump :' + lower + ' failed'); } return; }
+    if (lower === 'q' || lower === 'close') { hint('Command bar closed'); return; }
+    hint('Unknown command :' + c + ' — try w u p a r, or :hosts :env :reg :rename');
+  }
+  function setFiltering(active){ st.filterActive = !!active; }
+  function clearFilter(){ st.query = ''; st.filterActive = false; if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (e) {} } else applyGenericFilter(''); }
+
+  window.BT = { open, openCmd: () => open('cmd'), openFilter: () => open('filter'), close: () => close(true), hint, clearFilter, isOpen: () => !!st.mode, runPrimary, runCommit, runCommand };
+
+  document.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key;
+    const lower = typeof key === 'string' ? key.toLowerCase() : '';
+    // Ctrl+J/K and Ctrl+Enter work even while the overlay filter or any other input is focused.
+    if (mod && !e.altKey && !e.shiftKey && (lower === 'j' || lower === 'k')) { e.preventDefault(); e.stopImmediatePropagation(); navigate(lower === 'j' ? 1 : -1, true); return; }
+    if (mod && key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); runCommit(); return; }
+    if (st.mode) return; // overlay input handles its own keys (typing j/k/a/:/ etc. stays normal text)
+    if (editable) return;
+    if (!mod && !e.altKey && !e.shiftKey && (key === 'j' || key === 'k')) {
+      if (app.querySelector('.backdrop')) return;
+      e.preventDefault(); e.stopImmediatePropagation(); navigate(key === 'j' ? 1 : -1, false); return;
+    }
+    if (!mod && key === '/') { e.preventDefault(); e.stopImmediatePropagation(); openSearch(); return; }
+    if (!mod && key === ':') { e.preventDefault(); e.stopImmediatePropagation(); open('cmd'); return; }
+  }, true);
+
+  // Window-level fallback after prototype handlers: Enter runs the primary action, Space toggles, Esc steps back.
+  window.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    if (st.mode) {
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); }
+      return;
+    }
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable)) return;
+    if (t && t.closest && t.closest('button,a,[role="button"],[role="switch"],label,[role="option"]')) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'Enter' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_PRIMARY === 'function') { if (window.BT_PRIMARY() !== false) e.preventDefault(); }
+      else if (runPrimary()) e.preventDefault();
+      return;
+    }
+    if (e.key === ' ' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_SPACE === 'function') { e.preventDefault(); window.BT_SPACE(); return; }
+      const before = snapshot(); const ev = dispatchSynthetic(' ');
+      if (ev.defaultPrevented || snapshot() !== before) e.preventDefault();
+      return;
+    }
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      e.preventDefault();
+      if (typeof window.BT_BACK === 'function') { if (window.BT_BACK() !== false) return; }
+      hint('Esc · nothing open to step back from here');
+    }
+  });
+
+  // Re-attach the transient overlay/toast and keep generic DOM filter applied after a prototype re-render.
+  new MutationObserver(() => {
+    if (st.mode) {
+      attachOverlay();
+      if (st.mode === 'filter' && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
+    }
+    if (st.toastEl && !st.toastEl.hidden && st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    if (st.filterActive && !st.mode && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
   }).observe(app, { childList: true, subtree: true });
 })();
 
@@ -773,6 +1063,7 @@ const CONFIG = {
       { id: 'hosts-edit', label: 'Hosts · edit' },
       { id: 'env-edit', label: 'Env · PATH edit' },
       { id: 'registry', label: 'Registry · compare' },
+      { id: 'command', label: 'Command · : overlay' },
       { id: 'changes', label: 'Changes · full diff' },
       { id: 'admin', label: 'Admin prompt' },
       { id: 'uac', label: 'Windows asks' },
@@ -851,7 +1142,7 @@ function hostsWhatText() {
   pend.filter(p => p.kind === 'comment').forEach(p => parts.push(`comments out <b>${escA(p.text)}</b> so this file stops blocking it`));
   return parts.length ? parts.join(' · ') : '';
 }
-const S = { noReset: false, state: 'hosts-list', ctx: 'hosts', entries: cloneEntries(BASE_HOSTS), sel: 0, form: false, addr: '', names: '', comment: '', formErr: '', envScope: 'User', envRows: [], envSel: 0, regSel: 0, restoredMsg: '', saved: false, toast: '' };
+const S = { noReset: false, state: 'hosts-list', ctx: 'hosts', entries: cloneEntries(BASE_HOSTS), sel: 0, form: false, addr: '', names: '', comment: '', formErr: '', envScope: 'User', envRows: [], envSel: 0, regSel: 0, restoredMsg: '', saved: false, toast: '', query: '', cmdShown: false };
 function pendingHosts() {
   const out = [];
   S.entries.forEach((e, i) => {
@@ -872,13 +1163,15 @@ function resetFor(state) {
   S.envRows = BASE_ENV_PATH.map(r => ({ ...r })); if (state === 'env-edit') S.envRows.push({ v: NEW_PATH, scope: 'User', ok: true, isNew: true });
   S.sel = state === 'hosts-list' ? 0 : 4;
   S.envSel = state === 'env-edit' ? 8 : 0; S.regSel = 0; S.form = false; S.addr = ''; S.names = ''; S.comment = ''; S.formErr = '';
-  S.restoredMsg = ''; S.saved = (state === 'result' || state === 'restore'); S.toast = '';
+  S.restoredMsg = ''; S.saved = (state === 'result' || state === 'restore'); S.toast = ''; S.query = ''; S.cmdShown = false;
 }
 window.onShellState = function (screen, state) {
   const keep = S.noReset; S.noReset = false;
-  if (!keep) resetFor(state);
-  S.state = state;
+  const eff = state === 'command' ? 'hosts-edit' : state;
+  if (!keep) resetFor(eff);
+  S.state = eff;
   if (state === 'result') S.restoredMsg = '';
+  if (window.BT) { if (state !== 'command' && window.BT.isOpen()) window.BT.close(); }
 };
 function go(st) { shell.state = st; updateView(true); }
 function goKeep(st) { S.noReset = true; shell.state = st; updateView(true); }
@@ -896,16 +1189,51 @@ function titlebarHTML(badge) {
   return `<div class="titlebar"><span class="logo">B</span><span class="win-title">BloodToys</span><span class="tb-sep">System</span>${ic('chevron','sm')}<span class="small" style="font-weight:600">System editors</span>${badge ? `<span class="badge info" style="margin-left:6px">${badge}</span>` : ''}<div class="tb-actions"><button class="wbtn" aria-label="Minimize">—</button><button class="wbtn" aria-label="Maximize">□</button><button class="wbtn close" aria-label="Close">${ic('x')}</button></div></div>`;
 }
 function activeTab() { return S.ctx === 'env' ? 'env' : S.ctx === 'registry' ? 'registry' : 'hosts'; }
+function hostsVisible() { const q = S.query.trim().toLowerCase(); return S.entries.map((e, i) => ({ e, i })).filter(({ e }) => !q || (e.addr + ' ' + e.names.join(' ') + ' ' + (e.comment || '')).toLowerCase().includes(q)); }
+function envVisible() { const q = S.query.trim().toLowerCase(); return S.envRows.map((r, i) => ({ r, i })).filter(({ r }) => !q || (r.v + ' ' + r.scope + ' ' + (r.issueText || '')).toLowerCase().includes(q)); }
+function ensureVisibleSel() {
+  if (S.ctx === 'hosts') { const list = hostsVisible(); if (list.length && !list.some(x => x.i === S.sel)) S.sel = list[0].i; }
+  else if (S.ctx === 'env') { const list = envVisible(); if (list.length && !list.some(x => x.i === S.envSel)) S.envSel = list[0].i; }
+}
+function cliForCtx() {
+  if (S.ctx === 'env') return 'bloodtoys env path add "C:\\Tools\\ripgrep" --scope user --atomic --backup';
+  if (S.ctx === 'registry') return 'bloodtoys reg import setup-workstation.reg --backup';
+  return 'bloodtoys hosts apply --atomic --backup';
+}
+function copyCli() { const cmd = cliForCtx(); try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(cmd).catch(() => {}); } catch (e) {} S.toast = 'Copied CLI: ' + cmd; renderApp(); }
+function startWrite() {
+  if (S.state === 'hosts-list' || S.state === 'hosts-edit' || S.state === 'env-edit' || S.state === 'registry') {
+    if (pendingCount() > 0) goKeep('admin'); else { S.toast = 'No changes staged yet'; renderApp(); }
+    return;
+  }
+  if (S.state === 'changes') { goKeep('admin'); return; }
+  if (S.state === 'admin') { goKeep('uac'); return; }
+  if (S.state === 'uac') { goKeep('result'); return; }
+  if (S.state === 'result') { S.toast = 'Closed · the file stays as saved'; renderApp(); return; }
+  if (S.state === 'restore') { confirmRestore(); return; }
+}
+function moveSel(dir) {
+  if (S.ctx === 'hosts' && (S.state === 'hosts-list' || S.state === 'hosts-edit')) {
+    const list = hostsVisible().map(x => x.i); if (!list.length) return;
+    let k = list.indexOf(S.sel); if (k < 0) k = 0; k = Math.max(0, Math.min(list.length - 1, k + dir)); S.sel = list[k]; renderApp(); return;
+  }
+  if (S.ctx === 'env' && S.state === 'env-edit') {
+    const list = envVisible().map(x => x.i); if (!list.length) return;
+    let k = list.indexOf(S.envSel); if (k < 0) k = 0; k = Math.max(0, Math.min(list.length - 1, k + dir)); S.envSel = list[k]; renderApp(); return;
+  }
+  if (S.ctx === 'registry' && S.state === 'registry') { S.regSel = Math.max(0, Math.min(REG_CHANGES.length - 1, S.regSel + dir)); renderApp(); }
+}
 function leftHostsHTML() {
   const savedNow = S.state === 'result' || S.state === 'restore';
-  const rows = S.entries.map((e, i) => {
+  const vis = hostsVisible();
+  const rows = vis.map(({ e, i }) => {
     const pendingNew = e.isNew && !savedNow, pendingOff = !e.isNew && !e.on && !savedNow;
     const tag = pendingNew ? '<span class="sy-line-tag new">New</span>' : pendingOff ? '<span class="sy-line-tag chg">Off · pending</span>' : !e.on ? '<span class="sy-line-tag offtag">Off</span>' : '';
     return `<div class="sy-entry${i === S.sel ? ' sel' : ''}${e.on ? '' : ' off'}" data-entry="${i}" role="option" aria-selected="${i === S.sel}">
       <button type="button" class="sw" role="switch" aria-checked="${e.on}" aria-label="Turn ${e.on ? 'off' : 'on'} ${escA(e.addr + ' ' + e.names[0])}" data-act="toggle" data-i="${i}"></button>
       <div class="grow" style="min-width:0"><div class="sy-addr">${escA(e.addr)} <span class="sy-names">${escA(e.names.join(' '))}</span></div><div class="sy-comment">${e.comment ? escA(e.comment) : 'No comment'}${e.on ? '' : ' · commented out with #'}</div></div>
       ${tag}</div>`;
-  }).join('');
+  }).join('') || `<div class="sy-note" style="border:0">${ic('search','sm')}<span>No entries match the filter. Esc clears it.</span></div>`;
   const form = S.form ? `<div class="sy-form">
       <h3>New entry</h3>
       <div class="frow"><label for="syAddr">Address (IPv4 or IPv6)</label><input class="input" id="syAddr" data-f="addr" value="${escA(S.addr)}" placeholder="10.10.0.5" autocomplete="off" spellcheck="false"></div>
@@ -921,25 +1249,28 @@ function leftHostsHTML() {
 }
 function leftEnvHTML() {
   const rows = S.envRows;
-  const list = rows.map((r, i) => {
+  const vis = envVisible();
+  const list = vis.map(({ r, i }) => {
     let badge = '';
     if (r.isNew) badge = '<span class="sy-badge new">New</span>';
     else if (r.issue === 'missing') badge = '<span class="sy-badge warn">Missing</span>';
     else if (r.issue === 'unsafe') badge = `<span class="sy-badge warn">Unsafe</span>`;
     return `<div class="sy-pathrow${i === S.envSel ? ' sel' : ''}" data-env="${i}"><span class="pnum">${i + 1}</span><span class="pval">${escA(r.v)}</span>${badge}<span class="sy-badge mut">${r.scope}</span><span class="mini-acts"><button type="button" class="iconbtn" data-act="env-up" data-i="${i}" aria-label="Move ${escA(r.v)} up" ${i === 0 ? 'disabled' : ''}>${ic('arrowUp')}</button><button type="button" class="iconbtn" data-act="env-down" data-i="${i}" aria-label="Move ${escA(r.v)} down" ${i === rows.length - 1 ? 'disabled' : ''}>${ic('arrowDown')}</button><button type="button" class="iconbtn" data-act="env-remove" data-i="${i}" aria-label="Remove ${escA(r.v)}">${ic('x')}</button></span></div>`;
-  }).join('');
-  return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">PATH editor · User</span><span class="small muted">${rows.length} folders</span><span class="spacer"></span><button type="button" class="btn sm" data-act="env-add">${ic('plus','sm')} Add folder</button></div>
+  }).join('') || `<div class="sy-note" style="border:0">${ic('search','sm')}<span>No PATH rows match the filter. Esc clears it.</span></div>`;
+  return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">PATH editor · merged</span><span class="small muted">${S.query ? vis.length + ' of ' + rows.length + ' folders' : rows.length + ' folders'}</span><span class="spacer"></span><button type="button" class="btn sm" data-act="env-add">${ic('plus','sm')} Add folder</button></div>
     <div class="sy-list" role="listbox" aria-label="PATH folders">${list}</div>
-    <div class="sy-note">${ic('info','sm')}<span>%SystemRoot% stays unexpanded · REG_EXPAND_SZ kept · running programs keep their old values.</span></div></div>`;
+    <div class="sy-note">${ic('info','sm')}<span>Merged view as a new program sees it · origin shown per row (User or System). %SystemRoot% stays unexpanded · REG_EXPAND_SZ kept · running programs keep their old values.</span></div></div>`;
 }
 function leftRegistryHTML() {
-  const raw = REG_TEXT.map(l => {
+  const q = S.query.trim().toLowerCase();
+  const lines = REG_TEXT.filter(l => !q || l.toLowerCase().includes(q));
+  const raw = lines.map(l => {
     const cls = l.startsWith('[HKEY') ? 'c1' : l.startsWith('"') || l.startsWith('@') ? 'c2' : 'c5';
     return `<span class="${cls}">${escA(l)}</span>`;
   }).join('\n');
-  return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">setup-workstation.reg</span><span class="small muted">REGEDIT5 · UTF-16 LE</span><span class="spacer"></span><span class="badge">Read only</span></div>
-    <div class="pad-sm" style="flex:1;min-height:0;overflow:auto"><div class="codebox" style="white-space:pre;min-height:100%">${raw}</div></div>
-    <div class="sy-note">${ic('eye','sm')}<span>Viewing never writes. A .reg file can add autostart or change protection, so every write goes through the same changes sheet and admin helper.</span></div></div>`;
+  return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">setup-workstation.reg</span><span class="small muted">${q ? lines.length + ' of ' + REG_TEXT.length + ' lines' : 'REGEDIT5 · UTF-16 LE'}</span><span class="spacer"></span><span class="badge">Read only</span></div>
+    <div class="pad-sm" style="flex:1;min-height:0;overflow:auto"><div class="codebox" style="white-space:pre;min-height:100%">${raw || '(no lines match)'}</div></div>
+    <div class="sy-note">${ic('eye','sm')}<span>Viewing never writes. The text on the left is the whole file; the tree is the keys inside it. 32-bit and 64-bit views differ (WOW6432Node).</span></div></div>`;
 }
 function diffLinesHTML() {
   if (S.ctx === 'env') {
@@ -1001,7 +1332,7 @@ function livePaneHTML() {
   const files = { hosts: HOSTS_PATH, env: 'HKCU\\Environment · User Path', registry: 'setup-workstation.reg' };
   const backups = { hosts: 'hosts.bak-2026-12-29-1432', env: 'HKCU-Environment-2026-12-29-1432.reg', registry: 'reg-backup-2026-12-29-1432.reg' };
   if (isSaved) {
-    return `<div class="tp-rhead"><h2>Saved</h2><span class="spacer"></span><span class="badge ok">${ic('check')} ${n} written</span></div>
+    return `<div class="tp-rhead"><h2>Saved</h2><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge ok">${ic('check')} ${n} written</span></div>
       <div class="syb-body scroll">
         ${S.restoredMsg ? `<div class="sy-banner ok">${ic('check-circle')}<span><b>Restored.</b> ${escA(S.restoredMsg)}</span></div>` : `<div class="sy-banner ok">${ic('check-circle')}<span><b>Saved · ${n} change${n === 1 ? '' : 's'} written to ${escA(titles[S.ctx])}.</b></span></div>`}
         <div class="sy-card"><div class="ct ok-ic">${ic('check-circle')} Done</div><dl class="kv"><dt>Backup</dt><dd class="mono-sm">${backups[S.ctx]}</dd><dt>Encoding</dt><dd>${S.ctx === 'hosts' ? 'UTF-8 without BOM' : S.ctx === 'env' ? 'REG_EXPAND_SZ kept' : 'Windows import · backup exported first'}</dd><dt>Effect</dt><dd>${S.ctx === 'hosts' ? 'DNS cache flushed' : S.ctx === 'env' ? 'New programs see the new PATH' : 'Changes apply on next use'}</dd></dl></div>
@@ -1012,7 +1343,7 @@ function livePaneHTML() {
   }
   const expH = hostsWhatText();
   const exp = S.ctx === 'hosts' ? expH : S.ctx === 'env' ? `Adds ${NEW_PATH} to the end of User PATH` : `Adds a sign-in program, changes the .md handler, stores a setting`;
-  return `<div class="tp-rhead"><h2>Changes to be written</h2><span class="badge info" style="margin-left:4px">Live</span><span class="spacer"></span>${n ? `<span class="badge warn">${n} change${n === 1 ? '' : 's'}</span>` : '<span class="badge">0 changes</span>'}</div>
+  return `<div class="tp-rhead"><h2>Changes to be written</h2><span class="badge info" style="margin-left:4px">Live</span><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button>${n ? `<span class="badge warn">${n} change${n === 1 ? '' : 's'}</span>` : '<span class="badge">0 changes</span>'}</div>
     <div class="syb-body scroll">
       ${S.restoredMsg ? `<div class="sy-banner ok">${ic('check-circle')}<span><b>Restored.</b> ${escA(S.restoredMsg)}</span></div>` : ''}
       <div class="sy-filebar">${ic('file','sm')}<span class="mono">${escA(files[S.ctx])}</span><span class="spacer"></span><span>${ic('shield','sm')} Backup first</span></div>
@@ -1020,15 +1351,15 @@ function livePaneHTML() {
       <div class="sy-card"><div class="ct">${ic('info','sm')} What this will do</div><div class="sy-facts">${n ? (S.ctx === 'hosts' ? exp : escA(exp)) + '. Nothing else changes.' : 'Nothing staged yet. Edit the list on the left — every change appears here the moment you make it, before anything is written.'}</div></div>
       ${S.ctx === 'hosts' ? (() => { const ph = pendingHosts(); const bad = S.form && S.addr.trim() && !validAddr(S.addr.trim()); const empty = S.form && !S.addr.trim(); const msg = bad ? 'Address must be a valid IPv4 or IPv6 address' : empty ? 'Enter an IPv4 or IPv6 address' : (S.form ? 'Address is valid' : 'localhost unchanged · valid IPv4/IPv6'); return `<div class="sy-checks"><div class="ck ${bad ? 'bad' : empty ? 'warn' : 'ok'}">${ic(bad || empty ? 'alert-circle' : 'check-circle','sm')}<span>${msg} · ${ph.length} entr${ph.length === 1 ? 'y' : 'ies'} pending</span></div><div class="ck ok">${ic('check-circle','sm')}<span>31 unchanged lines stay byte for byte · UTF-8 without BOM</span></div></div>`; })() : S.ctx === 'env' ? `<div class="sy-checks"><div class="ck warn">${ic('alert-circle','sm')}<span>1 missing folder · 1 unsafe entry on System PATH</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Type REG_EXPAND_SZ kept · %SystemRoot% stays unexpanded</span></div></div>` : `<div class="sy-checks"><div class="ck warn">${ic('alert-circle','sm')}<span>Sensitive: starts sync.exe at sign-in (Run key)</span></div><div class="ck warn">${ic('alert-circle','sm')}<span>Sensitive: changes which app opens .md files</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Viewing never writes · New 2 · Changed 1 · Same 1</span></div></div>`}
     </div>
-    <div class="syb-writebar"><button type="button" class="btn" data-act="expand">${ic('maximize','sm')} Full diff</button><button type="button" class="btn pri" data-act="write" ${n ? '' : 'disabled'}>${ic('shield','sm')} ${verb} ${n} change${n === 1 ? '' : 's'}…</button></div>
-    <div class="tp-hintbar">${caps(['A']) + '<span>Add</span>' + caps(['↑','↓']) + '<span>Move</span>' + caps(['Space']) + '<span>On or off</span>' + caps(['Ctrl','Enter']) + '<span>Full diff</span>'}<span class="spacer"></span><span class="tiny muted">Live diff · 960 × 660</span></div>`;
+    <div class="syb-writebar"><button type="button" class="btn" data-act="expand">${ic('maximize','sm')} Raw diff :r</button><button type="button" class="btn pri" data-act="write" ${n ? '' : 'disabled'}>${ic('shield','sm')} ${verb} ${n} change${n === 1 ? '' : 's'}…</button></div>
+    <div class="tp-hintbar">${caps(['↑','↓']) + '<span>Move</span>' + caps(['Space']) + '<span>Toggle</span>' + caps(['/']) + '<span>Filter</span>' + caps([':']) + '<span>Commands</span>' + caps(['Ctrl','Enter']) + '<span>Write</span>'}<span class="spacer"></span><span class="tiny muted">Live diff · 960 × 660</span></div>`;
 }
 function sheetHTML() {
   const n = pendingCount();
   const titles = { hosts: 'Hosts', env: 'Environment', registry: 'Registry' };
   const verb = S.ctx === 'registry' ? 'Import' : 'Write';
   return `<div class="sy-sheet">
-    <div class="sy-sheet-head">${ic('maximize')}<div><h2>Changes to be written · full diff</h2><div class="tiny muted">${titles[S.ctx]} · every context line, same sheet for all three editors</div></div><span class="spacer"></span><span class="badge warn">${n} change${n === 1 ? '' : 's'}</span></div>
+    <div class="sy-sheet-head">${ic('maximize')}<div><h2>Raw full-file diff</h2><div class="tiny muted">${titles[S.ctx]} · every context line, same sheet for all three editors</div></div><span class="spacer"></span><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button><span class="badge warn">${n} change${n === 1 ? '' : 's'}</span></div>
     <div class="sy-sheet-body scroll">
       <div class="sy-diff" aria-label="Full diff">${fullDiffLinesHTML()}</div>
       <div class="sy-facts">${S.ctx === 'hosts' ? 'A backup (hosts.bak-2026-12-29-1432) is written first, then only the marked lines change. Written as UTF-8 without a BOM.' : S.ctx === 'env' ? 'A backup of HKCU\\Environment is exported first; only User Path changes.' : 'A backup of the affected keys is exported first; only this .reg file is imported.'}</div>
@@ -1081,13 +1412,12 @@ window.renderApp = function () {
   else if (S.state === 'uac') overlay = uacDialog();
   else if (S.state === 'restore') overlay = restoreDialog();
   app.innerHTML = `<div class="win">${titlebarHTML('Live diff')}${tabsHTML(activeTab())}${body}${overlay}${S.toast ? `<div class="toast ov-toast tp-toast" role="status">${ic('check','sm')}<span>${escA(S.toast)}</span></div>` : ''}</div>`;
+  if (window.BT && shell.state === 'command' && !S.cmdShown) { S.cmdShown = true; window.BT.open('cmd'); }
 };
 function openChanges() {
-  const has = S.ctx === 'registry' ? true : pendingCount() > 0;
-  if (!has) return;
   goKeep('changes');
 }
-function backToEditor() { goKeep(S.ctx === 'registry' ? 'registry' : S.ctx === 'env' ? 'env-edit' : 'hosts-edit'); }
+function backToEditor() { goKeep(S.ctx === 'registry' ? 'registry' : S.ctx === 'env' ? 'env-edit' : (pendingHosts().length ? 'hosts-edit' : 'hosts-list')); }
 function submitAdd() {
   const addr = S.addr.trim(), names = S.names.trim().split(/[\s,]+/).filter(Boolean);
   if (!validAddr(addr)) { S.formErr = 'Address must be a valid IPv4 or IPv6 address'; renderApp(); const el = document.getElementById('syAddr'); if (el) el.focus(); return; }
@@ -1123,6 +1453,7 @@ document.getElementById('app').addEventListener('click', e => {
   if (b && !b.disabled) {
     const act = b.dataset.act;
     if (act === 'tab') { go(b.dataset.v); return; }
+    if (act === 'cli') { copyCli(); return; }
     if (act === 'toggle') { const i = +b.dataset.i; S.entries[i].on = !S.entries[i].on; S.sel = i; syncHostsState(); renderApp(); return; }
     if (act === 'add-entry') { openAddForm(); return; }
     if (act === 'submit-add') { submitAdd(); return; }
@@ -1185,19 +1516,69 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (onBtn && (key === ' ' || key === 'Enter')) return;
-  if (modKey(e) && key === 'Enter') { e.preventDefault(); openChanges(); return; }
+  if (modKey(e) && key === 'Enter') { e.preventDefault(); startWrite(); return; }
+  const inEdit = (S.ctx === 'hosts' && (S.state === 'hosts-list' || S.state === 'hosts-edit')) || (S.ctx === 'env' && S.state === 'env-edit') || (S.ctx === 'registry' && S.state === 'registry');
+  if (inEdit && key === 'Enter' && !onBtn) { e.preventDefault(); startWrite(); return; }
+  if (inEdit && key === 'Escape' && !onBtn) {
+    if (S.query) { e.preventDefault(); S.query = ''; renderApp(); return; }
+    if (S.form) { e.preventDefault(); S.form = false; S.formErr = ''; renderApp(); return; }
+  }
+  if (inEdit && !onBtn && key.toLowerCase() === 'r' && !modKey(e)) { e.preventDefault(); openChanges(); return; }
   if (S.ctx === 'hosts' && (S.state === 'hosts-list' || S.state === 'hosts-edit')) {
     if (S.form) return;
     if (key.toLowerCase() === 'a') { e.preventDefault(); openAddForm(); return; }
-    if (key === 'ArrowDown') { e.preventDefault(); S.sel = Math.min(S.entries.length - 1, S.sel + 1); renderApp(); return; }
-    if (key === 'ArrowUp') { e.preventDefault(); S.sel = Math.max(0, S.sel - 1); renderApp(); return; }
+    if (key === 'ArrowDown') { e.preventDefault(); moveSel(1); return; }
+    if (key === 'ArrowUp') { e.preventDefault(); moveSel(-1); return; }
     if (key === ' ') { e.preventDefault(); if (S.entries[S.sel]) { S.entries[S.sel].on = !S.entries[S.sel].on; syncHostsState(); renderApp(); } return; }
   }
   if (S.ctx === 'env' && S.state === 'env-edit' && !onBtn) {
-    if (key === 'ArrowDown') { e.preventDefault(); S.envSel = Math.min(S.envRows.length - 1, S.envSel + 1); renderApp(); return; }
-    if (key === 'ArrowUp') { e.preventDefault(); S.envSel = Math.max(0, S.envSel - 1); renderApp(); return; }
+    if (key === 'ArrowDown') { e.preventDefault(); moveSel(1); return; }
+    if (key === 'ArrowUp') { e.preventDefault(); moveSel(-1); return; }
+  }
+  if (S.ctx === 'registry' && S.state === 'registry' && !onBtn) {
+    if (key === 'ArrowDown') { e.preventDefault(); moveSel(1); return; }
+    if (key === 'ArrowUp') { e.preventDefault(); moveSel(-1); return; }
   }
 });
+
+/* Dual-audience hooks for the shared keyboard layer */
+window.BT_SEARCH = () => { if (window.BT && window.BT.open) { window.BT.open('filter', S.query); return true; } return false; };
+window.BT_FILTER = q => { S.query = String(q || ''); ensureVisibleSel(); renderApp(); };
+window.BT_COMMIT = startWrite;
+window.BT_BACK = () => {
+  if (S.state === 'result') { S.toast = 'Closed · the file stays as saved'; renderApp(); return true; }
+  if (S.state === 'hosts-list' || S.state === 'hosts-edit' || S.state === 'env-edit' || S.state === 'registry') {
+    if (S.query) { S.query = ''; renderApp(); return true; }
+    if (S.form) { S.form = false; S.formErr = ''; renderApp(); return true; }
+  }
+  return false;
+};
+window.BT_RAW = () => { openChanges(); return true; };
+window.BT_CMD = c => {
+  const low = c.toLowerCase();
+  if (low === 'w' || low === 'write') { startWrite(); return true; }
+  if (low === 'u' || low === 'undo' || low === 'restore') {
+    if (S.state === 'result' || S.state === 'restore') { goKeep('restore'); }
+    else { S.toast = 'Nothing saved to restore yet'; renderApp(); }
+    return true;
+  }
+  if (low === 'r' || low === 'raw' || low === 'regex') { window.BT_RAW(); return true; }
+  if (low === 'p' || low === 'problems') { S.toast = 'Problems appear in the live diff as clashes or warnings'; renderApp(); return true; }
+  if (low === 'a' || low === 'all') { S.query = ''; ensureVisibleSel(); renderApp(); return true; }
+  if (low === 'hosts') { go('hosts-list'); return true; }
+  if (low === 'env' || low === 'environment') { go('env-edit'); return true; }
+  if (low === 'reg' || low === 'registry') { go('registry'); return true; }
+  if (low === 'rename') { try { window.location.href = 'files-rename-a.html?screen=rename&state=preview'; } catch (e) {} return true; }
+  if (low === 'cli') { copyCli(); return true; }
+  return false;
+};
+window.BT_JUMP = low => {
+  if (low === 'hosts') { go('hosts-list'); return true; }
+  if (low === 'env' || low === 'environment') { go('env-edit'); return true; }
+  if (low === 'reg' || low === 'registry') { go('registry'); return true; }
+  if (low === 'rename') { try { window.location.href = 'files-rename-a.html?screen=rename&state=preview'; } catch (e) {} return true; }
+  return false;
+};
 
 boot();
 </script>

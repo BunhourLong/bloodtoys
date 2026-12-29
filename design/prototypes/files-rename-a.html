@@ -420,6 +420,20 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
 
 .toast{pointer-events:none}
+
+/* ===== Shared dual-audience keyboard layer: hidden-until-used command/filter bar ===== */
+.bt-quick{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);z-index:75;display:flex;align-items:center;gap:7px;width:min(550px,calc(100% - 22px));padding:5px 10px;border-radius:8px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 14px 34px rgba(0,0,0,.5),inset 0 0 0 1px var(--window-highlight);color:var(--text);font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(11.5px*var(--ts));line-height:1.3}
+.bt-quick[hidden]{display:none}
+.bt-quick .bt-prefix{font-weight:700;color:var(--warning);flex:none}
+.bt-quick.bt-filter .bt-prefix{color:var(--accent)}
+.bt-quick .bt-input{flex:1;min-width:0;background:none;border:0;outline:0!important;color:var(--text);font:inherit;height:calc(22px*var(--ts));padding:0}
+.bt-quick .bt-input::placeholder{color:var(--text-muted)}
+.bt-quick .bt-hint{font-size:calc(9.5px*var(--ts));color:var(--text-3);white-space:nowrap;flex:none}
+.bt-quick .bt-mode{flex:none;font-size:calc(9px*var(--ts));font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);border:1px solid var(--border);border-radius:4px;padding:2px 5px}
+.bt-toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);z-index:80;max-width:min(480px,calc(100% - 28px));padding:7px 11px;border-radius:6px;background:var(--ov-bg);border:1px solid var(--ov-border);box-shadow:0 10px 28px rgba(0,0,0,.45);color:var(--text);font-size:calc(11.5px*var(--ts));line-height:1.4;pointer-events:none;text-align:center}
+.bt-toast[hidden]{display:none}
+.bt-cli{font-family:'Cascadia Mono',Consolas,monospace;font-size:calc(9.5px*var(--ts))}
+.app[data-theme="hc"] .bt-quick,.app[data-theme="hc"] .bt-toast{border-width:2px}
 /* ===== Bulk rename A · Workbench ===== */
 .rn-scroll{flex:1;min-height:0;overflow:auto;padding:0 0 6px}
 .rn-tbl{width:100%;border-collapse:collapse;font-size:calc(11px*var(--ts));table-layout:fixed}
@@ -471,6 +485,13 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-empty .eico{width:calc(46px*var(--ts));height:calc(46px*var(--ts));border-radius:11px;display:grid;place-items:center;background:var(--panel-2);border:1px solid var(--border);color:var(--text-3)}
 .rn-empty h3{font-size:calc(14px*var(--ts));font-weight:600;color:var(--text)}
 .rn-empty p{max-width:40ch;font-size:calc(12px*var(--ts));line-height:1.45}
+.rn-filterwrap{display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--divider);flex:none;background:var(--panel)}
+.rn-filterwrap .ico{width:calc(13px*var(--ts));height:calc(13px*var(--ts));color:var(--text-3);flex:none}
+.rn-filter{flex:1;min-width:0;height:calc(26px*var(--ts));border-radius:4px;border:1px solid var(--input-border);background:var(--input-bg);color:var(--text);padding:0 8px;font-size:calc(11px*var(--ts));outline:0}
+.rn-filter:focus{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.rn-regex{display:flex;flex-direction:column;gap:4px}
+.rn-regex .input{height:calc(27px*var(--ts));font:500 calc(10.5px*var(--ts))/1 'Cascadia Mono',Consolas,monospace}
+.rn-chiprow{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
 .app[data-theme="light"] .rn-tbl th{background:#fff}
 .app.huge .rn-tbl{min-width:600px}
 .app.huge .rn-scroll{max-height:420px}
@@ -686,7 +707,7 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
 
 /* Keep keyboard focus on the same control when a prototype re-renders its app. */
 (function focusKeeper(){
-  let fkey = null;
+  let fkey = null; let fsel = null;
   function keyOf(el){
     if (!el || !el.getAttribute) return null;
     if (el.id) return '#' + el.id;
@@ -705,20 +726,297 @@ function modKey(e){ return e.ctrlKey || e.metaKey; }
   }
   document.addEventListener('focusin', e => {
     const el = e.target;
-    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; }
+    if (el && el.closest && el.closest('#app')) { const k = keyOf(el); if (k) fkey = k; if (el.tagName === 'INPUT' && el.type === 'text' && el.selectionStart != null) fsel = [el.selectionStart, el.selectionEnd]; }
   });
   const app = document.getElementById('app');
   if (!app) return;
+  window.btClearFocusKeeper = () => { fkey = null; fsel = null; };
   new MutationObserver(() => {
     if (!fkey) return;
     const ae = document.activeElement;
     if (ae && ae !== document.body && ae.isConnected && ae.closest && ae.closest('#app')) return;
     let el = null;
     try { el = app.querySelector(fkey); } catch (e) { el = null; }
-    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (k && document.activeElement !== el) fkey = k; }
+    if (el && !el.disabled && el.offsetParent !== null) { const k = fkey; fkey = null; el.focus(); if (el.tagName === 'INPUT' && el.type === 'text' && fsel) { try { el.setSelectionRange(fsel[0], fsel[1]); } catch (err) {} } if (k && document.activeElement !== el) fkey = k; }
   }).observe(app, { childList: true, subtree: true });
 })();
 
+/* ===== Shared dual-audience keyboard grammar across all Task 58 prototypes =====
+   Ctrl+J/K and j/k move selection, / opens Filter/Search, : opens a hidden-until-used
+   command bar, Enter runs the primary action, Ctrl+Enter writes/commits, Esc steps back.
+   Single-key shortcuts never fire while any text input/textarea/select has focus. */
+(function btSharedLayer(){
+  if (window.BT) return;
+  const app = document.getElementById('app');
+  if (!app) return;
+  const st = { mode: null, query: '', caret: null, filterActive: false, node: null, input: null, prefix: null, hint: null, modeEl: null, toastEl: null, toastTimer: null, lastFocus: null, hidden: new WeakMap(), busy: false };
+  const ITEM_SEL = '.sy-entry,.sy-pathrow,.dk-row,.dk-group,.ln-r,.sh-pcrow,.sh-node,.ex-row,.bk-row,.nt-row,.nt-menu .mrow,.pk-frow,.lk-holder,.dc-irow,.sy-regtbl tbody tr,.rnb-tbl tbody tr,.rn-tbl tbody tr,.tbl tbody tr,[data-bt-item]';
+
+  function buildNode(){
+    if (st.node) return;
+    const n = document.createElement('div');
+    n.id = 'btQuick'; n.className = 'bt-quick'; n.hidden = true; n.setAttribute('role', 'dialog');
+    n.innerHTML = '<span class="bt-mode" id="btMode">CMD</span><span class="bt-prefix" id="btPrefix">:</span><input class="bt-input" id="btInput" autocomplete="off" spellcheck="false" aria-label="Command"><span class="bt-hint" id="btHint">Enter run · Esc cancel</span>';
+    st.node = n; st.input = n.querySelector('#btInput'); st.prefix = n.querySelector('#btPrefix'); st.hint = n.querySelector('#btHint'); st.modeEl = n.querySelector('#btMode');
+    st.input.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); return; }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const v = st.input.value;
+        if (st.mode === 'filter') {
+          // Enter applies/closes the filter only; it never fires a destructive or network primary action.
+          st.query = v; st.filterActive = v.trim().length > 0;
+          if (typeof window.BT_FILTER !== 'function') applyGenericFilter(v);
+          close(true);
+        } else {
+          close(true);
+          runCommand(v);
+        }
+        return;
+      }
+    });
+    st.input.addEventListener('input', () => {
+      if (st.mode === 'filter') {
+        st.query = st.input.value;
+        try { st.caret = [st.input.selectionStart, st.input.selectionEnd]; } catch (err) { st.caret = null; }
+        st.filterActive = st.query.trim().length > 0;
+        applyFilter(st.query);
+      }
+    });
+  }
+  function ensureToast(){
+    if (st.toastEl) return;
+    const t = document.createElement('div'); t.className = 'bt-toast'; t.hidden = true; t.setAttribute('role', 'status'); st.toastEl = t;
+  }
+  function hint(msg){
+    ensureToast();
+    st.toastEl.textContent = msg;
+    if (st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    st.toastEl.hidden = false;
+    if (st.toastTimer) clearTimeout(st.toastTimer);
+    st.toastTimer = setTimeout(() => { if (st.toastEl) st.toastEl.hidden = true; }, 2400);
+  }
+  function attachOverlay(){
+    if (!st.node || !st.mode) return;
+    if (st.node.parentElement !== app) {
+      app.appendChild(st.node);
+      const c = st.caret;
+      try { st.input.focus(); if (st.mode === 'filter') { const p = c ? Math.min(c[0], st.input.value.length) : st.input.value.length; st.input.setSelectionRange(p, c ? Math.min(c[1], st.input.value.length) : p); } else st.input.setSelectionRange(st.input.value.length, st.input.value.length); } catch (err) {}
+    }
+  }
+  function open(mode, initial){
+    buildNode();
+    st.mode = mode;
+    const init = initial || '';
+    if (mode === 'filter') { st.query = init; st.caret = [init.length, init.length]; }
+    st.node.classList.toggle('bt-filter', mode === 'filter');
+    st.prefix.textContent = mode === 'filter' ? '/' : ':';
+    st.modeEl.textContent = mode === 'filter' ? 'FILTER' : 'CMD';
+    st.hint.textContent = mode === 'filter' ? 'Enter apply · Esc clear' : 'Enter run · Esc cancel';
+    st.input.placeholder = mode === 'filter' ? 'Filter or search… (Esc clears)' : 'w write · u undo · p problems · a all · r raw/regex · :hosts :env :reg :rename';
+    st.input.setAttribute('aria-label', mode === 'filter' ? 'Filter or search' : 'Command');
+    st.input.value = init;
+    st.node.hidden = false;
+    st.lastFocus = document.activeElement === document.body ? null : document.activeElement;
+    app.appendChild(st.node);
+    try { st.input.focus(); st.input.setSelectionRange(init.length, init.length); } catch (err) {}
+  }
+  function close(keepFilter){
+    if (st.mode === 'filter' && !keepFilter && st.query.trim()) st.filterActive = false;
+    st.mode = null;
+    if (st.node) st.node.hidden = true;
+    if (st.input && document.activeElement === st.input) { try { st.input.blur(); } catch (err) {} }
+  }
+  function applyGenericFilter(q){
+    const query = String(q || '').trim().toLowerCase();
+    app.querySelectorAll(ITEM_SEL).forEach(el => {
+      if (el.closest('#btQuick')) return;
+      if (!query) { const prev = st.hidden.get(el); if (prev !== undefined) { el.style.display = prev; st.hidden.delete(el); } return; }
+      const match = (el.innerText || '').toLowerCase().includes(query);
+      if (!st.hidden.has(el)) st.hidden.set(el, el.style.display || '');
+      el.style.display = match ? (st.hidden.get(el) || '') : 'none';
+    });
+  }
+  function applyFilter(q){
+    if (typeof window.BT_FILTER === 'function') { window.BT_FILTER(q); return; }
+    applyGenericFilter(q);
+  }
+  function dispatchSynthetic(key, extra){
+    const ev = new KeyboardEvent('keydown', Object.assign({ key, bubbles: true, cancelable: true }, extra || {}));
+    document.body.dispatchEvent(ev);
+    return ev;
+  }
+  function snapshot(){
+    return (app.innerHTML || '').length + ':' + (app.innerHTML || '').slice(0, 4000) + '|' + (document.activeElement ? document.activeElement.id + ':' + document.activeElement.className : '');
+  }
+  function focusables(){
+    return [...app.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')].filter(e => !e.disabled && e.offsetParent !== null && !e.closest('#btQuick') && e.type !== 'hidden');
+  }
+  function moveFocus(dir){
+    const list = focusables(); if (!list.length) return false;
+    const cur = document.activeElement; let i = list.indexOf(cur);
+    if (i < 0) i = dir > 0 ? -1 : list.length;
+    const next = list[(i + dir + list.length) % list.length];
+    if (next) { next.focus(); return true; }
+    return false;
+  }
+  function navigate(dir, ctrl){
+    const before = snapshot();
+    const hook = window.BT_KEYS && window.BT_KEYS[dir > 0 ? 'down' : 'up'];
+    let handled = false;
+    if (typeof hook === 'function') handled = hook(dir) !== false;
+    if (!handled) {
+      const ev = dispatchSynthetic(dir > 0 ? 'ArrowDown' : 'ArrowUp');
+      handled = ev.defaultPrevented || snapshot() !== before;
+    }
+    if (!handled && ctrl && !st.mode) moveFocus(dir);
+  }
+  function openSearch(){
+    if (typeof window.BT_SEARCH === 'function' && window.BT_SEARCH() !== false) return;
+    const own = [...app.querySelectorAll('[data-bt-search], input[type="search"], input.bt-filter')].find(e => e.offsetParent !== null && !e.closest('#btQuick'));
+    if (own) { own.focus(); if (own.select) own.select(); return; }
+    open('filter');
+  }
+  function runPrimary(){
+    if (typeof window.BT_PRIMARY === 'function' && window.BT_PRIMARY() !== false) return true;
+    const pri = [...app.querySelectorAll('.btn.pri, [data-bt-primary]')].find(b => !b.disabled && b.offsetParent !== null);
+    if (pri && pri.tagName === 'BUTTON') { pri.click(); return true; }
+    if (pri && typeof pri.click === 'function') { pri.click(); return true; }
+    return false;
+  }
+  function runCommit(){
+    if (typeof window.BT_COMMIT === 'function') { window.BT_COMMIT(); return; }
+    const before = snapshot();
+    const ev = dispatchSynthetic('Enter');
+    if (ev.defaultPrevented || snapshot() !== before) return;
+    runPrimary();
+  }
+  function runCommand(raw){
+    const c = String(raw || '').trim(); if (!c) return;
+    if (typeof window.BT_CMD === 'function' && window.BT_CMD(c) === true) return;
+    const lower = c.toLowerCase();
+    if (lower === 'cli') {
+      const b = app.querySelector('[data-bt-cli]');
+      if (b) { b.click(); return; }
+      hint('No CLI equivalent on this screen'); return;
+    }
+    if (lower === 'w' || lower === 'write') { runCommit(); return; }
+    if (lower === 'u' || lower === 'undo' || lower === 'restore') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /undo|restore/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('Nothing to undo or restore here'); return;
+    }
+    if (lower === 'p' || lower === 'problems') {
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /problem/i.test(x.innerText));
+      if (b) { b.click(); return; }
+      hint('No problems view on this screen'); return;
+    }
+    if (lower === 'a' || lower === 'all') {
+      st.query = ''; st.caret = null; st.filterActive = false;
+      if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (err) {} }
+      else applyGenericFilter('');
+      if (typeof window.BT_ALL === 'function' && window.BT_ALL() !== false) return;
+      const b = [...app.querySelectorAll('button')].find(x => !x.disabled && x.offsetParent !== null && /^all\b/i.test(x.innerText.trim()));
+      if (b) { b.click(); return; }
+      hint('Filter cleared'); return;
+    }
+    if (lower === 'r' || lower === 'raw' || lower === 'regex') {
+      if (typeof window.BT_RAW === 'function' && window.BT_RAW(lower) !== false) return;
+      hint('Raw / regex view is not available on this screen'); return;
+    }
+    if (typeof window.BT_JUMP === 'function' && window.BT_JUMP(lower) === true) return;
+    const JUMPS = {
+      hosts: 'system-editors-b.html?screen=editors&state=hosts-list',
+      env: 'system-editors-b.html?screen=editors&state=env-edit',
+      reg: 'system-editors-b.html?screen=editors&state=registry',
+      rename: 'files-rename-a.html?screen=rename&state=preview',
+      peek: 'files-peek.html?screen=peek&state=picture',
+      resize: 'files-image.html?screen=image&state=resize',
+      locksmith: 'files-locksmith.html?screen=locksmith&state=locked',
+      foldermap: 'files-disk.html?screen=sizes&state=done',
+      extensions: 'files-extensions.html?screen=extensions&state=list',
+      backup: 'files-backup.html?screen=import&state=overview',
+      pair: 'system-shared.html?screen=pairing&state=show-code',
+      layout: 'system-shared.html?screen=layout&state=two',
+      connect: 'system-shared.html?screen=connection&state=connected',
+      awake: 'system-awake-theme.html?screen=awake&state=until',
+      theme: 'system-awake-theme.html?screen=theme&state=hours',
+      display: 'system-display-audio.html?screen=display&state=display',
+      audio: 'system-display-audio.html?screen=audio&state=audio'
+    };
+    if (JUMPS[lower]) { try { window.location.href = JUMPS[lower]; } catch (err) { hint('Jump :' + lower + ' failed'); } return; }
+    if (lower === 'q' || lower === 'close') { hint('Command bar closed'); return; }
+    hint('Unknown command :' + c + ' — try w u p a r, or :hosts :env :reg :rename');
+  }
+  function setFiltering(active){ st.filterActive = !!active; }
+  function clearFilter(){ st.query = ''; st.filterActive = false; if (typeof window.BT_FILTER === 'function') { try { window.BT_FILTER(''); } catch (e) {} } else applyGenericFilter(''); }
+
+  window.BT = { open, openCmd: () => open('cmd'), openFilter: () => open('filter'), close: () => close(true), hint, clearFilter, isOpen: () => !!st.mode, runPrimary, runCommit, runCommand };
+
+  document.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    const editable = tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key;
+    const lower = typeof key === 'string' ? key.toLowerCase() : '';
+    // Ctrl+J/K and Ctrl+Enter work even while the overlay filter or any other input is focused.
+    if (mod && !e.altKey && !e.shiftKey && (lower === 'j' || lower === 'k')) { e.preventDefault(); e.stopImmediatePropagation(); navigate(lower === 'j' ? 1 : -1, true); return; }
+    if (mod && key === 'Enter' && !e.shiftKey && !e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); runCommit(); return; }
+    if (st.mode) return; // overlay input handles its own keys (typing j/k/a/:/ etc. stays normal text)
+    if (editable) return;
+    if (!mod && !e.altKey && !e.shiftKey && (key === 'j' || key === 'k')) {
+      if (app.querySelector('.backdrop')) return;
+      e.preventDefault(); e.stopImmediatePropagation(); navigate(key === 'j' ? 1 : -1, false); return;
+    }
+    if (!mod && key === '/') { e.preventDefault(); e.stopImmediatePropagation(); openSearch(); return; }
+    if (!mod && key === ':') { e.preventDefault(); e.stopImmediatePropagation(); open('cmd'); return; }
+  }, true);
+
+  // Window-level fallback after prototype handlers: Enter runs the primary action, Space toggles, Esc steps back.
+  window.addEventListener('keydown', e => {
+    if (!e.isTrusted) return;
+    if (st.mode) {
+      if (e.key === 'Escape' && !e.defaultPrevented) { e.preventDefault(); if (st.mode === 'filter') { st.query = ''; st.caret = null; applyFilter(''); } close(true); }
+      return;
+    }
+    const t = e.target;
+    const tag = (t && t.tagName ? t.tagName : '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || (t && t.isContentEditable)) return;
+    if (t && t.closest && t.closest('button,a,[role="button"],[role="switch"],label,[role="option"]')) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'Enter' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_PRIMARY === 'function') { if (window.BT_PRIMARY() !== false) e.preventDefault(); }
+      else if (runPrimary()) e.preventDefault();
+      return;
+    }
+    if (e.key === ' ' && !mod && !e.altKey && !e.defaultPrevented) {
+      if (typeof window.BT_SPACE === 'function') { e.preventDefault(); window.BT_SPACE(); return; }
+      const before = snapshot(); const ev = dispatchSynthetic(' ');
+      if (ev.defaultPrevented || snapshot() !== before) e.preventDefault();
+      return;
+    }
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      e.preventDefault();
+      if (typeof window.BT_BACK === 'function') { if (window.BT_BACK() !== false) return; }
+      hint('Esc · nothing open to step back from here');
+    }
+  });
+
+  // Re-attach the transient overlay/toast and keep generic DOM filter applied after a prototype re-render.
+  new MutationObserver(() => {
+    if (st.mode) {
+      attachOverlay();
+      if (st.mode === 'filter' && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
+    }
+    if (st.toastEl && !st.toastEl.hidden && st.toastEl.parentElement !== app) app.appendChild(st.toastEl);
+    if (st.filterActive && !st.mode && typeof window.BT_FILTER !== 'function' && st.query.trim()) applyGenericFilter(st.query);
+  }).observe(app, { childList: true, subtree: true });
+})();
+
+const escA = esc;
 const CONFIG = {
   screens: [{ id: 'rename', label: 'Bulk rename' }],
   states: {
@@ -726,6 +1024,8 @@ const CONFIG = {
       { id: 'empty', label: 'Nothing selected' },
       { id: 'preview', label: 'Preview · 40 photos' },
       { id: 'problems', label: 'Problems · 3' },
+      { id: 'regex', label: 'Regex · :s pattern' },
+      { id: 'command', label: 'Command · : overlay' },
       { id: 'thousands', label: '12,480 files' },
       { id: 'applied', label: 'Applied · undo' },
       { id: 'cancelled', label: 'Cancelled half-way' },
@@ -741,7 +1041,7 @@ for (let i = 0; i < 40; i++) {
 const EXISTING = new Set(['2024-06-14 009.jpg', '2024-06-14 022.jpg']);
 const LOCKED_IDX = 33; // IMG_2074.jpg
 const LOCK_PROGRAM = 'Photos';
-const S = { state: 'preview', sel: 0, filter: 'all', dateOn: true, counterOn: true, skipped: new Set(), toast: '' };
+const S = { state: 'preview', sel: 0, filter: 'all', query: '', dateOn: true, counterOn: true, regexMode: false, regexExpr: 's/IMG_(\\d+)/2024-06-14_$1/', regexErr: '', skipped: new Set(), toast: '', cmdShown: false };
 let APPLIED_N = 0, CANCELLED_N = 0;
 function setState(st) { shell.state = st; updateView(true); }
 function computeRows(limit) {
@@ -749,10 +1049,15 @@ function computeRows(limit) {
   for (let i = 0; i < n; i++) {
     const p = PHOTOS[i];
     let name = p.old;
-    const parts = [];
-    if (S.dateOn) parts.push(p.date);
-    if (S.counterOn) parts.push(String(i + 1).padStart(3, '0'));
-    if (parts.length) name = parts.join(' ') + '.jpg';
+    if (S.regexMode) {
+      const m = S.regexExpr.match(/^s\/(.+?)\/(.*?)\/?$/);
+      if (m) { try { name = p.old.replace(new RegExp(m[1]), m[2]); } catch (e) { name = p.old; } }
+    } else {
+      const parts = [];
+      if (S.dateOn) parts.push(p.date);
+      if (S.counterOn) parts.push(String(i + 1).padStart(3, '0'));
+      if (parts.length) name = parts.join(' ') + '.jpg';
+    }
     rows.push({ i, old: p.old, neu: name, kind: 'ok', reason: '' });
   }
   // duplicate targets within the batch (only when counter is off)
@@ -779,24 +1084,33 @@ function counts() {
   rows.forEach(r => {
     if (r.kind === 'clash') clash++;
     else if (r.kind === 'locked') locked++;
-    else if (S.state === 'applied' || S.state === 'cancelled' || S.state === 'undone') { if (S.skipped.has(r.i) || r.neu === r.old) ok++; }
-    else { ok++; if (S.skipped.has(r.i)) userOff++; }
+    else {
+      ok++;
+      if (S.state === 'preview' || S.state === 'problems') {
+        if (S.skipped.has(r.i)) userOff++;
+        else if (r.neu !== r.old) change++;
+      }
+    }
   });
-  if (S.state === 'preview' || S.state === 'problems') change = ok - userOff;
   return { total: rows.length, change, ok, clash, locked, userOff };
 }
 window.onShellState = function (screen, state) {
-  S.state = state;
-  S.filter = state === 'problems' ? 'problems' : 'all';
-  S.sel = 0;
+  const eff = (state === 'regex' || state === 'command') ? 'preview' : state;
+  S.state = eff;
+  S.filter = eff === 'problems' ? 'problems' : 'all';
+  S.sel = 0; S.query = '';
   S.dateOn = true; S.counterOn = true;
+  S.regexMode = state === 'regex';
+  S.regexExpr = 's/IMG_(\\d+)/2024-06-14_$1/';
+  S.regexErr = '';
   S.skipped = new Set();
-  S.toast = '';
-  if (state === 'applied') { S.appliedRows = computeRows(); S.skipped = new Set(); APPLIED_N = S.appliedRows.filter(r => r.kind === 'ok').length; }
-  if (state === 'cancelled') {
+  S.toast = ''; S.cmdShown = false;
+  if (window.BT) window.BT.close();
+  if (eff === 'applied') { S.appliedRows = computeRows(); S.skipped = new Set(); APPLIED_N = S.appliedRows.filter(r => r.kind === 'ok' && r.neu !== r.old).length; }
+  if (eff === 'cancelled') {
     const rows = computeRows();
     S.cancelRenamed = new Set(); let k = 0;
-    rows.forEach(r => { if (r.kind === 'ok' && k < 18) { S.cancelRenamed.add(r.i); k++; } });
+    rows.forEach(r => { if (r.kind === 'ok' && r.neu !== r.old && k < 18) { S.cancelRenamed.add(r.i); k++; } });
     CANCELLED_N = k;
   }
 };
@@ -828,6 +1142,10 @@ function visibleRows() {
   if (S.state === 'cancelled') return rows;
   if (S.state === 'undone') return rows;
   if (S.filter === 'problems') rows = rows.filter(r => r.kind === 'clash' || r.kind === 'locked');
+  if (S.query.trim() && (S.state === 'preview' || S.state === 'problems')) {
+    const q = S.query.trim().toLowerCase();
+    rows = rows.filter(r => r.old.toLowerCase().includes(q) || r.neu.toLowerCase().includes(q));
+  }
   return rows;
 }
 function badgeFor() {
@@ -862,18 +1180,25 @@ function tableHTML() {
         <td><span class="rn-name rn-new" title="${esc(newName)}">${esc(newName)}</span></td>
         <td><span class="rn-st ${st.cls === 'done' ? 'ok' : st.cls === 'prob' ? 'bad' : st.cls === 'skip' ? 'mut' : 'ok'}">${esc(st.text)}</span></td>
       </tr>`;
-    }).join('')}</tbody>
+    }).join('')}${rows.length ? '' : `<tr><td colspan="5" style="padding:16px;text-align:center;color:var(--text-3);font-size:calc(11px*var(--ts))">No files match “${escA(S.query)}” · Esc clears the filter</td></tr>`}</tbody>
   </table>
   ${S.state === 'thousands' ? `<div class="pad-sm tiny muted" style="display:flex;gap:8px;align-items:center;padding:8px 10px">${ic('info','sm')} Showing 1–60 of 12,480 · preview stays smooth up to 50,000 items; typing updates visible rows in under 50 ms.</div>` : ''}`;
+}
+function cliCommand() {
+  if (S.regexMode) return `bloodtoys rename --expr "${S.regexExpr}" *.jpg`;
+  return `bloodtoys rename${S.dateOn ? ' --date' : ''}${S.counterOn ? ' --pad 3' : ''} *.jpg`;
+}
+function copyCli() {
+  const cmd = cliCommand();
+  try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(cmd).catch(() => {}); } catch (e) {}
+  S.toast = 'Copied CLI: ' + cmd; renderApp();
 }
 function recipeHTML() {
   const c = counts();
   const rule = (idx, key, title, val, on) => `<div class="rn-rule"><span class="idx">${idx}</span><div class="grow" style="min-width:0"><div class="rt">${title}</div><div class="rv">${val}</div></div><button type="button" class="sw" role="switch" aria-label="${title}" aria-checked="${on}" data-act="rule" data-v="${key}"></button></div>`;
   return `<div class="col gap6">
-    <span class="section-label" style="margin:0">Recipe · ${PHOTOS.length} photos</span>
-    ${rule(1, 'date', 'Date taken · EXIF', '$YYYY-$MM-$DD', S.dateOn)}
-    ${rule(2, 'counter', 'Counter', '\${start=1;increment=1;padding=3}', S.counterOn)}
-    <div class="row gap6" style="flex-wrap:wrap"><button type="button" class="btn sm gho" data-act="addrule">${ic('plus','sm')} Add rule</button><span class="tiny muted">Rules run top to bottom. PowerToys tokens work unchanged.</span></div>
+    <div class="row gap6" style="min-width:0"><span class="section-label" style="margin:0">Recipe · ${PHOTOS.length} photos</span><span class="spacer" style="flex:1"></span><button type="button" class="chipbtn" data-act="regex" aria-pressed="${S.regexMode}" title="Regex pattern mode (:s)">${ic('code','sm')} Regex :s</button><button type="button" class="chipbtn bt-cli" data-bt-cli data-act="cli" title="Copy equivalent CLI command">${ic('copy','sm')} CLI</button></div>
+    ${S.regexMode ? `<div class="rn-regex"><label class="lbl" for="rnExpr">Pattern · <span class="mono">:s/pattern/replacement/</span></label><input id="rnExpr" class="input" data-bt-search type="text" value="${escA(S.regexExpr)}" aria-label="Regex pattern" autocomplete="off" spellcheck="false"><span class="hint">${S.regexErr ? `<span class="err-text">${escA(S.regexErr)}</span>` : 'Edits update the preview live. Example: s/IMG_(\\d+)/2024-06-14_$1/ · tokens $1, $2 work as in Vim.'}</span></div>` : `${rule(1, 'date', 'Date taken · EXIF', '$YYYY-$MM-$DD', S.dateOn)}${rule(2, 'counter', 'Counter', '\${start=1;increment=1;padding=3}', S.counterOn)}<div class="row gap6" style="flex-wrap:wrap"><button type="button" class="btn sm gho" data-act="addrule">${ic('plus','sm')} Add rule</button><span class="tiny muted">Rules run top to bottom. PowerToys tokens work unchanged.</span></div>`}
   </div>`;
 }
 function actionHTML() {
@@ -902,7 +1227,7 @@ function hintHTML() {
   const k = (keys, label) => `<span class="row gap4" style="gap:4px">${caps(keys)}<span>${label}</span></span>`;
   if (S.state === 'empty') return k(['Win','Shift','R'], 'Open with files selected') + '<span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span>';
   if (S.state === 'applied' || S.state === 'cancelled') return k(['Ctrl','Z'], 'Undo') + k(['Enter'], 'Done') + '<span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span>';
-  return k(['↑','↓'], 'Move') + k(['Space'], 'Include or skip') + k(['P'], 'Problems') + k(['Enter'], S.state === 'undone' ? 'Rename again' : 'Rename') + '<span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span>';
+  return k(['↑','↓'], 'Move') + k(['Space'], 'Include or skip') + k(['/'], 'Filter') + k([':'], 'Commands') + k(['Enter'], S.state === 'undone' ? 'Rename again' : 'Rename') + '<span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span>';
 }
 window.renderApp = function () {
   const app = document.getElementById('app');
@@ -935,12 +1260,13 @@ window.renderApp = function () {
       <button type="button" class="chipbtn" data-act="filter" data-v="all" aria-pressed="${S.filter === 'all'}">All 40</button>
       <button type="button" class="chipbtn" data-act="filter" data-v="problems" aria-pressed="${S.filter === 'problems'}">Problems ${c.clash + c.locked}</button>
     </div>` : '';
-  const headTxt = S.state === 'preview' || S.state === 'problems' ? `${c.total} photos · ${S.state === 'problems' ? 'problems only' : S.filter === 'problems' ? 'problems only' : c.change + ' will change'}` : S.state === 'thousands' ? '12,480 files · 12,480 will change' : S.state === 'applied' ? `${APPLIED_N} renamed · ${c.clash + c.locked} skipped` : S.state === 'cancelled' ? `${CANCELLED_N} renamed · ${c.ok - CANCELLED_N} not started` : '40 restored · nothing changed';
+  const headTxt = S.state === 'preview' || S.state === 'problems' ? `${c.total} photos · ${S.state === 'problems' ? 'problems only' : S.filter === 'problems' ? 'problems only' : (S.regexMode ? 'regex · ' : '') + c.change + ' will change'}` : S.state === 'thousands' ? '12,480 files · 12,480 will change' : S.state === 'applied' ? `${APPLIED_N} renamed · ${c.clash + c.locked} skipped` : S.state === 'cancelled' ? `${CANCELLED_N} renamed · ${c.ok - CANCELLED_N} not started` : '40 restored · nothing changed';
   app.innerHTML = `<div class="win">
     <div class="titlebar"><span class="logo">B</span><span class="win-title">BloodToys</span><span class="tb-sep">Files</span>${ic('chevron','sm')}<span class="small" style="font-weight:600">Bulk rename</span><span class="badge info" style="margin-left:6px">Workbench</span><div class="tb-actions"><button class="wbtn" aria-label="Minimize">—</button><button class="wbtn" aria-label="Maximize">□</button><button class="wbtn close" aria-label="Close">${ic('x')}</button></div></div>
     <div class="tp-body">
       <section class="tp-left">
         <div class="tp-left-head"><span class="section-label" style="margin:0">Preview</span><span class="small muted">${esc(headTxt)}</span>${filters}</div>
+        ${(S.state === 'preview' || S.state === 'problems') ? `<div class="rn-filterwrap">${ic('search','sm')}<input id="rnFilter" class="rn-filter" data-bt-search type="text" placeholder="Filter files…  ( / )" aria-label="Filter files" value="${escA(S.query)}" autocomplete="off" spellcheck="false"><span class="tiny muted">${rows.length} shown</span></div>` : ''}
         <div class="rn-scroll">${tableHTML()}</div>
       </section>
       <section class="tp-right">
@@ -955,31 +1281,55 @@ window.renderApp = function () {
     </div>
     ${S.toast ? `<div class="toast ov-toast tp-toast" role="status">${ic('check','sm')}<span>${esc(S.toast)}</span></div>` : ''}
   </div>`;
+  if (window.BT && shell.state === 'command' && !S.cmdShown) { S.cmdShown = true; window.BT.open('cmd'); }
 };
 function doApply() {
   const c = counts();
-  if (S.state === 'undone') { S.state = 'applied'; S.appliedRows = computeRows(); APPLIED_N = S.appliedRows.filter(r => r.kind === 'ok').length; shell.state = 'applied'; renderBar(); renderApp(); return; }
+  if (S.state === 'undone') { S.state = 'applied'; S.appliedRows = computeRows(); APPLIED_N = S.appliedRows.filter(r => r.kind === 'ok' && r.neu !== r.old).length; shell.state = 'applied'; renderBar(); renderApp(); return; }
   if (S.state === 'thousands') { S.toast = 'Renamed 12,480 files · Undo available for 30 days'; renderApp(); return; }
   if (c.change === 0) return;
   const keep = S.skipped;
   const rows = computeRows();
   S.state = 'applied'; shell.state = 'applied';
-  APPLIED_N = rows.filter(r => r.kind === 'ok' && !keep.has(r.i)).length;
+  APPLIED_N = rows.filter(r => r.kind === 'ok' && r.neu !== r.old && !keep.has(r.i)).length;
   S.skipped = new Set();
-  S.toast = '';
+  S.toast = ''; S.query = '';
   renderBar(); renderApp();
 }
 function doUndo() {
   const prev = S.state;
-  S.state = 'undone'; shell.state = 'undone';
+  S.state = 'undone'; shell.state = 'undone'; S.query = '';
   S.toast = prev === 'cancelled' ? 'Undid ' + CANCELLED_N + ' renames · 40 original names are back' : 'Undid ' + APPLIED_N + ' renames · 40 original names are back';
+  renderBar(); renderApp();
+}
+function validateRegex() {
+  S.regexErr = '';
+  const m = S.regexExpr.match(/^s\/(.+?)\/(.*?)\/?$/);
+  if (!m) { S.regexErr = 'Use s/pattern/replacement/ · e.g. s/IMG_(\\d+)/2024-06-14_$1/'; return; }
+  try { new RegExp(m[1]); } catch (err) { S.regexErr = 'Invalid regular expression: ' + err.message; }
+}
+function setRegex(on) {
+  if (on && (S.state === 'applied' || S.state === 'cancelled' || S.state === 'undone' || S.state === 'thousands' || S.state === 'empty')) { S.toast = 'Open the preview to edit the pattern'; renderApp(); return; }
+  S.regexMode = !!on;
+  if (on) S.regexExpr = 's/IMG_(\\d+)/2024-06-14_$1/';
+  S.regexErr = ''; S.skipped = new Set(); S.sel = 0; S.filter = 'all'; S.state = 'preview';
+  shell.state = on ? 'regex' : 'preview';
+  renderBar(); renderApp();
+}
+function setFilterMode(v) {
+  if (!(S.state === 'preview' || S.state === 'problems')) { S.toast = 'Return to the preview to filter'; renderApp(); return; }
+  S.filter = v; S.sel = 0; if (v === 'all') S.query = '';
+  S.state = v === 'problems' ? 'problems' : 'preview';
+  shell.state = v === 'problems' ? 'problems' : (S.regexMode ? 'regex' : 'preview');
   renderBar(); renderApp();
 }
 document.getElementById('app').addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (b && !b.disabled) {
     const act = b.dataset.act;
-    if (act === 'filter') { S.filter = b.dataset.v; S.sel = 0; if (S.state === 'preview' || S.state === 'problems') { S.state = S.filter === 'problems' ? 'problems' : 'preview'; shell.state = S.state; renderBar(); } renderApp(); return; }
+    if (act === 'filter') { setFilterMode(b.dataset.v); return; }
+    if (act === 'regex') { setRegex(!S.regexMode); return; }
+    if (act === 'cli') { copyCli(); return; }
     if (act === 'skip') { const rows = visibleRows(); const r = rows[+b.dataset.row]; if (r && r.kind === 'ok') { if (S.skipped.has(r.i)) S.skipped.delete(r.i); else S.skipped.add(r.i); S.sel = +b.dataset.row; renderApp(); } return; }
     if (act === 'rule') { const v = b.dataset.v; if (v === 'date') S.dateOn = !S.dateOn; if (v === 'counter') S.counterOn = !S.counterOn; S.skipped = new Set(); S.sel = 0; S.toast = ''; renderApp(); return; }
     if (act === 'addrule') { S.toast = 'Add rule: Case · Trim · Insert · Remove by position · Date · Random · UUID · Parent folder · Photo fields · CSV list'; renderApp(); return; }
@@ -1002,7 +1352,7 @@ document.addEventListener('keydown', e => {
   if (modKey(e) && key.toLowerCase() === 'z') { if (S.state === 'applied' || S.state === 'cancelled') { e.preventDefault(); doUndo(); } return; }
   if (onButton && (key === ' ' || key === 'Enter')) return;
   if (S.state === 'empty') return;
-  if (key.toLowerCase() === 'p' && (S.state === 'preview' || S.state === 'problems')) { e.preventDefault(); setState(S.state === 'problems' ? 'preview' : 'problems'); return; }
+  if (key.toLowerCase() === 'p' && (S.state === 'preview' || S.state === 'problems')) { e.preventDefault(); setFilterMode(S.state === 'problems' ? 'all' : 'problems'); return; }
   if (S.state === 'preview' || S.state === 'problems') {
     const rows = visibleRows();
     if (key === 'ArrowDown') { e.preventDefault(); S.sel = Math.min(rows.length - 1, S.sel + 1); renderApp(); return; }
@@ -1012,6 +1362,65 @@ document.addEventListener('keydown', e => {
   } else if (key === 'Enter') { e.preventDefault(); if (S.state === 'applied') { S.toast = 'Closed · renames stay until you undo'; renderApp(); return; } if (S.state === 'cancelled') { S.toast = 'Closed · 18 renamed files stay until you undo them'; renderApp(); return; } doApply(); return; }
   if (S.state === 'undone' && key === 'Enter') { e.preventDefault(); doApply(); }
 });
+
+document.getElementById('app').addEventListener('input', e => {
+  const t = e.target;
+  if (t.id === 'rnFilter') { S.query = t.value; S.sel = 0; renderApp(); const el = document.getElementById('rnFilter'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } return; }
+  if (t.id === 'rnExpr') { S.regexExpr = t.value; S.regexErr = ''; validateRegex(); S.skipped = new Set(); S.sel = 0; renderApp(); const el = document.getElementById('rnExpr'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
+});
+document.getElementById('app').addEventListener('keydown', e => {
+  const id = e.target.id;
+  if (id === 'rnFilter') {
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); if (window.btClearFocusKeeper) window.btClearFocusKeeper(); e.target.blur(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (S.query) { S.query = ''; S.sel = 0; if (window.btClearFocusKeeper) window.btClearFocusKeeper(); renderApp(); } const el = document.getElementById('rnFilter'); if (el) el.blur(); return; }
+  }
+  if (id === 'rnExpr') {
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); doApply(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setRegex(false); return; }
+  }
+});
+
+/* Dual-audience hooks for the shared keyboard layer */
+window.BT_SEARCH = () => {
+  const el = document.getElementById('rnFilter') || document.getElementById('rnExpr');
+  if (el) { el.focus(); if (el.select) el.select(); return true; }
+  return false;
+};
+window.BT_BACK = () => {
+  if (S.query) { S.query = ''; S.sel = 0; renderApp(); return true; }
+  if (S.filter === 'problems') { setFilterMode('all'); return true; }
+  if (S.regexMode) { setRegex(false); return true; }
+  if (S.state === 'applied') { S.toast = 'Closed · renames stay until you undo'; renderApp(); return true; }
+  if (S.state === 'cancelled') { S.toast = 'Closed · 18 renamed files stay until you undo them'; renderApp(); return true; }
+  return false;
+};
+window.BT_COMMIT = () => {
+  if (S.state === 'preview' || S.state === 'problems') { doApply(); return; }
+  if (S.state === 'undone') { doApply(); return; }
+  if (S.state === 'applied') { S.toast = 'Closed · renames stay until you undo'; renderApp(); return; }
+  if (S.state === 'cancelled') { S.toast = 'Closed · 18 renamed files stay until you undo them'; renderApp(); return; }
+};
+window.BT_CMD = c => {
+  const low = c.toLowerCase();
+  if (low === 'w' || low === 'write') { window.BT_COMMIT(); return true; }
+  if (low === 'u' || low === 'undo') {
+    if (S.state === 'applied' || S.state === 'cancelled') doUndo();
+    else { S.toast = 'Nothing to undo yet'; renderApp(); }
+    return true;
+  }
+  if (low === 'p' || low === 'problems') { setFilterMode('problems'); return true; }
+  if (low === 'a' || low === 'all') { S.query = ''; setFilterMode('all'); return true; }
+  if (low === 'r' || low === 'regex' || low === 's' || low.startsWith('s/')) {
+    if (low.startsWith('s/')) {
+      if (S.state === 'applied' || S.state === 'cancelled' || S.state === 'undone' || S.state === 'thousands' || S.state === 'empty') { S.toast = 'Open the preview to edit the pattern'; renderApp(); return true; }
+      S.regexMode = true; S.regexExpr = c; validateRegex(); S.skipped = new Set(); S.sel = 0; S.state = 'preview'; shell.state = 'regex'; renderBar(); renderApp(); return true;
+    }
+    setRegex(!S.regexMode); return true;
+  }
+  if (low === 'rename') { S.query = ''; S.filter = 'all'; S.skipped = new Set(); S.sel = 0; S.regexMode = false; S.state = 'preview'; shell.state = 'preview'; renderBar(); renderApp(); return true; }
+  if (low === 'cli') { copyCli(); return true; }
+  return false;
+};
 
 boot();
 </script>
