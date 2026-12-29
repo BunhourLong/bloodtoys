@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Bulk rename A · Workbench ===== */
 .rn-scroll{flex:1;min-height:0;overflow:auto;padding:0 0 6px}
 .rn-tbl{width:100%;border-collapse:collapse;font-size:calc(11px*var(--ts));table-layout:fixed}
@@ -1007,7 +1009,7 @@ document.addEventListener('keydown', e => {
     if (key === 'ArrowUp') { e.preventDefault(); S.sel = Math.max(0, S.sel - 1); renderApp(); return; }
     if (key === ' ' && rows[S.sel] && rows[S.sel].kind === 'ok') { e.preventDefault(); const i = rows[S.sel].i; if (S.skipped.has(i)) S.skipped.delete(i); else S.skipped.add(i); renderApp(); return; }
     if (key === 'Enter' && (S.state === 'preview' || S.state === 'problems')) { e.preventDefault(); doApply(); return; }
-  } else if (key === 'Enter') { e.preventDefault(); if (S.state === 'applied' || S.state === 'cancelled') return; doApply(); return; }
+  } else if (key === 'Enter') { e.preventDefault(); if (S.state === 'applied') { S.toast = 'Closed · renames stay until you undo'; renderApp(); return; } if (S.state === 'cancelled') { S.toast = 'Closed · 18 renamed files stay until you undo them'; renderApp(); return; } doApply(); return; }
   if (S.state === 'undone' && key === 'Enter') { e.preventDefault(); doApply(); }
 });
 

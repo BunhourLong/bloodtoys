@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== New from template ===== */
 .nt-win{position:absolute;left:26px;top:34px;width:848px;height:566px;background:var(--win-bg);border:1px solid var(--win-border);border-radius:8px;box-shadow:0 18px 42px rgba(0,0,0,.36);overflow:hidden;color:var(--text);z-index:1;display:flex;flex-direction:column}
 .nt-win .mbar{height:30px;display:flex;align-items:center;gap:7px;padding:0 10px;background:var(--win-bar);border-bottom:1px solid var(--divider);font-size:11px;color:var(--text-2);flex:none}
@@ -464,6 +466,7 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .nt-created .ico{flex:none}
 .nt-created b{font-weight:600}
 .nt-toast{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:30}
+.nt-closed{position:absolute;left:50%;top:44%;transform:translate(-50%,-50%);z-index:9;background:var(--ov-bg);border:1px solid var(--ov-border);border-radius:8px;box-shadow:0 18px 44px rgba(0,0,0,.42);padding:14px 16px;display:flex;flex-direction:column;gap:8px;align-items:center;color:var(--text);max-width:340px;text-align:center}
 .app.huge .nt-menu{left:30%;width:60%}
 .app.huge .nt-dialog{left:4%;right:4%;width:auto;top:10px;bottom:10px;max-height:none;overflow:auto}
 .app.huge .nt-pointer{display:none}
@@ -766,7 +769,7 @@ function explorerHTML() {
   </div>`;
 }
 function menuHTML() {
-  if (S.state !== 'menu') return '';
+  if (S.state !== 'menu' || S.closed) return '';
   return `<svg class="nt-pointer" width="22" height="26" viewBox="0 0 22 26" aria-hidden="true"><path d="M2 1.5 19 12.8l-7.4 1.6-3.3 8.1L2 1.5Z" fill="currentColor" stroke="rgba(0,0,0,.75)" stroke-width="1.4" stroke-linejoin="round"/></svg>
     <div class="nt-menu" role="menu" aria-label="New from template">
       <div class="mh">${ic('sparkles','sm')} New from template</div>
@@ -811,7 +814,8 @@ function dialogHTML() {
 }
 window.renderApp = function () {
   const app = document.getElementById('app');
-  app.innerHTML = `${explorerHTML()}${menuHTML()}${dialogHTML()}${S.toast ? `<div class="toast ov-toast nt-toast" role="status">${ic('check','sm')}<span>${esc(S.toast)}</span></div>` : ''}`;
+  const closedBox = (S.state === 'menu' && S.closed) ? `<div class="nt-closed" role="status"><div style="font-weight:600">New from template closed</div><div class="tiny muted">Right-click → New from template opens it again, or press Enter.</div><button type="button" class="btn sm pri" data-act="open-menu">Open menu</button></div>` : '';
+  app.innerHTML = `${explorerHTML()}${menuHTML()}${closedBox}${dialogHTML()}${S.toast ? `<div class="toast ov-toast nt-toast" role="status">${ic('check','sm')}<span>${esc(S.toast)}</span></div>` : ''}`;
 };
 function doCreate() {
   const t = tplById(S.tpl), r = resolveName(t, S.vals);
@@ -828,7 +832,8 @@ document.getElementById('app').addEventListener('click', e => {
   }
   if (b && !b.disabled) {
     const act = b.dataset.act;
-    if (act === 'back') { S.state = 'menu'; shell.state = 'menu'; renderBar(); renderApp(); return; }
+    if (act === 'open-menu') { S.closed = false; S.toast = ''; renderApp(); return; }
+    if (act === 'back') { S.state = 'menu'; shell.state = 'menu'; S.closed = false; renderBar(); renderApp(); return; }
     if (act === 'create') { doCreate(); return; }
     if (act === 'rename-now') { S.toast = 'Opened Bulk rename with ' + resolveName(tplById(S.tpl), S.vals).name + ' selected'; renderApp(); return; }
     if (act === 'keep') { S.state = 'menu'; shell.state = 'menu'; S.toast = 'Kept ' + resolveName(tplById(S.tpl), S.vals).name; renderBar(); renderApp(); return; }
@@ -850,10 +855,14 @@ document.addEventListener('keydown', e => {
   const onBtn = tag === 'button';
   if (onBtn && (key === ' ' || key === 'Enter')) return;
   if (S.state === 'menu') {
+    if (S.closed) {
+      if (key === 'Enter' || key === ' ') { e.preventDefault(); S.closed = false; S.toast = ''; renderApp(); }
+      return;
+    }
     if (key === 'ArrowDown') { e.preventDefault(); S.sel = (S.sel + 1) % TEMPLATES.length; renderApp(); return; }
     if (key === 'ArrowUp') { e.preventDefault(); S.sel = (S.sel - 1 + TEMPLATES.length) % TEMPLATES.length; renderApp(); return; }
     if (key === 'Enter') { e.preventDefault(); S.tpl = TEMPLATES[S.sel].id; S.vals = defaults(); S.state = 'fill'; shell.state = 'fill'; renderBar(); renderApp(); const el = document.getElementById('ntDate'); if (el) el.focus(); return; }
-    if (key === 'Escape') { e.preventDefault(); S.toast = 'Menu closed · nothing was created'; renderApp(); return; }
+    if (key === 'Escape') { e.preventDefault(); S.closed = true; S.toast = 'Menu closed · nothing was created'; renderApp(); return; }
   } else if (S.state === 'fill' || S.state === 'collision') {
     if (key === 'Enter') { e.preventDefault(); doCreate(); return; }
     if (key === 'Escape') { e.preventDefault(); S.state = 'menu'; shell.state = 'menu'; renderBar(); renderApp(); return; }

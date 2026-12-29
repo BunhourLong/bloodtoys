@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== System editors A · Workbench ===== */
 .sy-tabs{display:flex;align-items:center;gap:2px;padding:0 10px;border-bottom:1px solid var(--divider);flex:none;min-height:36px;background:var(--panel)}
 .sy-tab{padding:7px 10px;border-bottom:2px solid transparent;font-size:calc(12px*var(--ts));color:var(--text-3);font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
@@ -846,7 +848,7 @@ function resetFor(state) {
   S.entries = state === 'hosts-list' ? cloneEntries(BASE_HOSTS) : jobEntries();
   S.envRows = BASE_ENV_PATH.map(r => ({ ...r })); if (state === 'env-edit') S.envRows.push({ v: NEW_PATH, scope: 'User', ok: true, isNew: true });
   S.sel = state === 'hosts-edit' ? 4 : (state === 'result' || state === 'restore' || state === 'admin' || state === 'uac' || state === 'changes' ? 4 : 0);
-  S.envSel = state === 'env-edit' ? 8 : 0;
+  S.envSel = state === 'env-edit' ? 8 : 0; S.envScope = 'New program';
   S.regSel = 0; S.form = false; S.addr = ''; S.names = ''; S.comment = ''; S.formErr = '';
   S.toast = ''; S.restoredMsg = ''; S.saved = false;
   if (state === 'result' || state === 'restore' || state === 'admin' || state === 'uac') { S.saved = (state === 'result' || state === 'restore'); }
@@ -866,6 +868,40 @@ function goKeep(st, ctx) {
   shell.state = st; updateView(true);
 }
 const escA = esc;
+function validAddr(a) {
+  a = String(a || '').trim();
+  if (!a) return false;
+  const v6 = a.replace(/%.*$/, '');
+  if (v6.includes(':')) {
+    const dbl = v6.indexOf('::');
+    if (dbl !== -1 && v6.indexOf('::', dbl + 1) !== -1) return false;
+    const parts = v6.split('::');
+    const seg = x => (x === '' ? [] : x.split(':'));
+    const groups = seg(parts[0]).concat(parts.length === 2 ? seg(parts[1]) : []);
+    if (parts.length === 1 && groups.length !== 8) return false;
+    let count = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (i === groups.length - 1 && g.includes('.')) { const p = g.split('.'); if (p.length !== 4 || !p.every(x => /^\d{1,3}$/.test(x) && +x >= 0 && +x <= 255)) return false; count += 2; }
+      else { if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return false; count += 1; }
+    }
+    return parts.length === 2 ? count <= 7 : count === 8;
+  }
+  const p = a.split('.');
+  if (p.length !== 4) return false;
+  return p.every(x => /^\d{1,3}$/.test(x) && +x >= 0 && +x <= 255);
+}
+function hostsWhatText() {
+  const pend = pendingHosts();
+  const parts = [];
+  pend.filter(p => p.kind === 'add').forEach(p => parts.push(`Added line <b>${escA(p.text)}</b> now resolves through this hosts file.`));
+  pend.filter(p => p.kind === 'comment').forEach(p => parts.push(`<b>${escA(p.text)}</b> will be commented out, so this file stops blocking it.`));
+  return parts.length ? parts.join(' ') + ' Nothing else changes.' : 'No changes are staged.';
+}
+function envVisible() {
+  const rows = S.envRows;
+  return rows.map((r, i) => ({ r, i })).filter(({ r }) => S.envScope === 'New program' || r.scope === S.envScope);
+}
 function tabsHTML(active) {
   const t = (id, label, icon, st) => `<button type="button" class="sy-tab" role="tab" aria-selected="${active === id}" data-act="tab" data-v="${st}">${ic(icon,'sm')}${label}</button>`;
   return `<div class="sy-tabs" role="tablist" aria-label="Editors">${t('hosts','Hosts','globe','hosts-list')}${t('env','Environment','sliders','env-edit')}${t('registry','Registry','package','registry')}<span class="note">${ic('lock','sm')} Opens without admin · asks only on save</span></div>`;
@@ -914,13 +950,18 @@ function hostsRightHTML() {
   } else {
     if (S.form) body += hostsFormHTML();
     else body += `<button type="button" class="btn" data-act="add-entry" style="width:100%">${ic('plus','sm')} Add entry</button>`;
-    const checks = [
-      { ok: true, t: 'Address is a valid IPv4 or IPv6' },
-      { ok: true, t: 'At most 9 names · no duplicates or contradictions' },
-      { ok: true, t: 'localhost is unchanged' },
-      S.formErr ? { ok: false, t: S.formErr } : null
-    ].filter(Boolean);
-    body += `<div class="sy-card"><div class="ct">${ic('shield','sm')} Checks</div><div class="sy-checks">${checks.map(c => `<div class="ck ${c.ok ? 'ok' : 'bad'}">${ic(c.ok ? 'check-circle' : 'alert-circle','sm')}<span>${escA(c.t)}</span></div>`).join('')}</div></div>`;
+    const checks = [];
+    if (S.form) {
+      const a = S.addr.trim(); const aOk = a ? validAddr(a) : null;
+      const names = S.names.trim().split(/[\s,]+/).filter(Boolean);
+      checks.push(aOk === null ? { cls: 'warn', t: 'Enter an IPv4 or IPv6 address' } : aOk ? { cls: 'ok', t: 'Address is a valid IPv4 or IPv6' } : { cls: 'bad', t: 'Address must be a valid IPv4 or IPv6 address' });
+      checks.push(names.length === 0 ? { cls: 'warn', t: 'Add 1–9 host names' } : names.length <= 9 ? { cls: 'ok', t: 'At most 9 names · no duplicates or contradictions' } : { cls: 'bad', t: 'At most 9 names per line' });
+      checks.push({ cls: 'ok', t: 'localhost is unchanged' });
+      if (S.formErr) checks.push({ cls: 'bad', t: S.formErr });
+    } else {
+      checks.push({ cls: 'ok', t: 'Address is a valid IPv4 or IPv6' }, { cls: 'ok', t: 'At most 9 names · no duplicates or contradictions' }, { cls: 'ok', t: 'localhost is unchanged' });
+    }
+    body += `<div class="sy-card"><div class="ct">${ic('shield','sm')} Checks</div><div class="sy-checks">${checks.map(c => `<div class="ck ${c.cls}">${ic(c.cls === 'ok' ? 'check-circle' : 'alert-circle','sm')}<span>${escA(c.t)}</span></div>`).join('')}</div></div>`;
     if (pend.length) {
       body += `<div class="sy-card"><div class="ct warn-ic">${ic('edit','sm')} Pending changes · ${pend.length}</div>
         <div class="sy-pend">${pend.map(p => p.kind === 'add' ? `<div class="pl add"><span class="sign">+</span><span>${escA(p.text)}</span></div>` : `<div class="pl chg"><span class="sign">~</span><span>${escA(p.text)}<br>→ commented out (# at the start)</span></div>`).join('')}</div>
@@ -939,17 +980,39 @@ function pendCountForResult() { return S.ctx === 'env' ? 1 : S.ctx === 'registry
 function hostsBodyHTML() {
   return `<div class="tp-body"><section class="tp-left">${hostsListHTML()}</section><section class="tp-right">${hostsRightHTML()}</section></div>`;
 }
+function envSavedHTML() {
+  const banner = S.restoredMsg ? `<div class="sy-banner ok">${ic('check-circle')}<span><b>Restored.</b> ${escA(S.restoredMsg)}</span></div>`
+    : `<div class="sy-banner ok">${ic('check-circle')}<span><b>Saved · 1 change written to Environment.</b> Backup kept first · new programs see the new PATH.</span></div>`;
+  return `<section class="tp-right">
+    <div class="tp-rhead"><h2>Environment · Path</h2><span class="spacer"></span><span class="badge ok">Saved</span></div>
+    ${banner}
+    <div class="tp-rc scroll">
+      <div class="sy-card"><div class="ct ok-ic">${ic('check-circle')} Saved</div>
+        <dl class="kv"><dt>Changes</dt><dd>1 folder added to User PATH</dd><dt>Backup</dt><dd class="mono-sm">HKCU-Environment-2026-12-29-1432.reg</dd><dt>Type</dt><dd><span class="mono-sm">REG_EXPAND_SZ</span> kept · %SystemRoot% unexpanded</dd><dt>Effect</dt><dd>New programs see the new PATH; running programs keep their old values</dd></dl></div>
+      <div class="sy-card"><div class="ct">${ic('info','sm')} What changed</div><div class="sy-facts"><b>C:\Tools\ripgrep</b> was added to the end of User PATH. WM_SETTINGCHANGE with “Environment” was broadcast with a time limit.</div></div>
+      <div class="rn-actions" style="display:flex;gap:7px;flex-wrap:wrap"><button type="button" class="btn pri" data-act="restore-open" style="flex:1;min-width:140px">${ic('undo')} Restore previous PATH</button><button type="button" class="btn" data-act="done" style="flex:1">${ic('check')} Done</button></div>
+      <div class="sy-facts">Restoring puts back the backup from 14:32 and keeps the current value as a backup too.</div>
+    </div>
+    <div class="tp-hintbar">${caps(['R'])}<span>Restore</span>${caps(['Enter'])}<span>Done</span><span class="spacer"></span><span class="tiny muted">Profiles can switch whole sets later</span></div>
+  </section>`;
+}
 function envBodyHTML() {
+  if (S.state === 'result' || S.state === 'restore') {
+    const rows = S.envRows;
+    const list = rows.map((r, i) => `<div class="sy-pathrow" data-env="${i}"><span class="pnum">${i + 1}</span><span class="pval">${escA(r.v)}</span><span class="sy-badge mut">${r.scope}</span><span class="mini-acts"><button type="button" class="iconbtn" disabled aria-label="Move up">${ic('arrowUp')}</button><button type="button" class="iconbtn" disabled aria-label="Move down">${ic('arrowDown')}</button><button type="button" class="iconbtn" disabled aria-label="Remove">${ic('x')}</button></span></div>`).join('');
+    return `<div class="tp-body"><section class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">PATH editor</span><span class="small muted">${rows.length} folders</span><span class="spacer"></span></div><div class="sy-list" role="listbox" aria-label="PATH folders">${list}</div><div class="sy-note">${ic('info','sm')}<span>One row per folder. %SystemRoot% stays unexpanded. Running programs keep their old values; new programs see the change after <b>WM_SETTINGCHANGE</b>.</span></div></section>${envSavedHTML()}</div>`;
+  }
   const rows = S.envRows;
   const pend = rows.some(r => r.isNew);
-  const sel = rows[Math.min(S.envSel, rows.length - 1)];
-  // reorder/select controls, up/down/remove
-  const list = rows.map((r, i) => {
+  const shown = envVisible();
+  const selIdx = shown.some(x => x.i === S.envSel) ? S.envSel : (shown[0] ? shown[0].i : 0);
+  const sel = rows[selIdx];
+  const list = shown.map(({ r, i }) => {
     let badge = '';
     if (r.isNew) badge = '<span class="sy-badge new">New</span>';
     else if (r.issue === 'missing') badge = `<span class="sy-badge warn">${ic('alert','sm')} Missing</span>`;
     else if (r.issue === 'unsafe') badge = `<span class="sy-badge warn">${ic('alert','sm')} Unsafe</span>`;
-    return `<div class="sy-pathrow${i === S.envSel ? ' sel' : ''}" data-env="${i}">
+    return `<div class="sy-pathrow${i === selIdx ? ' sel' : ''}" data-env="${i}">
       <span class="pnum">${i + 1}</span>
       <span class="pval">${escA(r.v)}</span>
       ${badge}
@@ -964,14 +1027,15 @@ function envBodyHTML() {
   const issues = [{ ok: true, t: 'No duplicate folders' }, { ok: true, t: 'One missing folder: C:\\Tools\\jq' }, { ok: true, t: 'One unsafe entry on System PATH: C:\\Users\\Public\\Tools is writable by any normal user' }];
   return `<div class="tp-body">
     <section class="tp-left">
-      <div class="tp-left-head"><span class="section-label" style="margin:0">PATH editor</span><span class="small muted">${rows.length} folders</span><span class="spacer"></span><button type="button" class="btn sm" data-act="env-add">${ic('plus','sm')} Add folder</button></div>
-      <div class="sy-list" role="listbox" aria-label="PATH folders">${list}</div>
+      <div class="tp-left-head"><span class="section-label" style="margin:0">PATH editor</span><span class="small muted">${S.envScope} · ${shown.length} folders</span><span class="spacer"></span><button type="button" class="btn sm" data-act="env-add">${ic('plus','sm')} Add folder</button></div>
+      <div class="sy-list" role="listbox" aria-label="PATH folders">${list || `<div class="sy-note">${ic('info','sm')}<span>No folders in this scope.</span></div>`}</div>
       <div class="sy-note">${ic('info','sm')}<span>One row per folder. %SystemRoot% stays unexpanded. Running programs keep their old values; new programs see the change after <b>WM_SETTINGCHANGE</b>.</span></div>
     </section>
     <section class="tp-right">
       <div class="tp-rhead"><h2>Environment · Path</h2><span class="spacer"></span>${pend ? '<span class="badge warn">1 pending</span>' : '<span class="badge">0 changes</span>'}</div>
       <div class="tp-rc scroll">
-        <div class="sy-scope"><div class="seg" role="group" aria-label="Variables scope">${['User', 'System', 'New program'].map(s => `<button type="button" data-act="env-scope" data-v="${s}" aria-pressed="${S.envScope === 'User'}">${s}</button>`).join('')}</div><span class="tiny muted">User variables are saved under HKCU\\Environment</span></div>
+        ${S.restoredMsg ? `<div class="sy-banner ok" style="border:1px solid var(--success-border);border-radius:6px">${ic('check-circle')}<span><b>Restored.</b> ${escA(S.restoredMsg)}</span></div>` : ''}
+        <div class="sy-scope"><div class="seg" role="group" aria-label="Variables scope">${['User', 'System', 'New program'].map(sc => `<button type="button" data-act="env-scope" data-v="${sc}" aria-pressed="${S.envScope === sc}">${sc}</button>`).join('')}</div><span class="tiny muted">${S.envScope === 'User' ? 'Stored under HKCU\\Environment' : S.envScope === 'System' ? 'Stored under HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment' : 'Merged result a new program would see · origin shown per row'}</span></div>
         <div class="sy-card"><div class="ct">${ic('sliders','sm')} Selected folder</div><div class="small" style="overflow-wrap:anywhere">${sel ? `<span class="mono-sm">${escA(sel.v)}</span> · ${sel.scope}${sel.issue ? ' · ' + escA(sel.issueText) : ''}${sel.isNew ? ' · staged new folder' : ''}` : '—'}</div></div>
         <div class="sy-card"><div class="ct">${ic('shield','sm')} Checks</div>
           <dl class="kv"><dt>Value type</dt><dd><span class="mono-sm">REG_EXPAND_SZ</span> · kept when edited</dd><dt>Length</dt><dd>${pend ? 824 : 812} of 32,767 characters</dd><dt>Old programs</dt><dd>Warn at 2,048 characters on PATH</dd></dl>
@@ -986,32 +1050,51 @@ function envBodyHTML() {
     </section>
   </div>`;
 }
+function regSavedHTML() {
+  const banner = S.restoredMsg ? `<div class="sy-banner ok">${ic('check-circle')}<span><b>Restored.</b> ${escA(S.restoredMsg)}</span></div>`
+    : `<div class="sy-banner ok">${ic('check-circle')}<span><b>Saved · 3 registry values written.</b> Backup exported first.</span></div>`;
+  return `<section class="tp-right">
+    <div class="tp-rhead"><h2>Registry import</h2><span class="spacer"></span><span class="badge ok">Saved</span></div>
+    ${banner}
+    <div class="tp-rc scroll">
+      <div class="sy-card"><div class="ct ok-ic">${ic('check-circle')} Saved</div>
+        <dl class="kv"><dt>Changes</dt><dd>3 values imported from setup-workstation.reg</dd><dt>Backup</dt><dd class="mono-sm">reg-backup-2026-12-29-1432.reg</dd><dt>Imported</dt><dd>SyncHelper (Run), .md handler, Theme</dd><dt>Effect</dt><dd>Applies on next use or sign-in</dd></dl></div>
+      <div class="sy-card"><div class="ct">${ic('info','sm')} What changed</div><div class="sy-facts">SyncHelper starts when you sign in, .md opens with Markdown.Document, and Contoso Editor Theme is 2. LastFolder was already the same and was not rewritten.</div></div>
+      <div class="rn-actions" style="display:flex;gap:7px;flex-wrap:wrap"><button type="button" class="btn pri" data-act="restore-open" style="flex:1;min-width:140px">${ic('undo')} Restore previous registry values</button><button type="button" class="btn" data-act="done" style="flex:1">${ic('check')} Done</button></div>
+      <div class="sy-facts">Restoring imports the exported backup from 14:32 and keeps the current values as a backup too.</div>
+    </div>
+    <div class="tp-hintbar">${caps(['R'])}<span>Restore</span>${caps(['Enter'])}<span>Done</span><span class="spacer"></span><span class="tiny muted">Writes need admin through the same helper</span></div>
+  </section>`;
+}
 function regBodyHTML() {
-  const counts = { New: 2, Changed: 1, Same: 1, Deleted: 0 };
-  const rows = REG_CHANGES.map((c, i) => `<tr class="${i === S.regSel ? 'sel' : ''}" data-reg="${i}" tabindex="-1">
+  const saved = S.state === 'result' || S.state === 'restore';
+  const regRows = REG_CHANGES.map((c, i) => `<tr class="${i === S.regSel ? 'sel' : ''}" data-reg="${i}" tabindex="-1">
     <td><span class="sy-badge ${c.kind === 'new' ? 'new' : c.kind === 'changed' ? 'warn' : 'mut'}">${c.kind === 'new' ? 'New' : c.kind === 'changed' ? 'Changed' : 'Same'}</span></td>
     <td><div class="sy-regkey">${escA(c.key)}</div><div class="small" style="font-weight:600">${escA(c.name)}</div><div class="tiny muted">${escA(c.note)}</div></td>
     <td><div class="sy-regkey">${c.kind === 'new' ? `<span class="sy-newv">${escA(c.val)}</span>` : c.kind === 'changed' ? `<span class="sy-oldv">${escA(c.oldv)}</span><br><span class="sy-newv">${escA(c.newv)}</span>` : escA(c.val)}</div></td>
   </tr>`).join('');
-  const raw = REG_TEXT.map((l, i) => {
+  const raw = REG_TEXT.map((l) => {
     const cls = l.startsWith('[HKEY') ? 'c1' : l.startsWith('"') || l.startsWith('@') ? 'c2' : 'c5';
     return `<span class="${cls}">${escA(l)}</span>`;
   }).join('\n');
-  return `<div class="tp-body">
-    <section class="tp-left">
+  const left = `<section class="tp-left">
       <div class="tp-left-head"><span class="section-label" style="margin:0">setup-workstation.reg</span><span class="small muted">REGEDIT5 · UTF-16 LE</span><span class="spacer"></span><span class="badge">Read only</span></div>
       <div class="pad-sm" style="flex:1;min-height:0;overflow:auto"><div class="codebox" style="white-space:pre;min-height:100%">${raw}</div></div>
       <div class="sy-note">${ic('eye','sm')}<span>Viewing never writes. The text on the left is the whole file; the tree is the keys inside it. 32-bit and 64-bit views differ (WOW6432Node).</span></div>
-    </section>
+    </section>`;
+  if (saved) return `<div class="tp-body">${left}${regSavedHTML()}</div>`;
+  return `<div class="tp-body">
+    ${left}
     <section class="tp-right">
       <div class="tp-rhead"><h2>Compare with this PC</h2><span class="spacer"></span><span class="badge warn">3 changes</span></div>
       <div class="tp-rc scroll">
+        ${S.restoredMsg ? `<div class="sy-banner ok" style="border:1px solid var(--success-border);border-radius:6px">${ic('check-circle')}<span><b>Restored.</b> ${escA(S.restoredMsg)}</span></div>` : ''}
         <div class="row gap6 wrap-huge" style="flex-wrap:wrap"><span class="chip">New 2</span><span class="chip pri">Changed 1</span><span class="chip">Same 1</span><span class="chip">Deleted 0</span></div>
         <div class="sy-card"><div class="ct warn-ic">${ic('alert','sm')} Sensitive places in this file</div>
           <div class="sy-checks"><div class="ck warn">${ic('alert-circle','sm')}<span><b>Starts a program when you sign in.</b> The Run key launches sync.exe at every log-in.</span></div><div class="ck warn">${ic('alert-circle','sm')}<span><b>Changes which app opens .md files.</b> .md now points to Markdown.Document.</span></div></div>
           <div class="sy-facts">BloodToys does not judge whether a registry file is safe. Read each change; nothing is written just by viewing.</div>
         </div>
-        <div class="panel" style="overflow:hidden"><table class="tbl sy-regtbl" aria-label="Registry changes compared with this PC"><thead><tr><th>Kind</th><th>Key and value</th><th>This PC → file</th></tr></thead><tbody>${rows}</tbody></table></div>
+        <div class="panel" style="overflow:hidden"><table class="tbl sy-regtbl" aria-label="Registry changes compared with this PC"><thead><tr><th>Kind</th><th>Key and value</th><th>This PC → file</th></tr></thead><tbody>${regRows}</tbody></table></div>
         <div class="rn-actions" style="display:flex;gap:7px;flex-wrap:wrap"><button type="button" class="btn pri" data-act="review" style="flex:1;min-width:140px">${ic('eye')} Review 3 changes</button><button type="button" class="btn" data-act="reg-open" style="flex:1">${ic('external')} Open in regedit</button></div>
       </div>
       <div class="tp-hintbar">${caps(['↑','↓']) + '<span>Move</span>' + caps(['Ctrl','Enter']) + '<span>Review</span>' + caps(['Esc']) + '<span>Close</span>'}<span class="spacer"></span><span class="tiny muted">Writes need admin through the same helper</span></div>
@@ -1071,7 +1154,7 @@ function sheetHTML() {
     <div class="sy-sheet-body scroll">
       <div class="sy-filebar">${ic('file','sm')}<span class="mono">${escA(files[S.ctx])}</span><span class="spacer"></span><span>${ic('shield','sm')} Backup first: <span class="mono">${backups[S.ctx]}</span></span></div>
       <div class="sy-diff" aria-label="Changes to be written">${diffLinesHTML()}</div>
-      <div class="sy-card"><div class="ct">${ic('info','sm')} What this will do</div><div class="sy-facts">${S.ctx === 'hosts' ? 'intranet.contoso.local will open <b>10.10.0.5</b>. <b>ads.example.com</b> will be commented out, so this file stops blocking it. Nothing else changes.' : S.ctx === 'env' ? '<b>C:\\Tools\\ripgrep</b> is added to the end of User PATH. New programs started after this will find rg.exe.' : 'Adds a sign-in program (Run key), changes the .md file type to Markdown.Document and stores an app setting. A backup of the affected keys is exported first.'}</div></div>
+      <div class="sy-card"><div class="ct">${ic('info','sm')} What this will do</div><div class="sy-facts">${S.ctx === 'hosts' ? hostsWhatText() : S.ctx === 'env' ? (pendingCount() ? '<b>C:\\Tools\\ripgrep</b> is added to the end of User PATH. New programs started after this will find rg.exe.' : 'No changes are staged.') : 'Adds a sign-in program (Run key), changes the .md file type to Markdown.Document and stores an app setting. A backup of the affected keys is exported first.'}</div></div>
       <div class="sy-facts">${escA(facts)}</div>
     </div>
     <div class="sy-sheet-actions"><button type="button" class="btn gho" data-act="sheet-back">${ic('arrowLeft','sm')} Back</button><span class="tiny muted">Enter continues · Esc goes back</span><span class="spacer"></span><button type="button" class="btn pri" data-act="write">${ic('shield','sm')} ${verb} ${n} change${n === 1 ? '' : 's'}…</button></div>
@@ -1120,6 +1203,7 @@ window.renderApp = function () {
     ${tabsHTML(activeTab())}
     ${body}
     ${overlay}
+    ${S.toast ? `<div class="toast ov-toast tp-toast" role="status">${ic('check','sm')}<span>${escA(S.toast)}</span></div>` : ''}
   </div>`;
 };
 function openChanges() {
@@ -1134,7 +1218,7 @@ function backToEditor() {
 }
 function submitAdd() {
   const addr = S.addr.trim(), names = S.names.trim().split(/[\s,]+/).filter(Boolean);
-  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(addr)) { S.formErr = 'Address must be a valid IPv4 or IPv6 address'; renderApp(); const el = document.getElementById('syAddr'); if (el) el.focus(); return; }
+  if (!validAddr(addr)) { S.formErr = 'Address must be a valid IPv4 or IPv6 address'; renderApp(); const el = document.getElementById('syAddr'); if (el) el.focus(); return; }
   if (!names.length) { S.formErr = 'Add at least one host name'; renderApp(); const el = document.getElementById('syNames'); if (el) el.focus(); return; }
   if (names.length > 9) { S.formErr = 'At most 9 names per line'; renderApp(); const el = document.getElementById('syNames'); if (el) el.focus(); return; }
   if (S.entries.some(e => e.addr === addr && e.names.join(' ') === names.join(' '))) { S.formErr = 'That entry is already in the list'; renderApp(); return; }
@@ -1195,7 +1279,7 @@ document.getElementById('app').addEventListener('click', e => {
     if (act === 'env-up') { const i = +b.dataset.i; if (i > 0) { [S.envRows[i - 1], S.envRows[i]] = [S.envRows[i], S.envRows[i - 1]]; S.envSel = i - 1; } renderApp(); return; }
     if (act === 'env-down') { const i = +b.dataset.i; if (i < S.envRows.length - 1) { [S.envRows[i + 1], S.envRows[i]] = [S.envRows[i], S.envRows[i + 1]]; S.envSel = i + 1; } renderApp(); return; }
     if (act === 'env-discard') { S.envRows = S.envRows.filter(r => !r.isNew); renderApp(); return; }
-    if (act === 'env-scope') { S.envScope = b.dataset.v; renderApp(); return; }
+    if (act === 'env-scope') { S.envScope = b.dataset.v; const vis = envVisible(); if (!vis.some(x => x.i === S.envSel) && vis[0]) S.envSel = vis[0].i; renderApp(); return; }
     if (act === 'reg-open') { S.toast = 'Opening regedit is read only · this prototype stays in BloodToys'; renderApp(); return; }
     return;
   }
@@ -1238,6 +1322,7 @@ document.addEventListener('keydown', e => {
   }
   if (S.state === 'result') {
     if (key.toLowerCase() === 'r') { e.preventDefault(); goKeep('restore'); return; }
+    if (key === 'Enter') { e.preventDefault(); S.toast = 'Closed · the file stays as saved'; renderApp(); return; }
     return;
   }
   if (onBtn && (key === ' ' || key === 'Enter')) return;
@@ -1251,8 +1336,13 @@ document.addEventListener('keydown', e => {
     if (key === 'Escape' && S.form) { S.form = false; renderApp(); return; }
   }
   if (S.ctx === 'env' && S.state === 'env-edit' && !onBtn) {
-    if (key === 'ArrowDown') { e.preventDefault(); S.envSel = Math.min(S.envRows.length - 1, S.envSel + 1); renderApp(); return; }
-    if (key === 'ArrowUp') { e.preventDefault(); S.envSel = Math.max(0, S.envSel - 1); renderApp(); return; }
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      e.preventDefault();
+      const vis = envVisible(); if (!vis.length) return;
+      let k = vis.findIndex(x => x.i === S.envSel); if (k < 0) k = 0;
+      k = Math.max(0, Math.min(vis.length - 1, k + (key === 'ArrowDown' ? 1 : -1)));
+      S.envSel = vis[k].i; renderApp(); return;
+    }
   }
 });
 

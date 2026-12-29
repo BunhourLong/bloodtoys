@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Bulk rename B · Review sheet ===== */
 .rnb-main{display:flex;flex:1;min-height:0}
 .rnb-left{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--panel)}
@@ -976,6 +978,8 @@ document.addEventListener('keydown', e => {
   } else if (key === 'Enter') {
     e.preventDefault();
     if (S.state === 'undone') openWrite();
+    else if (S.state === 'applied') { S.toast = 'Closed · renames stay until you undo'; renderApp(); }
+    else if (S.state === 'cancelled') { S.toast = 'Closed · 18 renamed files stay until you undo them'; renderApp(); }
     return;
   }
 });

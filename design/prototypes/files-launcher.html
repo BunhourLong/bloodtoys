@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Launcher scene (approved D panel look from suite-f.html) ===== */
 .ln-desk{position:absolute;inset:0;overflow:hidden;background:linear-gradient(135deg,var(--desk-1),var(--desk-2) 48%,var(--desk-3));user-select:none}
 .ln-desk::before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 72% 18%,var(--desk-glow),transparent 55%);pointer-events:none}
@@ -856,7 +858,7 @@ function actOnRow(alt) {
   if (S.state === 'perf') { if (alt) S.toast = 'Opening ' + r.t + ' · ' + r.s; else S.toast = 'Process ' + r.t + ' · ' + r.s; renderApp(); return; }
   if (S.state === 'service') S.toast = (alt ? 'Admin helper: ' : '') + (r.val === 'Stopped' ? 'Starting ' : 'Restarting ') + r.t + (alt ? ' (asks once)' : '') + ' · sample';
   else if (S.state === 'process') S.toast = alt ? 'End ' + r.t + '? It may have unsaved work · asking first' : 'Switched to ' + r.t + ' window';
-  else if (S.state === 'registry') S.toast = alt ? 'Opening regedit at HKEY_CURRENT_USER\\Environment' : 'Browsing ' + r.t + ' · read only';
+  else if (S.state === 'registry') S.toast = alt ? 'Opening regedit at ' + r.t : 'Browsing ' + r.t + ' · read only';
   else if (S.state === 'terminal') S.toast = 'Opening ' + r.t + ' profile' + (alt ? ' as administrator' : '');
   else S.toast = 'WinGet: ' + r.act + ' ' + r.t + ' · sample';
   renderApp();

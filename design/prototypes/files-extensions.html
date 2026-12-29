@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Extensions ===== */
 .ex-list{flex:1;min-height:0;overflow:auto;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
 .ex-row{display:flex;align-items:center;gap:9px;padding:8px 9px;border:1px solid var(--border);border-radius:7px;background:var(--card)}
@@ -813,8 +815,8 @@ function stoppedLeft() {
       <div class="ex-scene">
         <div class="qr">${ic('search')} <span><span class="pre">:</span> pom</span></div>
         <div class="ex-srow bad"><span class="ex-icon p" style="width:24px;height:24px;border-radius:5px">${ic('timer')}</span><div class="grow"><div class="tt">${off ? 'Pomodoro switched off' : 'Pomodoro stopped'}</div><div class="st">${off ? '3 failures · the launcher ignores it until you review and turn it on again' : 'Took 41 ms per keystroke — the limit is 20 ms · the other results are already here'}</div></div><span class="tiny muted">Show log</span></div>
-        <div class="ex-srow s"><span class="ex-icon" style="width:24px;height:24px;border-radius:5px">${ic('timer')}</span><div class="grow"><div class="tt">Start 25 min focus</div><div class="st">Unit Converter · 2 min ago · answered in 6 ms</div></div></div>
-        <div class="ex-srow"><span class="ex-icon g" style="width:24px;height:24px;border-radius:5px">${ic('sliders')}</span><div class="grow"><div class="tt">Pomodoro · settings</div><div class="st">25 / 5 minutes · toast on</div></div></div>
+        <div class="ex-srow s"><span class="ex-icon g" style="width:24px;height:24px;border-radius:5px">${ic('sliders')}</span><div class="grow"><div class="tt">Convert 42 cm to inches</div><div class="st">Unit Converter · 2 min ago · answered in 6 ms</div></div></div>
+        <div class="ex-srow"><span class="ex-icon g" style="width:24px;height:24px;border-radius:5px">${ic('clipboard')}</span><div class="grow"><div class="tt">Clipboard note: standup</div><div class="st">Clipboard Notes · 5 min ago</div></div></div>
         <div class="ex-foot"><span>↑↓ Move</span><span>Enter Open</span><span>Esc Close</span><span style="margin-left:auto">Launcher stayed responsive</span></div>
       </div>
     </div>

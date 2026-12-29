@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Peek · preview window ===== */
 .pk-deskwin{position:absolute;left:22px;top:38px;width:430px;height:584px;background:var(--win-bg);border:1px solid var(--win-border);border-radius:8px;box-shadow:0 18px 42px rgba(0,0,0,.36);overflow:hidden;color:var(--text);z-index:1;display:flex;flex-direction:column}
 .pk-deskwin .mbar{height:30px;display:flex;align-items:center;gap:7px;padding:0 10px;background:var(--win-bar);border-bottom:1px solid var(--divider);font-size:11px;color:var(--text-2);flex:none}
@@ -816,7 +818,7 @@ function pdfHTML() {
       <div class="total"><span>Total paid</span><span>€ 1,948.00</span></div>
       <div class="stamp">Paid · 14 Jun 2024</div>
     </div>
-    <div class="pk-pdfnav"><span>Page 1 of 4</span><span>·</span><span>← → turn pages</span></div>
+    <div class="pk-pdfnav"><span>Page 1 of 4</span><span>·</span><span>← → moves to the next file</span></div>
   </div>`;
 }
 function codeHTML() {
@@ -947,6 +949,7 @@ document.getElementById('app').addEventListener('click', e => {
 document.addEventListener('keydown', e => {
   const tag = (e.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea') return;
+  if ((e.key === ' ' || e.key === 'Enter') && (tag === 'button' || tag === 'a' || (e.target.closest && e.target.closest('button,a,input,select,textarea')))) return;
   if (e.key === ' ' || (e.key === 'Enter' && e.shiftKey)) {
     if (S.closed) { e.preventDefault(); S.closed = false; S.toast = ''; renderApp(); }
     else if (e.key === ' ') { e.preventDefault(); S.closed = true; S.toast = 'Peek closed · press Space to open again'; renderApp(); }

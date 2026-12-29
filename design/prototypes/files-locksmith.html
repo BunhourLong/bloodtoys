@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Who is using this file ===== */
 .lk-filehead{display:flex;align-items:center;gap:9px;padding:9px 12px;border-bottom:1px solid var(--divider);flex:none;background:var(--panel)}
 .lk-ficon{width:calc(32px*var(--ts));height:calc(32px*var(--ts));border-radius:7px;display:grid;place-items:center;background:linear-gradient(140deg,#E8763E,#A63B12);color:#fff;flex:none;box-shadow:inset 0 0 0 1px var(--tile-stroke)}
@@ -725,9 +727,9 @@ const HOLDERS_BASE = [
   { id: 'excel', prog: 'EXCEL.EXE', init: 'X', cls: '', title: 'Quarterly report.xlsx - Excel', pid: 12844, user: 'CAPON\\oliver', use: 'Open file handle', detail: 'The workbook is open for editing (read and write).', files: 'Quarterly report.xlsx', state: 'open' },
   { id: 'onedrive', prog: 'OneDrive.exe', init: 'O', cls: 'one', title: 'OneDrive', pid: 7612, user: 'CAPON\\oliver', use: 'Sync handle and working folder', detail: 'Keeps the file open for sync; usually closes when Excel closes.', files: 'Quarterly report.xlsx', state: 'open' }
 ];
-const S = { state: 'locked', sel: 0, holders: [], toast: '', scanPct: 48 };
+const S = { state: 'locked', sel: 0, holders: [], toast: '', scanPct: 48, scanCancelled: false };
 window.onShellState = function (screen, state) {
-  S.state = state; S.sel = 0; S.toast = '';
+  S.state = state; S.sel = 0; S.toast = ''; S.scanCancelled = false;
   if (state === 'closing') S.holders = [{ ...HOLDERS_BASE[0], state: 'asked' }, { ...HOLDERS_BASE[1], state: 'open' }];
   else if (state === 'freed') S.holders = [];
   else if (state === 'locked') S.holders = HOLDERS_BASE.map(h => ({ ...h }));
@@ -751,14 +753,15 @@ function leftHTML() {
       <div class="lk-empty"><span class="eico">${ic('lock-open')}</span><h3>Nothing selected</h3><p>Select a file or folder that cannot be deleted in Explorer, then choose “Who is using this file”. Or drop it here. Nothing is scanned until you pick something.</p><div class="row gap6">${caps(['Win','Shift','L'])}<span class="tiny muted">Open with the selected file</span></div></div></section>`;
   }
   if (st === 'scanning') {
-    return `<section class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">Folder</span><span class="small muted">C:\\Windows\\WinSxS</span><span class="spacer"></span><span class="badge info">Scanning</span></div>
+    const cancel = S.scanCancelled;
+    return `<section class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">Folder</span><span class="small muted">C:\\Windows\\WinSxS</span><span class="spacer"></span><span class="badge ${cancel ? 'warn' : 'info'}">${cancel ? 'Cancelled' : 'Scanning'}</span></div>
       <div class="lk-scan">
-        <div class="col gap6"><span class="section-label" style="margin:0">Deeper handle search · 100,000 files</span><div class="progress im-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="48" aria-label="Scanned 48,210 of 100,000 files"><i style="width:48.2%"></i></div><div class="tiny muted">48,210 of 100,000 files · 42 s elapsed · 312 handles checked</div></div>
-        <div class="lk-banner info">${ic('info')}<div><b>The window stays responsive.</b><span class="sub">The deep search runs in a child process with a time limit, so a pipe that never answers cannot hang BloodToys. First answer for a folder comes as soon as the first matching handle is read.</span></div></div>
+        <div class="col gap6"><span class="section-label" style="margin:0">Deeper handle search · 100,000 files</span><div class="progress im-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${cancel ? 48 : 48}" aria-label="Scanned 48,210 of 100,000 files"><i style="width:48.2%"></i></div><div class="tiny muted">48,210 of 100,000 files · ${cancel ? '42 s elapsed when you cancelled' : '42 s elapsed'} · 312 handles checked</div></div>
+        ${cancel ? `<div class="lk-banner warn">${ic('alert')}<div><b>Search cancelled half-way.</b><span class="sub">The child process stopped at 48,210 of 100,000 files. The folder was not changed; the 1 holder found so far stays listed. Resume continues from file 48,211.</span></div></div>` : `<div class="lk-banner info">${ic('info')}<div><b>The window stays responsive.</b><span class="sub">The deep search runs in a child process with a time limit, so a pipe that never answers cannot hang BloodToys. First answer for a folder comes as soon as the first matching handle is read.</span></div></div>`}
         <div class="lk-holder" style="cursor:default"><span class="lk-picon cls">W</span><div class="grow"><div class="lk-pname">WINWORD.EXE <span class="tiny muted" style="font-weight:400">PID 9032 · CAPON\\oliver</span></div><div class="lk-psub">Window: “Contract review.docx - Word”</div><div class="lk-use"><b>Working folder</b> — current directory inside this folder.</div></div></div>
-        <div class="im-actions"><button type="button" class="btn" data-act="cancel-scan">${ic('x','sm')} Cancel search</button><button type="button" class="btn gho" data-act="copy-details">${ic('copy','sm')} Copy details so far</button></div>
+        <div class="im-actions">${cancel ? `<button type="button" class="btn pri" data-act="resume-scan">${ic('play','sm')} Resume search from 48,211</button><button type="button" class="btn" data-act="close-folder">${ic('check','sm')} Close</button>` : `<button type="button" class="btn" data-act="cancel-scan">${ic('x','sm')} Cancel search</button><button type="button" class="btn gho" data-act="copy-details">${ic('copy','sm')} Copy details so far</button>`}</div>
       </div>
-      <div class="im-left-foot">${caps(['Esc'])}<span>Cancel</span><span class="spacer"></span><span class="tiny muted">Child process · 1.5 s time limit</span></div></section>`;
+      <div class="im-left-foot">${cancel ? caps(['Enter']) + '<span>Resume</span>' + caps(['Esc']) + '<span>Close</span>' : caps(['Esc']) + '<span>Cancel</span>'}<span class="spacer"></span><span class="tiny muted">Child process · 1.5 s time limit</span></div></section>`;
   }
   const isNet = st === 'network';
   const holders = S.holders;
@@ -782,14 +785,15 @@ function rightHTML() {
       <div class="tp-hintbar">${caps(['Win','Shift','L'])}<span>Open on the selected file</span><span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span></div>`;
   }
   if (st === 'scanning') {
-    return `<div class="tp-rhead"><h2>Search in progress</h2><span class="spacer"></span><span class="badge info">48%</span></div>
+    const cancel = S.scanCancelled;
+    return `<div class="tp-rhead"><h2>${cancel ? 'Search cancelled half-way' : 'Search in progress'}</h2><span class="spacer"></span><span class="badge ${cancel ? 'warn' : 'info'}">48%</span></div>
       <div class="tp-rc scroll">
-        <div class="lk-timing"><span><b>First answer</b> 140 ms</span><span><b>Elapsed</b> 42 s</span><span><b>Handles checked</b> 312</span></div>
-        <div class="lk-sum"><div class="big">${ic('folder')} C:\\Windows\\WinSxS</div><div class="sub">100,000 files. Folders need the deeper handle search because Restart Manager takes files, not folders. Results appear as they are found and update live when programs end.</div></div>
-        <div class="lk-banner ok">${ic('check-circle')}<div><b>Found 1 so far: WINWORD.EXE</b><span class="sub">Working directory is inside WinSxS · PID 9032 · CAPON\\oliver</span></div></div>
-        <div class="lk-btns"><button type="button" class="btn" data-act="cancel-scan">${ic('x','sm')} Cancel search</button><button type="button" class="btn gho" data-act="copy-details">${ic('copy','sm')} Copy details</button></div>
+        <div class="lk-timing"><span><b>First answer</b> 140 ms</span><span><b>Elapsed</b> ${cancel ? '42 s stopped' : '42 s'}</span><span><b>Handles checked</b> 312</span></div>
+        <div class="lk-sum"><div class="big">${ic('folder')} C:\\Windows\\WinSxS</div><div class="sub">100,000 files. Folders need the deeper handle search because Restart Manager takes files, not folders. ${cancel ? 'Cancelled at 48,210 of 100,000 files; nothing in the folder was changed.' : 'Results appear as they are found and update live when programs end.'}</div></div>
+        <div class="lk-banner ${cancel ? 'info' : 'ok'}">${ic(cancel ? 'info' : 'check-circle')}<div><b>Found 1 so far: WINWORD.EXE</b><span class="sub">Working directory is inside WinSxS · PID 9032 · CAPON\\oliver</span></div></div>
+        <div class="lk-btns">${cancel ? `<button type="button" class="btn pri" data-act="resume-scan">${ic('play','sm')} Resume search from 48,211</button><button type="button" class="btn gho" data-act="close-folder">${ic('check','sm')} Close</button>` : `<button type="button" class="btn" data-act="cancel-scan">${ic('x','sm')} Cancel search</button><button type="button" class="btn gho" data-act="copy-details">${ic('copy','sm')} Copy details</button>`}</div>
       </div>
-      <div class="tp-hintbar">${caps(['Esc'])}<span>Cancel search</span><span class="spacer"></span><span class="tiny muted">Child process · never blocks the window</span></div>`;
+      <div class="tp-hintbar">${cancel ? caps(['Enter']) + '<span>Resume</span>' + caps(['Esc']) + '<span>Close</span>' : caps(['Esc']) + '<span>Cancel search</span>'}<span class="spacer"></span><span class="tiny muted">Child process · never blocks the window</span></div>`;
   }
   const isNet = st === 'network';
   const holders = S.holders;
@@ -813,10 +817,11 @@ function rightHTML() {
       <div class="tp-hintbar">${caps(['C'])}<span>Copy details</span><span class="spacer"></span><span class="tiny muted">Network file · local handles only</span></div>`;
   }
   if (st === 'closing') {
-    return `<div class="tp-rhead"><h2>Waiting for Excel</h2><span class="spacer"></span><span class="badge warn">Close requested</span></div>
+    const ask = askedHolder();
+    return `<div class="tp-rhead"><h2>Waiting for ${esc(ask.prog)}</h2><span class="spacer"></span><span class="badge warn">Close requested</span></div>
       <div class="tp-rc scroll">
-        <div class="lk-banner warn">${ic('clock')}<div><b>Asked EXCEL.EXE to close.</b><span class="sub">Excel is showing its own save prompt if there are unsaved changes. BloodToys waits; the list updates live when the program ends. OneDrive usually lets go right after.</span></div></div>
-        <div class="lk-btns"><button type="button" class="btn" data-act="go-window">${ic('external')} Go to Excel window</button><button type="button" class="btn danger" data-act="end-prog">${ic('alert')} End program instead…</button><button type="button" class="btn" data-act="copy-details">${ic('copy')} Copy details</button></div>
+        <div class="lk-banner warn">${ic('clock')}<div><b>Asked ${esc(ask.prog)} to close.</b><span class="sub">${ask.id === 'excel' ? 'Excel is showing its own save prompt if there are unsaved changes. BloodToys waits; the list updates live when the program ends. OneDrive usually lets go right after.' : 'OneDrive is closing its sync handle. BloodToys waits; the list updates live when the program ends. EXCEL.EXE still holds the workbook open.'}</span></div></div>
+        <div class="lk-btns"><button type="button" class="btn" data-act="go-window">${ic('external')} Go to ${esc(ask.prog)} window</button><button type="button" class="btn danger" data-act="end-prog">${ic('alert')} End ${esc(ask.prog)} instead…</button><button type="button" class="btn" data-act="copy-details">${ic('copy')} Copy details</button></div>
         <div class="lk-banner info">${ic('info')}<div><b>Ending a program can lose unsaved work.</b><span class="sub">BloodToys asks first and names the unsaved work it knows about. Asking to close is always tried first.</span></div></div>
         <div class="lk-timing"><span><b>First answer</b> 180 ms</span><span><b>Close request</b> sent 2 s ago</span><span><b>Live update</b> on</span></div>
       </div>
@@ -846,6 +851,7 @@ window.renderApp = function () {
   </div>`;
 };
 function selHolder() { return S.holders[Math.min(S.sel, Math.max(0, S.holders.length - 1))]; }
+function askedHolder() { return S.holders.find(h => h.state === 'asked') || S.holders[0] || HOLDERS_BASE[0]; }
 function goFreed() {
   S.state = 'freed'; shell.state = 'freed'; S.holders = []; renderBar(); renderApp();
 }
@@ -854,10 +860,21 @@ function doAskClose() {
   if (S.state === 'network') { S.toast = 'Close requests only work for programs on this PC'; renderApp(); return; }
   h.state = 'asked'; S.state = 'closing'; shell.state = 'closing'; renderBar(); renderApp();
 }
+function releaseAsked(viaEnd) {
+  const ask = askedHolder(); if (!ask) return;
+  if (ask.id === 'excel') {
+    S.holders = []; S.sel = 0; S.state = 'freed'; shell.state = 'freed'; renderBar();
+    S.toast = viaEnd ? 'Ended EXCEL.EXE · unsaved changes were lost · OneDrive released its handle' : 'The file is free now · Excel closed and OneDrive released its handle';
+    renderApp(); return;
+  }
+  S.holders = S.holders.filter(h => h.id !== ask.id); S.sel = 0; S.state = 'locked'; shell.state = 'locked'; renderBar();
+  S.toast = (viaEnd ? 'Ended ' + ask.prog + ' · ' : ask.prog + ' closed · ') + 'EXCEL.EXE still holds the file';
+  renderApp();
+}
 function doEnd() {
   const h = selHolder();
   if (S.state === 'network') { S.toast = 'Ending a program is local only'; renderApp(); return; }
-  if (S.state === 'closing' && S.holders[0]) { S.holders = []; S.sel = 0; S.state = 'freed'; shell.state = 'freed'; renderBar(); S.toast = 'Ended EXCEL.EXE · unsaved changes were lost · OneDrive released its handle'; renderApp(); return; }
+  if (S.state === 'closing') { releaseAsked(true); return; }
   if (h) { S.toast = 'End ' + h.prog + '? It may have unsaved work · asking first is safer'; renderApp(); }
 }
 document.getElementById('app').addEventListener('click', e => {
@@ -869,7 +886,9 @@ document.getElementById('app').addEventListener('click', e => {
     if (act === 'go-window') { const h = selHolder(); S.toast = h ? 'Switched to “' + h.title + '”' : 'No window to go to yet'; renderApp(); return; }
     if (act === 'retry-delete') { S.toast = S.state === 'freed' ? 'Sent Quarterly report.xlsx to the Recycle Bin' : 'Still in use · close the programs above first'; renderApp(); return; }
     if (act === 'copy-details') { S.toast = 'Copied holder details to the clipboard'; renderApp(); return; }
-    if (act === 'cancel-scan') { S.state = 'locked'; shell.state = 'locked'; S.holders = HOLDERS_BASE.map(h => ({ ...h })); S.sel = 0; renderBar(); S.toast = 'Search cancelled · the folder was not changed'; renderApp(); return; }
+    if (act === 'cancel-scan') { S.scanCancelled = true; S.toast = 'Search cancelled at 48,210 of 100,000 files · the folder was not changed'; renderApp(); return; }
+    if (act === 'resume-scan') { S.scanCancelled = false; S.toast = 'Search resumed from file 48,211 · no files rescanned'; renderApp(); return; }
+    if (act === 'close-folder') { S.toast = 'Closed folder scan · nothing changed'; renderApp(); return; }
   }
   const h = e.target.closest('[data-holder]');
   if (h) { S.sel = +h.dataset.holder; renderApp(); }
@@ -885,12 +904,13 @@ document.addEventListener('keydown', e => {
     if (key.toLowerCase() === 'g') { e.preventDefault(); const h = selHolder(); S.toast = h ? 'Switched to “' + h.title + '”' : 'No window to go to yet'; renderApp(); return; }
     if (key.toLowerCase() === 'c') { e.preventDefault(); if (S.state === 'locked') doAskClose(); else { S.toast = 'Copied holder details to the clipboard'; renderApp(); } return; }
     if (key.toLowerCase() === 'e') { e.preventDefault(); doEnd(); return; }
-    if (key.toLowerCase() === 'r') { e.preventDefault(); if (S.state === 'closing') { S.state = 'freed'; shell.state = 'freed'; S.holders = []; S.toast = 'The file is free now'; renderBar(); renderApp(); } else { S.toast = 'Still in use · close the programs above first'; renderApp(); } return; }
+    if (key.toLowerCase() === 'r') { e.preventDefault(); if (S.state === 'closing') { releaseAsked(false); } else { S.toast = 'Still in use · close the programs above first'; renderApp(); } return; }
     if (key === 'Escape' && S.state === 'closing') { S.state = 'locked'; shell.state = 'locked'; S.holders = HOLDERS_BASE.map(h => ({ ...h })); S.sel = 0; renderBar(); renderApp(); return; }
   }
   if (S.state === 'freed' && key === 'Enter') { e.preventDefault(); S.toast = 'Sent Quarterly report.xlsx to the Recycle Bin'; renderApp(); return; }
   if (S.state === 'freed' && key.toLowerCase() === 'c') { e.preventDefault(); S.toast = 'Copied holder details to the clipboard'; renderApp(); return; }
-  if (S.state === 'scanning' && key === 'Escape') { e.preventDefault(); S.state = 'locked'; shell.state = 'locked'; S.holders = HOLDERS_BASE.map(h => ({ ...h })); S.sel = 0; renderBar(); S.toast = 'Search cancelled · the folder was not changed'; renderApp(); return; }
+  if (S.state === 'scanning' && key === 'Escape') { e.preventDefault(); if (S.scanCancelled) { S.toast = 'Closed folder scan · nothing changed'; } else { S.scanCancelled = true; S.toast = 'Search cancelled at 48,210 of 100,000 files · the folder was not changed'; } renderApp(); return; }
+  if (S.state === 'scanning' && S.scanCancelled && key === 'Enter') { e.preventDefault(); S.scanCancelled = false; S.toast = 'Search resumed from file 48,211 · no files rescanned'; renderApp(); return; }
   if (S.state === 'network' && key.toLowerCase() === 'c') { e.preventDefault(); S.toast = 'Copied holder details to the clipboard'; renderApp(); return; }
 });
 

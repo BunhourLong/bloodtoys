@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Awake & theme schedule ===== */
 .at-stage{flex:1;min-height:0;position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:11px;padding:16px;background:linear-gradient(135deg,var(--desk-1),var(--desk-2) 48%,var(--desk-3));overflow:hidden}
 .at-stage::before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 70% 16%,var(--desk-glow),transparent 58%);pointer-events:none}
@@ -767,10 +769,10 @@ function awakePreview() {
     </div><span class="at-timerbadge">${ic('info')} On Modern Standby with a battery, Windows ends a power request 5 min after the sleep timeout — this tool says so instead of promising more</span>`;
   }
   return `<div class="at-card">
-    <div class="at-hero"><span class="orb">${ic('zap')}</span><div class="grow"><div class="ht">Awake · on until 23:00</div><div class="hs">2 h 14 min left · display stays on · stops below ${S.batt}% battery</div></div><button type="button" class="sw" role="switch" aria-checked="true" aria-label="Awake on" data-act="awake-sw"></button></div>
-    <div class="at-tl" aria-hidden="true"><span class="done" style="width:63%"></span><span class="span" style="left:63%;width:31%"></span><span class="now" style="left:63%"></span></div>
+    <div class="at-hero"><span class="orb">${ic('zap')}</span><div class="grow"><div class="ht">Awake · on until 23:00</div><div class="hs">4 h 14 min left · display stays on · stops below ${S.batt}% battery</div></div><button type="button" class="sw" role="switch" aria-checked="true" aria-label="Awake on" data-act="awake-sw"></button></div>
+    <div class="at-tl" aria-hidden="true"><span class="done" style="width:34.6%"></span><span class="span" style="left:34.6%;width:52.9%"></span><span class="now" style="left:34.6%"></span></div>
     <div class="at-tl-l"><span>16:00</span><span>18:46 now</span><span>23:00</span><span>24:00</span></div>
-    <div class="at-kpis"><div class="at-kpi"><b>2 h 14 m</b><span>Time left</span></div><div class="at-kpi"><b>Display on</b><span>Keep screen lit</span></div><div class="at-kpi"><b>${S.batt}%</b><span>Battery floor</span></div></div>
+    <div class="at-kpis"><div class="at-kpi"><b>4 h 14 m</b><span>Time left</span></div><div class="at-kpi"><b>Display on</b><span>Keep screen lit</span></div><div class="at-kpi"><b>${S.batt}%</b><span>Battery floor</span></div></div>
     <div class="at-tray">${ic('zap','sm')} Tray mini panel shows Awake and the time left · CLI: awake --expire-at 23:00 --display-on</div>
   </div><span class="at-timerbadge">${ic('clock')} One timer to 23:00 · works offline with --expire-at / --time-limit / --pid</span>`;
 }
@@ -807,8 +809,8 @@ function themePreview() {
   </div>`;
   if (S.state === 'paused') {
     return `<div class="at-card">
-      <div class="at-hero"><span class="orb">${ic('pause')}</span><div class="grow"><div class="ht">Paused by hand</div><div class="hs">You switched to dark at 14:20. The schedule will not override you until the next planned change at 19:00 (4 h 40 min).</div></div></div>
-      <div class="at-kpis"><div class="at-kpi"><b>4 h 40 m</b><span>Next planned change</span></div><div class="at-kpi"><b>Dark</b><span>Current mode</span></div><div class="at-kpi"><b>Both</b><span>Apps + Windows</span></div></div>
+      <div class="at-hero"><span class="orb">${ic('pause')}</span><div class="grow"><div class="ht">Paused by hand</div><div class="hs">You switched to dark at 14:20. The schedule will not override you until the next planned change at 19:00 (in 4 h 28 min).</div></div></div>
+      <div class="at-kpis"><div class="at-kpi"><b>4 h 28 m</b><span>Next planned change</span></div><div class="at-kpi"><b>Dark</b><span>Current mode</span></div><div class="at-kpi"><b>Both</b><span>Apps + Windows</span></div></div>
       <div class="at-row"><button type="button" class="btn sm pri" data-act="resume-theme">${ic('play','sm')} Resume schedule now</button><button type="button" class="chipbtn" data-act="theme-toggle">${ic('refresh','sm')} Switch light/dark now</button></div>
     </div>${split}`;
   }
@@ -816,12 +818,12 @@ function themePreview() {
     return `<div class="at-card">
       <div class="at-hero"><span class="orb">${ic('sun')}${''}</span><div class="grow"><div class="ht">Dark from 16:06 to 08:47</div><div class="hs">Sun times for ${esc(S.place)}, computed on this PC · no network, no location access</div></div><button type="button" class="sw" role="switch" aria-checked="true" aria-label="Theme schedule on" data-act="theme-sw"></button></div>
       <div class="at-sun"><div class="sc"><b>08:47</b><span>Sunrise · +0 min offset</span></div><div class="sc"><b>16:36</b><span>Sunset · −30 min offset</span></div><div class="sc"><b>08:47</b><span>Switch to light</span></div><div class="sc"><b>16:06</b><span>Switch to dark</span></div></div>
-      <div class="at-timerbadge" style="box-shadow:none">${ic('clock','sm')} Next event: switch to dark at 16:06 · in 1 h 20 min</div>
+      <div class="at-timerbadge" style="box-shadow:none">${ic('clock','sm')} Next event: switch to dark at 16:06 · in 1 h 34 min</div>
     </div>${split}`;
   }
   return `<div class="at-card">
-    <div class="at-hero"><span class="orb">${ic('moon')}</span><div class="grow"><div class="ht">Dark 19:00 → 07:00</div><div class="hs">Apps and Windows change together. Next switch: light at 07:00 (in 12 h 14 min).</div></div><button type="button" class="sw" role="switch" aria-checked="true" aria-label="Theme schedule on" data-act="theme-sw"></button></div>
-    <div class="at-tl" aria-hidden="true"><span class="span" style="left:0;width:29%"></span><span class="span" style="left:79%;width:21%"></span><span class="now" style="left:77%"></span></div>
+    <div class="at-hero"><span class="orb">${ic('moon')}</span><div class="grow"><div class="ht">Dark 19:00 → 07:00</div><div class="hs">Apps and Windows change together. Next switch: light at 07:00 (in 16 h 28 min).</div></div><button type="button" class="sw" role="switch" aria-checked="true" aria-label="Theme schedule on" data-act="theme-sw"></button></div>
+    <div class="at-tl" aria-hidden="true"><span class="span" style="left:0;width:29.2%"></span><span class="span" style="left:79.2%;width:20.8%"></span><span class="now" style="left:60.6%"></span></div>
     <div class="at-tl-l"><span>00:00</span><span>07:00</span><span>14:32 now</span><span>19:00</span><span>24:00</span></div>
     <div class="at-kpis"><div class="at-kpi"><b>19:00</b><span>Dark starts</span></div><div class="at-kpi"><b>07:00</b><span>Light starts</span></div><div class="at-kpi"><b>Both</b><span>Apps + Windows</span></div></div>
   </div>${split}`;
@@ -846,7 +848,7 @@ function themeRight() {
       <label class="im-check"><input type="checkbox" data-act="wallpaper" ${S.wallpaper ? 'checked' : ''}><span>Different wallpaper for light and dark (optional)</span></label>
       <div class="sy-card"><div class="ct">${ic('shield','sm')} When it will not switch</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>Never during full screen (game or presentation)</span></div><div class="ck ok">${ic('check-circle','sm')}<span>A manual switch (Win+Ctrl+Shift+D, tray or CLI) pauses until the next planned change</span></div></div></div>
       <div class="at-row"><span class="chip">${caps(['Win','Ctrl','Shift','D'])} switch now</span><span class="chip">tray menu</span><span class="chip">CLI: theme dark</span></div>
-      <div class="at-note">Next event timer: ${S.state === 'paused' ? '19:00 (in 4 h 40 min)' : S.state === 'sun' ? '16:06 (in 1 h 20 min)' : '07:00 (in 12 h 14 min)'}. Settings are read once; no timers while hidden.</div>
+      <div class="at-note">Next event timer: ${S.state === 'paused' ? '19:00 (in 4 h 28 min)' : S.state === 'sun' ? '16:06 (in 1 h 34 min)' : '07:00 (in 16 h 28 min)'}. Settings are read once; no timers while hidden.</div>
     </div>
     <div class="tp-hintbar">${caps(['Tab'])}<span>Move</span>${caps(['Space'])}<span>Toggle</span><span class="spacer"></span><span class="tiny muted">No network · no location access</span></div>`;
 }

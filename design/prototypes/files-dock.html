@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Performance dock ===== */
 .dc-stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;padding:16px;background:linear-gradient(135deg,var(--desk-1),var(--desk-2) 48%,var(--desk-3));overflow:hidden}
 .dc-stage::before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 70% 16%,var(--desk-glow),transparent 58%);pointer-events:none}
@@ -455,7 +457,9 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .dc-edgebtns button .ico{width:calc(12px*var(--ts));height:calc(12px*var(--ts))}
 .dc-radio{display:flex;align-items:flex-start;gap:7px;font-size:calc(11px*var(--ts));line-height:1.4;color:var(--text-2);min-height:calc(22px*var(--ts))}
 .dc-items{display:flex;flex-direction:column;gap:3px}
-.dc-irow{display:flex;align-items:center;gap:7px;padding:4px 7px;border-radius:5px;border:1px solid var(--border);background:var(--card);font-size:calc(11px*var(--ts))}
+.dc-irow{display:flex;align-items:center;gap:7px;padding:4px 7px;border-radius:5px;border:1px solid var(--border);background:var(--card);font-size:calc(11px*var(--ts));cursor:grab}
+.dc-irow.sel{border-color:var(--accent-line);background:var(--accent-soft)}
+.dc-irow:active{cursor:grabbing}
 .dc-irow .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dc-irow .mini{display:flex;gap:1px}
 .dc-irow .mini button{width:calc(20px*var(--ts));height:calc(20px*var(--ts));border-radius:3px;display:grid;place-items:center;color:var(--text-3)}
@@ -783,8 +787,8 @@ function rightHTML() {
         <label class="im-check"><input type="checkbox" data-act="autohide" ${S.autoHide ? 'checked' : ''}><span>Hide by itself when a window covers it (off by default)</span></label>
         <div class="row gap6"><span class="lbl">Size</span><div class="seg" role="group" aria-label="Dock size"><button type="button" data-act="size" data-v="compact" aria-pressed="${S.compact}">Compact</button><button type="button" data-act="size" data-v="normal" aria-pressed="${!S.compact}">Normal</button></div></div>
       </div>
-      <div class="field" style="gap:4px"><span class="section-label" style="margin:0">Items · drag or Alt+↑↓ to arrange</span>
-        <div class="dc-items">${S.items.map((it, i) => `<div class="dc-irow" data-item="${i}"><input type="checkbox" data-act="item" data-v="${it.id}" ${it.on ? 'checked' : ''} aria-label="${esc(it.name)}"><span class="nm">${it.on ? '' : '(off) '}${esc(it.name)}</span><span class="mini"><button type="button" data-act="move" data-v="${i}" data-dir="-1" aria-label="Move ${esc(it.name)} up" ${i === 0 ? 'disabled' : ''}>${ic('arrowUp')}</button><button type="button" data-act="move" data-v="${i}" data-dir="1" aria-label="Move ${esc(it.name)} down" ${i === S.items.length - 1 ? 'disabled' : ''}>${ic('arrowDown')}</button></span></div>`).join('')}</div>
+      <div class="field" style="gap:4px"><span class="section-label" style="margin:0">Items · drag a row or Alt+↑↓ to arrange</span>
+        <div class="dc-items">${S.items.map((it, i) => `<div class="dc-irow${i === S.sel ? ' sel' : ''}" data-item="${i}" draggable="true"><input type="checkbox" data-act="item" data-v="${it.id}" ${it.on ? 'checked' : ''} aria-label="${esc(it.name)}"><span class="nm">${it.on ? '' : '(off) '}${esc(it.name)}</span><span class="mini"><button type="button" data-act="move" data-v="${i}" data-dir="-1" aria-label="Move ${esc(it.name)} up" ${i === 0 ? 'disabled' : ''}>${ic('arrowUp')}</button><button type="button" data-act="move" data-v="${i}" data-dir="1" aria-label="Move ${esc(it.name)} down" ${i === S.items.length - 1 ? 'disabled' : ''}>${ic('arrowDown')}</button></span></div>`).join('')}</div>
       </div>
       <div class="dc-cost">${ic('info','sm')}<span><b>With performance items on: below 0.3% CPU and 5 MB more memory.</b> Reading counters often is what makes monitors heavy; nothing is measured while a full-screen app covers the dock, on the lock screen or with the display off. Off by default.</span></div>
     </div>
@@ -805,14 +809,26 @@ document.getElementById('app').addEventListener('click', e => {
     if (act === 'edge') { shell.state = b.dataset.v; updateView(true); return; }
     if (act === 'monitors') { S.monitors = b.dataset.v; renderApp(); return; }
     if (act === 'size') { S.compact = b.dataset.v === 'compact'; renderApp(); return; }
-    if (act === 'move') { const i = +b.dataset.v, dir = +b.dataset.dir, j = i + dir; if (j >= 0 && j < S.items.length) { [S.items[i], S.items[j]] = [S.items[j], S.items[i]]; renderApp(); } return; }
+    if (act === 'move') { const i = +b.dataset.v, dir = +b.dataset.dir, j = i + dir; if (j >= 0 && j < S.items.length) { [S.items[i], S.items[j]] = [S.items[j], S.items[i]]; S.sel = j; renderApp(); } return; }
   }
+  const row = e.target.closest('[data-item]');
+  if (row && !e.target.closest('button,input')) { S.sel = +row.dataset.item; renderApp(); }
+});
+const appEl = document.getElementById('app');
+appEl.addEventListener('dragstart', e => { const row = e.target.closest('[data-item]'); if (!row) return; S.dragIdx = +row.dataset.item; try { e.dataTransfer.setData('text/plain', String(S.dragIdx)); e.dataTransfer.effectAllowed = 'move'; } catch (err) {} });
+appEl.addEventListener('dragover', e => { if (e.target.closest && e.target.closest('[data-item]')) e.preventDefault(); });
+appEl.addEventListener('drop', e => {
+  const row = e.target.closest('[data-item]'); if (!row || S.dragIdx == null) return;
+  e.preventDefault();
+  const to = +row.dataset.item, from = S.dragIdx; S.dragIdx = null;
+  if (from === to) return;
+  const [moved] = S.items.splice(from, 1); S.items.splice(to, 0, moved); S.sel = to; renderApp();
 });
 document.getElementById('app').addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.act === 'reserve') { S.reserve = t.dataset.v === 'reserve'; renderApp(); }
   if (t.dataset.act === 'autohide') { S.autoHide = t.checked; renderApp(); }
-  if (t.dataset.act === 'item') { const it = S.items.find(x => x.id === t.dataset.v); if (it) it.on = t.checked; renderApp(); }
+  if (t.dataset.act === 'item') { const it = S.items.find(x => x.id === t.dataset.v); if (it) it.on = t.checked; S.sel = S.items.findIndex(x => x.id === t.dataset.v); renderApp(); }
 });
 document.addEventListener('keydown', e => {
   const tag = (e.target.tagName || '').toLowerCase();

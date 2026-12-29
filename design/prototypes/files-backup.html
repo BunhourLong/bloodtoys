@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Import, backup & restore ===== */
 .bk-list{flex:1;min-height:0;overflow:auto;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
 .bk-row{display:flex;align-items:center;gap:9px;padding:7px 9px;border:1px solid var(--border);border-radius:6px;background:var(--card);font-size:calc(11.5px*var(--ts));line-height:1.38}
@@ -728,8 +730,7 @@ const PT_TOOLS = [
 const PROGRAMS = [
   { id: 'wt', kind: 'Program to start', path: 'wt.exe', detail: 'from Keys · shortcut Win+Alt+T opens Windows Terminal', allow: false },
   { id: 'notepad', kind: 'Program to start', path: 'C:\\Tools\\notepad.exe', detail: 'from Keys · shortcut Ctrl+Alt+N', allow: false },
-  { id: 'gh', kind: 'Address to open', path: 'https://github.com/microsoft/PowerToys', detail: 'from Keys · shortcut Win+Shift+G', allow: false },
-  { id: 'awakecli', kind: 'Program to start', path: 'C:\\Program Files\\PowerToys\\PowerToys.Awake.exe', detail: 'ignored · CLI flags are rewritten to BloodToys.exe awake', allow: false }
+  { id: 'gh', kind: 'Address to open', path: 'https://github.com/microsoft/PowerToys', detail: 'from Keys · shortcut Win+Shift+G', allow: false }
 ];
 const BACKUP_ITEMS = [
   { id: 'settings', name: 'Settings and hotkeys', sub: 'All tool switches, options, hotkeys · config.toml', on: true, size: '18 KB' },
@@ -749,13 +750,24 @@ const RESTORE_DIFFS = [
   { kind: 'new', what: 'Extension · Pomodoro', newv: 'v0.9 · on' },
   { kind: 'removed', what: 'Snippet “sig-work”', oldv: 'present in backup', newv: 'not now' }
 ];
-const S = { screen: 'import', state: 'overview', pt: PT_TOOLS.map(x => ({ ...x })), allow: {}, backupOn: {}, toast: '', checked: {} };
+const S = { screen: 'import', state: 'overview', pt: PT_TOOLS.map(x => ({ ...x })), allow: {}, backupOn: {}, toast: '', checked: {}, keepImp: false };
 window.onShellState = function (screen, state) {
+  const keepImp = screen === 'import' && S.keepImp;
+  S.keepImp = false;
   S.screen = screen; S.state = state; S.toast = '';
-  S.pt = PT_TOOLS.map(x => ({ ...x }));
-  S.allow = {}; PROGRAMS.forEach(p => { S.allow[p.id] = false; });
-  S.backupOn = {}; BACKUP_ITEMS.forEach(b => { S.backupOn[b.id] = b.on; });
+  if (!keepImp) {
+    S.pt = PT_TOOLS.map(x => ({ ...x }));
+    S.allow = {}; PROGRAMS.forEach(p => { S.allow[p.id] = p.id === 'wt' && state === 'done'; });
+    S.backupOn = {}; BACKUP_ITEMS.forEach(b => { S.backupOn[b.id] = b.on; });
+  }
 };
+function importSummary() {
+  const chosen = S.pt.filter(t => t.on);
+  const allowed = PROGRAMS.filter(p => S.allow[p.id]);
+  const allowedProgs = allowed.filter(p => p.kind === 'Program to start');
+  const allowedAddrs = allowed.filter(p => p.kind === 'Address to open');
+  return { chosen, allowed, allowedProgs, allowedAddrs, listed: PROGRAMS.length - allowed.length };
+}
 function importLeft() {
   if (S.state === 'review') {
     return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">Review before they work</span><span class="small muted">C8 · programs and addresses</span><span class="spacer"></span><span class="badge warn">Not active yet</span></div>
@@ -764,14 +776,17 @@ function importLeft() {
       <div class="im-left-foot">${caps(['Tab'])}<span>Move</span>${caps(['Space'])}<span>Tick</span><span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span></div></div>`;
   }
   if (S.state === 'done') {
+    const sum = importSummary();
+    const allowedTxt = `${sum.allowedProgs.length} of ${PROGRAMS.filter(p => p.kind === 'Program to start').length} programs allowed${sum.allowedProgs.length ? ' (' + sum.allowedProgs.map(p => p.path).join(', ') + ')' : ''} · ${sum.allowedAddrs.length} of ${PROGRAMS.filter(p => p.kind === 'Address to open').length} address${sum.allowedAddrs.length === 1 ? '' : 'es'} allowed · ${sum.listed} kept listed`;
+    const lightOn = sum.chosen.some(t => t.id === 'light');
     return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">Imported from PowerToys</span><span class="small muted">installed &amp; running</span><span class="spacer"></span><span class="badge ok">${ic('check')} Done</span></div>
       <div class="bk-list">
-        <div class="bk-fire ok">${ic('check-circle')}<div><b>Imported 6 tools, 3 layouts, 12 remaps, 4 hotkeys, 8 colours, 4 presets and 2 templates.</b><span class="sub">PowerToys' files were not changed. PowerToys was not closed.</span></div></div>
+        <div class="bk-fire ok">${ic('check-circle')}<div><b>Imported ${sum.chosen.length} tool${sum.chosen.length === 1 ? '' : 's'}: ${esc(sum.chosen.map(t => t.name).join(', '))}.</b><span class="sub">3 layouts, 12 remaps, 4 hotkeys, 8 colours, 4 presets and 2 templates came with them. PowerToys' files were not changed. PowerToys was not closed.</span></div></div>
         <div class="bk-row"><span class="bi">${ic('layout','sm')}</span><div class="grow"><div class="nm">Zones</div><div class="sub">3 layouts · “DELL U2722” kept as a 3-column preset until that monitor is connected</div></div><span class="badge ok">On</span></div>
-        <div class="bk-row"><span class="bi">${ic('keyboard','sm')}</span><div class="grow"><div class="nm">Keys</div><div class="sub">12 remaps · 4 hotkeys · 1 program allowed (wt.exe) · 2 addresses kept listed</div></div><span class="badge ok">On</span></div>
+        <div class="bk-row"><span class="bi">${ic('keyboard','sm')}</span><div class="grow"><div class="nm">Keys</div><div class="sub">12 remaps · 4 hotkeys · ${esc(allowedTxt)}</div></div><span class="badge ok">On</span></div>
         <div class="bk-row"><span class="bi">${ic('sliders','sm')}</span><div class="grow"><div class="nm">Colours · Resize presets · Awake · New+ templates</div><div class="sub">8 colours · 4 presets · Keep awake until 23:00 · 2 templates</div></div><span class="badge ok">On</span></div>
       </div>
-      <div class="sy-note">${ic('info','sm')}<span>Light Switch had no match; Theme schedule replaces it. Turn off FancyZones and Keyboard Manager inside PowerToys so the two programs do not both snap and remap.</span></div></div>`;
+      <div class="sy-note">${ic('info','sm')}<span>${lightOn ? 'Light Switch imported too, mapped onto Theme schedule.' : 'Light Switch had no match and was skipped; Theme schedule replaces it.'} Turn off FancyZones and Keyboard Manager inside PowerToys so the two programs do not both snap and remap.</span></div></div>`;
   }
   return `<div class="tp-left"><div class="tp-left-head"><span class="section-label" style="margin:0">PowerToys</span><span class="small muted">found · installed &amp; running · v0.95</span><span class="spacer"></span><span class="badge ok">Read only</span></div>
     <div class="bk-list">
@@ -793,9 +808,12 @@ function importRight() {
       <div class="tp-hintbar">${caps(['Tab'])}<span>Move</span>${caps(['Space'])}<span>Tick</span>${caps(['Enter'])}<span>Import</span><span class="spacer"></span><span class="tiny muted">Nothing in PowerToys changes</span></div>`;
   }
   if (S.state === 'done') {
-    return `<div class="tp-rhead"><h2>Imported</h2><span class="spacer"></span><span class="badge ok">6 tools</span></div>
+    const sum = importSummary();
+    const lightOn = sum.chosen.some(t => t.id === 'light');
+    return `<div class="tp-rhead"><h2>Imported</h2><span class="spacer"></span><span class="badge ok">${sum.chosen.length} tool${sum.chosen.length === 1 ? '' : 's'}</span></div>
       <div class="tp-rc scroll">
-        <div class="sy-card"><div class="ct">${ic('check-circle','sm')} What is on now</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>Zones, Keys, Colours, Resize presets, Keep awake, New+ templates</span></div><div class="ck warn">${ic('alert-circle','sm')}<span>Light Switch had no match · Theme schedule covers fixed hours</span></div></div></div>
+        <div class="sy-card"><div class="ct">${ic('check-circle','sm')} What is on now</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>${esc(sum.chosen.map(t => t.name).join(', '))}</span></div><div class="ck ${lightOn ? 'ok' : 'warn'}">${ic(lightOn ? 'check-circle' : 'alert-circle','sm')}<span>${lightOn ? 'Light Switch mapped onto Theme schedule' : 'Light Switch had no match · Theme schedule covers fixed hours'}</span></div></div></div>
+        <div class="sy-card"><div class="ct">${ic('keyboard','sm')} Programs &amp; addresses</div><div class="sy-facts">${esc(sum.allowedProgs.length)} program(s) allowed${sum.allowedProgs.length ? ': ' + esc(sum.allowedProgs.map(p => p.path).join(', ')) : ''} · ${esc(sum.allowedAddrs.length)} address(es) allowed${sum.allowedAddrs.length ? ': ' + esc(sum.allowedAddrs.map(p => p.path).join(', ')) : ''} · ${sum.listed} kept listed and inert.</div></div>
         <div class="bk-fire warn">${ic('alert')}<div><b>PowerToys is still running.</b><span class="sub">Turn off FancyZones and Keyboard Manager in PowerToys — both programs listen to the same keys and snap windows otherwise. BloodToys does not close it for you.</span></div></div>
         <div class="sy-card"><div class="ct">${ic('info','sm')} PowerToys files</div><div class="sy-facts">Never written to. Its settings stay exactly where they were, so you can go back at any time.</div></div>
         <div class="im-actions"><button type="button" class="btn pri" data-act="import-done-btn">${ic('check','sm')} Done</button><button type="button" class="btn" data-act="import-again">Import something else</button></div>
@@ -905,11 +923,11 @@ document.getElementById('app').addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (b && !b.disabled) {
     const act = b.dataset.act;
-    if (act === 'import-next') { go('import', 'review'); return; }
-    if (act === 'import-back') { go('import', 'overview'); return; }
-    if (act === 'import-finish') { go('import', 'done'); return; }
+    if (act === 'import-next') { S.keepImp = true; go('import', 'review'); return; }
+    if (act === 'import-back') { S.keepImp = true; go('import', 'overview'); return; }
+    if (act === 'import-finish') { S.keepImp = true; go('import', 'done'); return; }
     if (act === 'import-done-btn') { S.toast = 'Closed · settings open on your bench'; renderApp(); return; }
-    if (act === 'import-again') { go('import', 'overview'); return; }
+    if (act === 'import-again') { S.keepImp = false; go('import', 'overview'); return; }
     if (act === 'import-skip') { S.toast = 'Import skipped · nothing changed'; renderApp(); return; }
     if (act === 'backup-create') { go('backup', 'done'); return; }
     if (act === 'backup-cancel') { S.toast = 'Cancelled · no backup written'; renderApp(); return; }
@@ -932,7 +950,17 @@ document.addEventListener('keydown', e => {
   if (tag === 'input' || tag === 'textarea') return;
   const onBtn = tag === 'button';
   if (onBtn && (e.key === ' ' || e.key === 'Enter')) return;
-  if (e.key === 'Escape') { e.preventDefault(); S.toast = 'Closed · nothing changed'; renderApp(); }
+  if (e.key === 'Enter') {
+    const pri = [...document.querySelectorAll('#app .btn.pri')].find(x => !x.disabled && x.offsetParent !== null);
+    if (pri) { e.preventDefault(); pri.click(); }
+    return;
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    const target = S.state === 'review' ? '[data-act="import-back"]' : S.state === 'differences' ? '[data-act="restore-cancel"]' : (S.screen === 'backup' && S.state === 'select') ? '[data-act="backup-cancel"]' : null;
+    if (target) { const b = document.querySelector(target); if (b) { b.click(); return; } }
+    S.toast = 'Closed · nothing changed'; renderApp();
+  }
 });
 
 boot();

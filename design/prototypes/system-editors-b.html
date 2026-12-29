@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== System editors B · Live diff ===== */
 .sy-tabs{display:flex;align-items:center;gap:2px;padding:0 10px;border-bottom:1px solid var(--divider);flex:none;min-height:36px;background:var(--panel)}
 .sy-tab{padding:7px 10px;border-bottom:2px solid transparent;font-size:calc(12px*var(--ts));color:var(--text-3);font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
@@ -819,6 +821,36 @@ const REG_CHANGES = [
   { kind: 'same', key: 'HKCU\\Software\\Contoso\\Editor', name: 'LastFolder', val: 'C:\\Users\\oliver\\Docs', note: 'Same as on this PC' }
 ];
 const escA = esc;
+function validAddr(a) {
+  a = String(a || '').trim();
+  if (!a) return false;
+  const v6 = a.replace(/%.*$/, '');
+  if (v6.includes(':')) {
+    const dbl = v6.indexOf('::');
+    if (dbl !== -1 && v6.indexOf('::', dbl + 1) !== -1) return false;
+    const parts = v6.split('::');
+    const seg = x => (x === '' ? [] : x.split(':'));
+    const groups = seg(parts[0]).concat(parts.length === 2 ? seg(parts[1]) : []);
+    if (parts.length === 1 && groups.length !== 8) return false;
+    let count = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (i === groups.length - 1 && g.includes('.')) { const p = g.split('.'); if (p.length !== 4 || !p.every(x => /^\d{1,3}$/.test(x) && +x >= 0 && +x <= 255)) return false; count += 2; }
+      else { if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return false; count += 1; }
+    }
+    return parts.length === 2 ? count <= 7 : count === 8;
+  }
+  const p = a.split('.');
+  if (p.length !== 4) return false;
+  return p.every(x => /^\d{1,3}$/.test(x) && +x >= 0 && +x <= 255);
+}
+function hostsWhatText() {
+  const pend = pendingHosts();
+  const parts = [];
+  pend.filter(p => p.kind === 'add').forEach(p => parts.push(`Adds <b>${escA(p.text)}</b> to the hosts file`));
+  pend.filter(p => p.kind === 'comment').forEach(p => parts.push(`comments out <b>${escA(p.text)}</b> so this file stops blocking it`));
+  return parts.length ? parts.join(' · ') : '';
+}
 const S = { noReset: false, state: 'hosts-list', ctx: 'hosts', entries: cloneEntries(BASE_HOSTS), sel: 0, form: false, addr: '', names: '', comment: '', formErr: '', envScope: 'User', envRows: [], envSel: 0, regSel: 0, restoredMsg: '', saved: false, toast: '' };
 function pendingHosts() {
   const out = [];
@@ -978,14 +1010,15 @@ function livePaneHTML() {
       </div>
       <div class="tp-hintbar">${caps(['R'])}<span>Restore</span>${caps(['Enter'])}<span>Done</span><span class="spacer"></span><span class="tiny muted">Live diff · 960 × 660</span></div>`;
   }
-  const exp = S.ctx === 'hosts' ? `intranet.contoso.local opens 10.10.0.5 · ads.example.com stops being blocked` : S.ctx === 'env' ? `Adds ${NEW_PATH} to the end of User PATH` : `Adds a sign-in program, changes the .md handler, stores a setting`;
+  const expH = hostsWhatText();
+  const exp = S.ctx === 'hosts' ? expH : S.ctx === 'env' ? `Adds ${NEW_PATH} to the end of User PATH` : `Adds a sign-in program, changes the .md handler, stores a setting`;
   return `<div class="tp-rhead"><h2>Changes to be written</h2><span class="badge info" style="margin-left:4px">Live</span><span class="spacer"></span>${n ? `<span class="badge warn">${n} change${n === 1 ? '' : 's'}</span>` : '<span class="badge">0 changes</span>'}</div>
     <div class="syb-body scroll">
       ${S.restoredMsg ? `<div class="sy-banner ok">${ic('check-circle')}<span><b>Restored.</b> ${escA(S.restoredMsg)}</span></div>` : ''}
       <div class="sy-filebar">${ic('file','sm')}<span class="mono">${escA(files[S.ctx])}</span><span class="spacer"></span><span>${ic('shield','sm')} Backup first</span></div>
       <div class="sy-diff" aria-label="Changes to be written">${diffLinesHTML()}</div>
-      <div class="sy-card"><div class="ct">${ic('info','sm')} What this will do</div><div class="sy-facts">${n ? escA(exp) + '. Nothing else changes.' : 'Nothing staged yet. Edit the list on the left — every change appears here the moment you make it, before anything is written.'}</div></div>
-      ${S.ctx === 'hosts' ? `<div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>localhost unchanged · valid IPv4/IPv6 · ${n ? '2 entries pending' : 'no pending entries'}</span></div><div class="ck ok">${ic('check-circle','sm')}<span>31 unchanged lines stay byte for byte · UTF-8 without BOM</span></div></div>` : S.ctx === 'env' ? `<div class="sy-checks"><div class="ck warn">${ic('alert-circle','sm')}<span>1 missing folder · 1 unsafe entry on System PATH</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Type REG_EXPAND_SZ kept · %SystemRoot% stays unexpanded</span></div></div>` : `<div class="sy-checks"><div class="ck warn">${ic('alert-circle','sm')}<span>Sensitive: starts sync.exe at sign-in (Run key)</span></div><div class="ck warn">${ic('alert-circle','sm')}<span>Sensitive: changes which app opens .md files</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Viewing never writes · New 2 · Changed 1 · Same 1</span></div></div>`}
+      <div class="sy-card"><div class="ct">${ic('info','sm')} What this will do</div><div class="sy-facts">${n ? (S.ctx === 'hosts' ? exp : escA(exp)) + '. Nothing else changes.' : 'Nothing staged yet. Edit the list on the left — every change appears here the moment you make it, before anything is written.'}</div></div>
+      ${S.ctx === 'hosts' ? (() => { const ph = pendingHosts(); const bad = S.form && S.addr.trim() && !validAddr(S.addr.trim()); const empty = S.form && !S.addr.trim(); const msg = bad ? 'Address must be a valid IPv4 or IPv6 address' : empty ? 'Enter an IPv4 or IPv6 address' : (S.form ? 'Address is valid' : 'localhost unchanged · valid IPv4/IPv6'); return `<div class="sy-checks"><div class="ck ${bad ? 'bad' : empty ? 'warn' : 'ok'}">${ic(bad || empty ? 'alert-circle' : 'check-circle','sm')}<span>${msg} · ${ph.length} entr${ph.length === 1 ? 'y' : 'ies'} pending</span></div><div class="ck ok">${ic('check-circle','sm')}<span>31 unchanged lines stay byte for byte · UTF-8 without BOM</span></div></div>`; })() : S.ctx === 'env' ? `<div class="sy-checks"><div class="ck warn">${ic('alert-circle','sm')}<span>1 missing folder · 1 unsafe entry on System PATH</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Type REG_EXPAND_SZ kept · %SystemRoot% stays unexpanded</span></div></div>` : `<div class="sy-checks"><div class="ck warn">${ic('alert-circle','sm')}<span>Sensitive: starts sync.exe at sign-in (Run key)</span></div><div class="ck warn">${ic('alert-circle','sm')}<span>Sensitive: changes which app opens .md files</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Viewing never writes · New 2 · Changed 1 · Same 1</span></div></div>`}
     </div>
     <div class="syb-writebar"><button type="button" class="btn" data-act="expand">${ic('maximize','sm')} Full diff</button><button type="button" class="btn pri" data-act="write" ${n ? '' : 'disabled'}>${ic('shield','sm')} ${verb} ${n} change${n === 1 ? '' : 's'}…</button></div>
     <div class="tp-hintbar">${caps(['A']) + '<span>Add</span>' + caps(['↑','↓']) + '<span>Move</span>' + caps(['Space']) + '<span>On or off</span>' + caps(['Ctrl','Enter']) + '<span>Full diff</span>'}<span class="spacer"></span><span class="tiny muted">Live diff · 960 × 660</span></div>`;
@@ -1047,7 +1080,7 @@ window.renderApp = function () {
   if (S.state === 'admin') overlay = adminDialog();
   else if (S.state === 'uac') overlay = uacDialog();
   else if (S.state === 'restore') overlay = restoreDialog();
-  app.innerHTML = `<div class="win">${titlebarHTML('Live diff')}${tabsHTML(activeTab())}${body}${overlay}</div>`;
+  app.innerHTML = `<div class="win">${titlebarHTML('Live diff')}${tabsHTML(activeTab())}${body}${overlay}${S.toast ? `<div class="toast ov-toast tp-toast" role="status">${ic('check','sm')}<span>${escA(S.toast)}</span></div>` : ''}</div>`;
 };
 function openChanges() {
   const has = S.ctx === 'registry' ? true : pendingCount() > 0;
@@ -1057,7 +1090,7 @@ function openChanges() {
 function backToEditor() { goKeep(S.ctx === 'registry' ? 'registry' : S.ctx === 'env' ? 'env-edit' : 'hosts-edit'); }
 function submitAdd() {
   const addr = S.addr.trim(), names = S.names.trim().split(/[\s,]+/).filter(Boolean);
-  if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(addr)) { S.formErr = 'Address must be a valid IPv4 or IPv6 address'; renderApp(); const el = document.getElementById('syAddr'); if (el) el.focus(); return; }
+  if (!validAddr(addr)) { S.formErr = 'Address must be a valid IPv4 or IPv6 address'; renderApp(); const el = document.getElementById('syAddr'); if (el) el.focus(); return; }
   if (!names.length) { S.formErr = 'Add at least one host name'; renderApp(); const el = document.getElementById('syNames'); if (el) el.focus(); return; }
   if (names.length > 9) { S.formErr = 'At most 9 names per line'; renderApp(); const el = document.getElementById('syNames'); if (el) el.focus(); return; }
   if (S.entries.some(e => e.addr === addr && e.names.join(' ') === names.join(' '))) { S.formErr = 'That entry is already in the list'; renderApp(); return; }
@@ -1148,6 +1181,7 @@ document.addEventListener('keydown', e => {
   }
   if (S.state === 'result') {
     if (key.toLowerCase() === 'r') { e.preventDefault(); goKeep('restore'); return; }
+    if (key === 'Enter') { e.preventDefault(); S.toast = 'Closed · the file stays as saved'; renderApp(); return; }
     return;
   }
   if (onBtn && (key === ' ' || key === 'Enter')) return;

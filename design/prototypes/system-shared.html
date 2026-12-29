@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Shared PCs ===== */
 .sh-stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;padding:14px;background:linear-gradient(135deg,var(--desk-1),var(--desk-2) 48%,var(--desk-3));overflow:hidden}
 .sh-stage::before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 70% 16%,var(--desk-glow),transparent 58%);pointer-events:none}
@@ -426,7 +428,7 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .sh-card h3 .ico{width:calc(15px*var(--ts));height:calc(15px*var(--ts));color:var(--accent)}
 .sh-card p{font-size:calc(11px*var(--ts));line-height:1.45;color:var(--text-2)}
 .sh-code{display:flex;gap:5px;align-items:center;justify-content:center;flex-wrap:wrap;padding:10px 8px;border-radius:7px;border:1px solid var(--accent-line);background:var(--accent-soft)}
-.sh-code b{font:600 calc(19px*var(--ts))/1 'Cascadia Mono',Consolas,monospace;letter-spacing:.06em;color:var(--text);padding:4px 6px;border-radius:4px;background:var(--ov-bg);border:1px solid var(--ov-border)}
+.sh-code b{font:600 calc(14px*var(--ts))/1 'Cascadia Mono',Consolas,monospace;letter-spacing:.05em;color:var(--text);padding:4px 5px;border-radius:4px;background:var(--ov-bg);border:1px solid var(--ov-border)}
 .sh-code .dash{color:var(--text-3);font:600 calc(14px*var(--ts))/1 'Cascadia Mono',Consolas,monospace}
 .sh-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:calc(10.5px*var(--ts));color:var(--text-3)}
 .sh-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;background:var(--panel);border:1px solid var(--border);font-size:calc(10.5px*var(--ts));color:var(--text-2)}
@@ -439,7 +441,7 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .sh-steps .st>span{flex:1;min-width:0}
 .sh-steps .st>b{width:calc(18px*var(--ts));height:calc(18px*var(--ts));border-radius:50%;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font:600 calc(9px*var(--ts))/1 'Cascadia Mono',Consolas,monospace;flex:none;margin-top:1px}
 .sh-codeinput{display:flex;gap:5px;align-items:center;justify-content:center;flex-wrap:wrap}
-.sh-codeinput input{width:calc(64px*var(--ts));height:calc(38px*var(--ts));border-radius:6px;border:1px solid var(--input-border);background:var(--input-bg);color:var(--text);text-align:center;font:600 calc(15px*var(--ts))/1 'Cascadia Mono',Consolas,monospace;letter-spacing:.04em}
+.sh-codeinput input{width:calc(54px*var(--ts));height:calc(36px*var(--ts));border-radius:6px;border:1px solid var(--input-border);background:var(--input-bg);color:var(--text);text-align:center;font:600 calc(13px*var(--ts))/1 'Cascadia Mono',Consolas,monospace;letter-spacing:.03em}
 .sh-codeinput input:focus{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);outline:0!important}
 .sh-link{position:relative;z-index:1;display:flex;align-items:center;gap:10px;width:100%;max-width:440px}
 .sh-pc{flex:1;min-width:0;border-radius:8px;border:1px solid var(--ov-border);background:var(--ov-bg);box-shadow:0 14px 34px rgba(0,0,0,.36);padding:10px;display:flex;flex-direction:column;gap:6px;color:var(--text)}
@@ -749,19 +751,20 @@ const CONFIG = {
     ]
   }
 };
-const CODE = ['K7QF', '3M2X', '9VDR', '8HWA'];
-const S = { screen: 'pairing', state: 'show-code', entered: ['K7QF', '3M2X', '9VDR', '8HWA'], selPc: 0, toast: '', lock: false, wrap: true, extraKey: false };
+const CODE = ['9F3A', 'C71D', '4E8B', '2A60', '7D15', 'B9C4', '03E6', '8A2F']; // 32 hex chars = 128 bits
+const CODE_STR = CODE.join('');
+const S = { screen: 'pairing', state: 'show-code', entered: CODE.slice(), selPc: 0, toast: '', lock: false, wrap: true, extraKey: false };
 window.onShellState = function (screen, state) {
   S.screen = screen; S.state = state; S.toast = '';
-  S.entered = state === 'enter-code' ? ['K7QF', '3M2X', '9VDR', '8HWA'] : ['', '', '', ''];
+  S.entered = state === 'enter-code' ? CODE.slice() : CODE.map(() => '');
   S.selPc = 0; S.lock = state === 'locked'; S.wrap = true; S.extraKey = state === 'four';
 };
 function pairingLeft() {
   if (S.state === 'show-code') {
     return `<div class="sh-card">
       <h3>${ic('shield')} Show this code on DESKTOP-OLIVER</h3>
-      <div class="sh-code" aria-label="Pairing code"><b>K7QF</b><span class="dash">–</span><b>3M2X</b><span class="dash">–</span><b>9VDR</b><span class="dash">–</span><b>8HWA</b></div>
-      <div class="sh-meta"><span class="sh-pill">${ic('clock','sm')} Valid for 4:32</span><span class="sh-pill">${ic('lock','sm')} One use only</span><span class="sh-pill">${ic('key','sm')} 128 random bits</span></div>
+      <div class="sh-code" aria-label="Pairing code">${CODE.map(g => `<b>${g}</b>`).join('<span class="dash">–</span>')}</div>
+      <div class="sh-meta"><span class="sh-pill">${ic('clock','sm')} Valid for 4:32</span><span class="sh-pill">${ic('lock','sm')} One use only</span><span class="sh-pill">${ic('key','sm')} 32 hex chars = 128 random bits</span></div>
       <div class="sh-steps">
         <div class="st"><b>1</b><span>On the other PC open <b>Shared PCs → Enter code</b>.</span></div>
         <div class="st"><b>2</b><span>Type this code there within 5 minutes. It works once.</span></div>
@@ -774,15 +777,15 @@ function pairingLeft() {
     return `<div class="sh-card">
       <h3>${ic('key')} Enter the code from DESKTOP-7K2</h3>
       <p>The other PC shows a code like this. Type it here within 5 minutes; it works once and expires right after.</p>
-      <div class="sh-codeinput" role="group" aria-label="Pairing code">${[0, 1, 2, 3].map(i => `<input data-ci="${i}" value="${esc(S.entered[i] || '')}" maxlength="4" aria-label="Code group ${i + 1}" autocomplete="off" spellcheck="false">`).join('<span class="dash">–</span>')}</div>
-      <div class="sh-steps"><div class="st"><b>1</b><span>Type 4 groups of 4 characters · Enter pairs</span></div><div class="st"><b>2</b><span>Each side proves the code with an HMAC over both fingerprints and its role</span></div><div class="st"><b>3</b><span>Mutual TLS 1.3 (TLS 1.2 ECDHE + AES-GCM on Windows 10) follows</span></div></div>
+      <div class="sh-codeinput" role="group" aria-label="Pairing code">${CODE.map((_, i) => `<input data-ci="${i}" value="${esc(S.entered[i] || '')}" maxlength="4" aria-label="Code group ${i + 1}" autocomplete="off" spellcheck="false">`).join('<span class="dash">–</span>')}</div>
+      <div class="sh-steps"><div class="st"><b>1</b><span>Type 8 groups of 4 hex characters (128 bits) · Enter pairs</span></div><div class="st"><b>2</b><span>Each side proves the code with an HMAC over both fingerprints and its role</span></div><div class="st"><b>3</b><span>Mutual TLS 1.3 (TLS 1.2 ECDHE + AES-GCM on Windows 10) follows</span></div></div>
       <p class="tiny muted">A wrong code or a third PC in the middle fails the proof: nothing is trusted, nothing is remembered.</p>
     </div>`;
   }
   if (S.state === 'mismatch') {
     return `<div class="sh-card">
       <h3 style="color:var(--danger)">${ic('alert-circle')} Pairing failed</h3>
-      <div class="sh-codeinput" role="group" aria-label="Pairing code" style="opacity:.65">${[0, 1, 2, 3].map(i => `<input value="${['K7QF', '3M2X', '9VDR', '9HWA'][i]}" disabled aria-label="Code group ${i + 1}">`).join('<span class="dash">–</span>')}</div>
+      <div class="sh-codeinput" role="group" aria-label="Pairing code" style="opacity:.65">${CODE.map((g, i) => `<input value="${i === CODE.length - 1 ? '8A2E' : g}" disabled aria-label="Code group ${i + 1}">`).join('<span class="dash">–</span>')}</div>
       <p><b>The other PC could not prove it knows the code.</b> Nothing was trusted and the code is now used up. Another PC on the network cannot imitate your PC without knowing the code and both certificate fingerprints.</p>
       <div class="sh-meta"><span class="sh-pill bad">${ic('x','sm')} Man-in-the-middle check failed</span><span class="sh-pill">${ic('refresh','sm')} A new code is needed</span></div>
     </div>`;
@@ -975,8 +978,8 @@ document.getElementById('app').addEventListener('click', e => {
     if (act === 'tab-pairing') { shell.screen = 'pairing'; shell.state = b.dataset.v; updateView(true); return; }
     if (act === 'tab-layout') { shell.screen = 'layout'; shell.state = b.dataset.v || 'two'; updateView(true); return; }
     if (act === 'tab-connection') { shell.screen = 'connection'; shell.state = b.dataset.v; updateView(true); return; }
-    if (act === 'new-code') { S.toast = 'New code: 7T2P – M9QA – 4XKE – 1VZW · valid 5:00 · one use'; renderApp(); return; }
-    if (act === 'pair-submit') { const ok = S.entered.join('') === 'K7QF3M2X9VDR8HWA'; shell.state = ok ? 'paired' : 'mismatch'; updateView(true); if (ok) { S.toast = 'Paired with DESKTOP-7K2 · certificate pinned'; renderApp(); } return; }
+    if (act === 'new-code') { S.toast = 'New code: 4B7E – 91C2 – D05A – 6F38 – 2E94 – A17B – C63D – 50F9 · valid 5:00 · one use'; renderApp(); return; }
+    if (act === 'pair-submit') { const ok = S.entered.join('') === CODE_STR; shell.state = ok ? 'paired' : 'mismatch'; updateView(true); if (ok) { S.toast = 'Paired with DESKTOP-7K2 · certificate pinned'; renderApp(); } return; }
     if (act === 'unpair') { S.toast = 'Removed PC · its certificate is no longer accepted'; renderApp(); return; }
     if (act === 'lock-now') { shell.state = 'locked'; updateView(true); S.toast = 'Control locked to this PC · Ctrl+Alt+Space unlocks'; renderApp(); return; }
     if (act === 'unlock') { shell.state = 'two'; updateView(true); S.toast = 'Control unlocked · pointer can cross again'; renderApp(); return; }
@@ -990,7 +993,7 @@ document.getElementById('app').addEventListener('click', e => {
 document.getElementById('app').addEventListener('input', e => {
   const ci = e.target.dataset.ci;
   if (ci != null) {
-    const i = +ci; S.entered[i] = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+    const i = +ci; S.entered[i] = e.target.value.toUpperCase().replace(/[^0-9A-F]/g, '').slice(0, 4);
     renderApp();
     const el = document.querySelector('[data-ci="' + i + '"]'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
   }
@@ -1003,7 +1006,7 @@ document.addEventListener('keydown', e => {
   const tag = (e.target.tagName || '').toLowerCase();
   const onBtn = tag === 'button';
   if (tag === 'input') {
-    if (e.key === 'Enter' && S.screen === 'pairing' && S.state === 'enter-code') { e.preventDefault(); shell.state = S.entered.join('') === 'K7QF3M2X9VDR8HWA' ? 'paired' : 'mismatch'; updateView(true); if (shell.state === 'paired') { S.toast = 'Paired with DESKTOP-7K2 · certificate pinned'; renderApp(); } return; }
+    if (e.key === 'Enter' && S.screen === 'pairing' && S.state === 'enter-code') { e.preventDefault(); shell.state = S.entered.join('') === CODE_STR ? 'paired' : 'mismatch'; updateView(true); if (shell.state === 'paired') { S.toast = 'Paired with DESKTOP-7K2 · certificate pinned'; renderApp(); } return; }
     return;
   }
   if (onBtn && (e.key === ' ' || e.key === 'Enter')) return;

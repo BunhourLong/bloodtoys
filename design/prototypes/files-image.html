@@ -418,6 +418,8 @@ button.rn-tick:hover{outline:2px solid var(--focus);outline-offset:1px}
 .rn-tick.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .rn-tick.off{border-style:dashed;border-color:var(--danger);color:var(--danger);background:var(--danger-bg)}
 .rn-tick .ico{width:calc(10px*var(--ts));height:calc(10px*var(--ts));stroke-width:3}
+
+.toast{pointer-events:none}
 /* ===== Image resize & convert ===== */
 .im-stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;padding:14px;gap:10px;background:linear-gradient(135deg,var(--desk-1),var(--desk-2) 48%,var(--desk-3));overflow:hidden}
 .im-stage::before{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at 70% 16%,var(--desk-glow),transparent 58%);pointer-events:none}
@@ -728,6 +730,7 @@ const PRESETS = [
   { id: 'email', name: 'Email 1280', w: 1280, h: 853, fmt: 'JPEG', q: 82, est: '210 KB' },
   { id: 'avatar', name: 'Avatar 512', w: 512, h: 512, fmt: 'PNG', q: 0, est: '64 KB' }
 ];
+const EXT = { JPEG: 'jpg', PNG: 'png', WebP: 'webp', Keep: 'orig' };
 const S = { state: 'resize', preset: 'web', fit: 'fit', fmt: 'WebP', targetOn: false, shrinkOnly: true, bg: 'white', toast: '' };
 window.onShellState = function (screen, state) {
   S.state = state; S.toast = '';
@@ -761,30 +764,35 @@ function leftHTML() {
     </section>`;
   }
   if (st === 'transparent') {
+    const fmt = S.fmt === 'Keep' ? 'JPEG' : S.fmt;
+    const isJpg = fmt === 'JPEG';
     return `<section class="tp-left">
-      <div class="tp-left-head"><span class="section-label" style="margin:0">Preview</span><span class="small muted">logo.png → logo.jpg</span><span class="spacer"></span><span class="badge info">Transparency</span></div>
+      <div class="tp-left-head"><span class="section-label" style="margin:0">Preview</span><span class="small muted">logo.png → logo.${EXT[fmt] || 'jpg'}</span><span class="spacer"></span><span class="badge info">${isJpg ? 'Transparency' : 'Alpha kept'}</span></div>
       <div class="im-stage">
         <div class="im-pane"><span class="pl">${ic('image','sm')} Original · PNG · 1024 × 1024 · 148 KB</span><div class="im-card big im-trans" role="img" aria-label="Original transparent logo on checkerboard"><span class="logo-s">B</span><span class="tag">PNG · alpha</span><span class="dim">1024 × 1024</span></div></div>
         <span class="im-arrow">${ic('arrowRight')}</span>
-        <div class="im-pane"><span class="pl">${ic('image','sm')} After · JPEG · no transparency</span><div class="im-card big im-trans ${S.bg}" role="img" aria-label="JPEG preview on ${S.bg} background"><span class="logo-s">B</span><span class="tag">JPEG · ${S.bg}</span><span class="dim">1024 × 1024</span></div></div>
+        <div class="im-pane"><span class="pl">${ic('image','sm')} ${isJpg ? `After · ${fmt} · no transparency` : `After · ${fmt} · transparency kept`}</span><div class="im-card big im-trans${isJpg ? ' ' + S.bg : ''}" role="img" aria-label="${fmt} preview ${isJpg ? 'on ' + S.bg + ' background' : 'with alpha kept'}"><span class="logo-s">B</span><span class="tag">${fmt} · ${isJpg ? S.bg : 'alpha'}</span><span class="dim">1024 × 1024</span></div></div>
       </div>
       <div style="padding:9px 13px;border-top:1px solid var(--divider);flex:none;display:flex;flex-direction:column;gap:6px;background:var(--panel)">
-        <span class="section-label" style="margin:0">Background for the flattened JPEG</span>
-        <div class="im-bgopt"><button type="button" class="im-bgsw" style="background:#fff" data-act="bg" data-v="white" aria-label="White background" aria-pressed="${S.bg === 'white'}"></button><button type="button" class="im-bgsw" style="background:#101010" data-act="bg" data-v="black" aria-label="Black background" aria-pressed="${S.bg === 'black'}"></button><button type="button" class="im-bgsw" style="background:linear-gradient(135deg,#60CDFF,#2E86DB)" data-act="bg" data-v="blue" aria-label="Brand blue background" aria-pressed="${S.bg === 'blue'}"></button><span class="hint">JPEG has no alpha channel. The PNG original is kept; the JPEG gets the chosen background behind the transparent pixels.</span></div>
+        ${isJpg ? `<span class="section-label" style="margin:0">Background for the flattened JPEG</span>
+        <div class="im-bgopt"><button type="button" class="im-bgsw" style="background:#fff" data-act="bg" data-v="white" aria-label="White background" aria-pressed="${S.bg === 'white'}"></button><button type="button" class="im-bgsw" style="background:#101010" data-act="bg" data-v="black" aria-label="Black background" aria-pressed="${S.bg === 'black'}"></button><button type="button" class="im-bgsw" style="background:linear-gradient(135deg,#60CDFF,#2E86DB)" data-act="bg" data-v="blue" aria-label="Brand blue background" aria-pressed="${S.bg === 'blue'}"></button><span class="hint">JPEG has no alpha channel. The PNG original is kept; the JPEG gets the chosen background behind the transparent pixels.</span></div>`
+        : `<span class="section-label" style="margin:0">Transparency</span><div class="hint">${fmt === 'PNG' ? 'PNG keeps the alpha channel — no background is needed.' : 'WebP keeps the alpha channel — no background is needed.'} Choose JPEG above if you need a flattened file and a background colour.</div>`}
       </div>
-      <div class="im-left-foot">${caps(['Enter'])}<span>Convert to JPEG</span>${caps(['Esc'])}<span>Cancel</span><span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span></div>
+      <div class="im-left-foot">${caps(['Enter'])}<span>Convert to ${fmt}</span>${caps(['Esc'])}<span>Cancel</span><span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span></div>
     </section>`;
   }
   const p = PRESETS.find(x => x.id === S.preset) || PRESETS[0];
-  let afterDim = `${p.w} × ${p.h}`, afterHead = `${p.fmt} · ${p.est}`, afterIcon = 'image';
-  if (st === 'target') { afterDim = '1920 × 1280'; afterHead = 'JPEG · 468 KB · quality 72'; S.fmt = 'JPEG'; }
-  if (st === 'cannot') { afterDim = '1920 × 1280'; afterHead = 'JPEG · 96 KB · smallest'; S.fmt = 'JPEG'; }
+  const afterFmt = S.fmt === 'Keep' ? 'Original' : S.fmt;
+  let afterDim = `${p.w} × ${p.h}`, afterEst = p.est;
+  if (st === 'target') { afterDim = '1920 × 1280'; afterEst = '468 KB · quality 72'; }
+  if (st === 'cannot') { afterDim = '1920 × 1280'; afterEst = '96 KB · smallest'; }
+  const afterHead = `${afterFmt} · ${afterEst}`;
   return `<section class="tp-left">
     <div class="tp-left-head"><span class="section-label" style="margin:0">Preview</span><span class="small muted">DSC_4192.jpg · 6000 × 4000 · 4.2 MB</span><span class="spacer"></span><span class="badge ${st === 'cannot' ? 'warn' : st === 'target' ? 'ok' : 'info'}">${st === 'target' ? 'Target met' : st === 'cannot' ? 'Cannot reach target' : 'Before → after'}</span></div>
     <div class="im-stage">
       <div class="im-pane"><span class="pl">${ic('image','sm')} Before</span><div class="im-card big">${photoSVG()}<span class="tag">JPEG</span><span class="dim">6000 × 4000</span></div><div class="im-meta"><b>DSC_4192.jpg</b><br>4.2 MB · 6000 × 4000<br>EXIF orientation 6 · corrected</div></div>
       <span class="im-arrow">${ic('arrowRight')}</span>
-      <div class="im-pane"><span class="pl">${ic('image','sm')} After</span><div class="im-card big">${photoSVG()}<span class="tag">${afterHead.split(' · ')[0]}</span><span class="dim">${afterDim}</span></div><div class="im-meta">${st === 'cannot' ? `<b class="bad">96 KB</b> · smallest at 1920 px<br><span class="warn">Target 40 KB not reached</span><br>quality 15 · would damage detail` : st === 'target' ? `<b class="ok">468 KB</b> · under 500 KB<br>JPEG · quality 72<br>fits without resizing` : `<b>${esc(afterHead)}</b><br>${afterDim} · fit inside long edge<br>12 photos selected`}</div></div>
+      <div class="im-pane"><span class="pl">${ic('image','sm')} After</span><div class="im-card big">${photoSVG()}<span class="tag">${afterHead.split(' · ')[0]}</span><span class="dim">${afterDim}</span></div><div class="im-meta">${st === 'cannot' ? `<b class="bad">96 KB</b> · smallest at 1920 px<br><span class="warn">Target 40 KB not reached</span><br>${afterFmt} · quality 15 · would damage detail` : st === 'target' ? `<b class="ok">468 KB</b> · under 500 KB<br>JPEG · quality 72<br>fits without resizing` : `<b>${esc(afterHead)}</b><br>${afterDim} · fit inside long edge<br>12 photos selected`}</div></div>
     </div>
     <div class="im-left-foot">${photoNav()} <span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span></div>
   </section>`;
@@ -805,21 +813,24 @@ function rightHTML() {
       <div class="tp-hintbar">${caps(['Enter'])}<span>Resume</span>${caps(['Esc'])}<span>Close and keep</span><span class="spacer"></span><span class="tiny muted">240 photos · 92 s in full</span></div>`;
   }
   if (st === 'transparent') {
-    return `<div class="tp-rhead"><h2>Convert logo.png</h2><span class="spacer"></span><span class="badge warn">Needs background</span></div>
+    const fmt = S.fmt === 'Keep' ? 'JPEG' : S.fmt;
+    const isJpg = fmt === 'JPEG';
+    return `<div class="tp-rhead"><h2>Convert logo.png</h2><span class="spacer"></span><span class="badge ${isJpg ? 'warn' : 'ok'}">${isJpg ? 'Needs background' : 'Keeps transparency'}</span></div>
       <div class="tp-rc scroll">
-        <div class="im-callout warn">${ic('alert')}<div class="grow"><b>JPEG cannot store transparency.</b><span class="sub">Choose the colour behind the transparent pixels above, or keep PNG to keep alpha. Same size 1024 × 1024 · 1 file selected.</span></div></div>
-        <div class="field"><label>Format</label><div class="im-seg" role="group" aria-label="Format"><button type="button" data-act="fmt" data-v="JPEG" aria-pressed="true">JPEG</button><button type="button" data-act="fmt" data-v="PNG" aria-pressed="false">PNG</button><button type="button" data-act="fmt" data-v="WebP" aria-pressed="false">WebP</button></div></div>
+        ${isJpg ? `<div class="im-callout warn">${ic('alert')}<div class="grow"><b>JPEG cannot store transparency.</b><span class="sub">Choose the colour behind the transparent pixels above, or keep PNG to keep alpha. Same size 1024 × 1024 · 1 file selected.</span></div></div>`
+        : `<div class="im-callout ok">${ic('check-circle')}<div class="grow"><b>${fmt} keeps transparency.</b><span class="sub">The alpha channel stays; no background colour is needed. Same size 1024 × 1024 · 1 file selected.</span></div></div>`}
+        <div class="field"><label>Format</label><div class="im-seg" role="group" aria-label="Format">${['JPEG', 'PNG', 'WebP'].map(f => `<button type="button" data-act="fmt" data-v="${f}" aria-pressed="${fmt === f}">${f}</button>`).join('')}</div></div>
         <div class="sy-card"><div class="ct">${ic('shield','sm')} Details</div><div class="sy-checks"><div class="ck ok">${ic('check-circle','sm')}<span>EXIF orientation corrected</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Metadata removed (location included)</span></div><div class="ck ok">${ic('check-circle','sm')}<span>Animation kept when it exists; otherwise first frame is named</span></div></div></div>
-        <div class="sy-card"><div class="ct">${ic('info','sm')} Output</div><div class="sy-facts">logo.jpg beside logo.png · about 118 KB at quality 85 · originals stay untouched · 1 file</div></div>
+        <div class="sy-card"><div class="ct">${ic('info','sm')} Output</div><div class="sy-facts">logo.${EXT[fmt] || 'jpg'} beside logo.png · ${isJpg ? 'about 118 KB at quality 85' : fmt === 'PNG' ? 're-encoded lossless PNG' : 'about 84 KB at quality 85 with alpha kept'} · originals stay untouched · 1 file</div></div>
       </div>
-      <div style="padding:9px 14px;border-top:1px solid var(--divider);flex:none;background:var(--panel);display:flex;gap:7px;flex-wrap:wrap"><button type="button" class="btn pri" data-act="convert" style="flex:1;min-width:130px">${ic('check')} Convert to JPEG</button><button type="button" class="btn" data-act="keep-png" style="flex:1">Keep PNG</button></div>
+      <div style="padding:9px 14px;border-top:1px solid var(--divider);flex:none;background:var(--panel);display:flex;gap:7px;flex-wrap:wrap"><button type="button" class="btn pri" data-act="convert" style="flex:1;min-width:130px">${ic('check')} Convert to ${fmt}</button><button type="button" class="btn" data-act="keep-png" style="flex:1">Keep PNG</button></div>
       <div class="tp-hintbar">${caps(['Enter'])}<span>Convert</span>${caps(['Esc'])}<span>Cancel</span><span class="spacer"></span><span class="tiny muted">F tool page · 960 × 660</span></div>`;
   }
   const p = PRESETS.find(x => x.id === S.preset) || PRESETS[0];
   const isTarget = st === 'target' || st === 'cannot';
   const formats = ['JPEG', 'PNG', 'WebP', 'Keep'];
   let summary, callout;
-  if (st === 'target') { summary = `<b>12 photos → 1920 × 1280 · JPEG · under 500 KB</b><span>Largest 468 KB at quality 72 · all 12 fit the target without resizing. Quality is lowered first; resizing is only used if allowed.</span>`; callout = `<div class="im-callout ok">${ic('check-circle')}<div class="grow"><b>Target met for all 12.</b><span class="sub">Tried quality 95 → 72; stopped at the first quality under 500 KB. Orientation corrected, metadata removed.</span></div></div>`; }
+  if (st === 'target') { summary = `<b>12 photos → 1920 × 1280 · ${S.fmt} · under 500 KB</b><span>Largest 468 KB at quality 72 · all 12 fit the target without resizing. Quality is lowered first; resizing is only used if allowed.</span>`; callout = `<div class="im-callout ok">${ic('check-circle')}<div class="grow"><b>Target met for all 12.</b><span class="sub">Tried quality 95 → 72; stopped at the first quality under 500 KB. Orientation corrected, metadata removed.</span></div></div>`; }
   else if (st === 'cannot') { summary = `<b>Target 40 KB cannot be reached at 1920 px</b><span>Smallest JPEG at this size is 96 KB at quality 15. Reducing to 1280 px would reach 44 KB.</span>`; callout = `<div class="im-callout bad">${ic('alert')}<div class="grow"><b>Cannot reach under 40 KB at 1920 px.</b><span class="sub">Options: reduce to 1280 px (44 KB), allow resizing further, or keep 96 KB at full resolution. Nothing is written until you choose.</span><div class="im-actions" style="margin-top:6px"><button type="button" class="btn sm pri" data-act="use-1280">Use 1280 px · 44 KB</button><button type="button" class="btn sm" data-act="keep-96">Keep 96 KB</button></div></div></div>`; }
   else { summary = `<b>12 photos → ${p.w} × ${p.h} · ${S.fmt} · about ${p.est} each</b><span>Written beside originals in “Converted 1920”; originals untouched. Fit inside keeps proportions; no crop.</span>`; callout = ''; }
   return `<div class="tp-rhead"><h2>Size &amp; format</h2><span class="spacer"></span><span class="badge ${st === 'cannot' ? 'warn' : st === 'target' ? 'ok' : 'info'}">${st === 'target' ? 'Target met' : st === 'cannot' ? 'Not reachable' : '12 photos'}</span></div>
@@ -861,9 +872,9 @@ document.getElementById('app').addEventListener('click', e => {
     const act = b.dataset.act;
     if (act === 'preset') { if (b.dataset.v === 'custom') { S.toast = 'Custom preset: type any long edge in pixels'; renderApp(); } else { S.preset = b.dataset.v; const p = PRESETS.find(x => x.id === S.preset); S.fmt = p.fmt; S.toast = ''; renderApp(); } return; }
     if (act === 'fit') { S.fit = b.dataset.v; renderApp(); return; }
-    if (act === 'fmt') { S.fmt = b.dataset.v; S.toast = b.dataset.v === 'JPEG' && S.state === 'transparent' ? 'JPEG needs a background colour for transparency' : ''; renderApp(); return; }
+    if (act === 'fmt') { S.fmt = b.dataset.v; S.toast = ''; renderApp(); return; }
     if (act === 'bg') { S.bg = b.dataset.v; renderApp(); return; }
-    if (act === 'convert') { S.toast = S.state === 'transparent' ? 'Converted logo.png → logo.jpg with ' + S.bg + ' background · original kept' : S.state === 'target' ? 'Resized 12 photos under 500 KB · originals kept' : 'Resized 12 photos → Converted 1920 · originals kept · Undo available'; renderApp(); return; }
+    if (act === 'convert') { const tf = S.fmt === 'Keep' ? 'JPEG' : S.fmt; S.toast = S.state === 'transparent' ? (tf === 'JPEG' ? 'Converted logo.png → logo.jpg with ' + S.bg + ' background · original kept' : 'Converted logo.png → logo.' + EXT[tf] + ' · transparency kept · original kept') : S.state === 'target' ? 'Resized 12 photos under 500 KB as ' + tf + ' · originals kept' : 'Resized 12 photos → Converted 1920 as ' + tf + ' · originals kept · Undo available'; renderApp(); return; }
     if (act === 'keep-png') { S.toast = 'Kept PNG · transparency stays · 1 file ready'; renderApp(); return; }
     if (act === 'use-1280') { S.toast = 'Using 1280 px long edge · 44 KB each · under 40 KB'; renderApp(); return; }
     if (act === 'keep-96') { S.toast = 'Keeping 1920 px at 96 KB · target not met'; renderApp(); return; }
