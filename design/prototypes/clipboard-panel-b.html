@@ -300,6 +300,12 @@ textarea.input{height:auto;padding:8px;resize:vertical;line-height:1.45}
 .ov-tool-sep{width:1px;height:18px;background:var(--ov-border);margin:0 3px;flex:none}
 .ov-toolbar .lbl{font:500 calc(10px*var(--ts))/1 'Cascadia Mono',Consolas,monospace;color:var(--text-3);padding:0 4px;white-space:nowrap}
 .app[data-theme="hc"] .ov-tool[aria-pressed="true"]{box-shadow:inset 0 0 0 2px #FFFF00}
+
+.ov-tool:disabled{opacity:.4;cursor:default}
+.ov-tool:disabled:hover{background:transparent;color:var(--text-2)}
+.ov-tool.accent:disabled{background:var(--control);color:var(--text-3);border:1px solid var(--control-border);box-shadow:none}
+.ov-tool.accent:disabled:hover{background:var(--control)}
+@media (prefers-reduced-motion: reduce){*,*::before,*::after{transition-duration:.001ms!important;animation-duration:.001ms!important}}
 .qb-body{display:grid;grid-template-columns:minmax(0,1fr) 308px;flex:1;min-height:0}
 .qb-left{display:flex;flex-direction:column;min-height:0;background:var(--panel)}
 .qb-top{padding:10px 12px 8px;display:flex;flex-direction:column;gap:7px;border-bottom:1px solid var(--divider);flex:none}
@@ -371,6 +377,7 @@ textarea.input{height:auto;padding:8px;resize:vertical;line-height:1.45}
 .qb-bar .spacer{flex:1}
 .qb-bar .info{font-size:calc(10.5px*var(--ts));color:var(--text-3);display:flex;align-items:center;gap:5px;white-space:nowrap}
 .qb-toast{position:absolute;left:50%;bottom:100px;transform:translateX(-50%);z-index:20}
+.app.huge .qb-toast{top:12px;bottom:auto}
 .qb-nothing{grid-column:1/-1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:9px;padding:30px 26px}
 .app.huge .qb-body{display:flex;flex-direction:column;overflow:auto;flex:1}
 .app.huge .qb-body>*{flex:none}
@@ -565,7 +572,7 @@ const QB_ITEMS = [
   { id:'y2', type:'text', kind:'Text', icon:'text', c1:'#2DB595', c2:'#0B7059', title:'Release notes v0.1 — BloodToys', source:'Notepad', day:'Yesterday 15:20', time:'15:20', group:'Yesterday', size:'2.1 KB', content:'Release notes v0.1 — BloodToys\n\n• Launch panel: instant show, no blank frame\n• Keys: remap per app, pause on demand\n• Screen: capture, pin and recorder\n\nFull notes in docs/releases/v0.1.md' },
   { id:'y3', type:'image', kind:'Image', icon:'image', c1:'#E8763E', c2:'#A63B12', title:'Screenshot 2026-12-28 1510.png', source:'Snipping Tool', day:'Yesterday 15:10', time:'15:10', group:'Yesterday', size:'842 × 461 · 164 KB' },
   { id:'y4', type:'link', kind:'Link', icon:'link', c1:'#5CB9F2', c2:'#1C66AC', title:'Windows design notes — internal wiki', source:'Microsoft Edge', day:'Yesterday 11:05', time:'11:05', group:'Yesterday', size:'58 characters', url:'https://wiki.contoso.example/windows/design-notes', rich:'Windows design notes — internal wiki' },
-  { id:'big1', type:'file', kind:'File', icon:'folder', c1:'#D99A32', c2:'#8B5708', title:'Backup 2026-12-28.zip', source:'File Explorer', day:'Yesterday 18:03', time:'18:03', group:'Yesterday', size:'1.24 GB', tooLarge:true }
+  { id:'big1', type:'files', kind:'File', icon:'folder', c1:'#D99A32', c2:'#8B5708', title:'Backup 2026-12-28.zip', source:'File Explorer', day:'Yesterday 18:03', time:'18:03', group:'Yesterday', size:'1.24 GB', tooLarge:true }
 ];
 let qb = null, qbLastClick = { id: '', t: 0 };
 function qbState(state) {
@@ -736,7 +743,6 @@ document.addEventListener('keydown', e => {
   if (mod && e.shiftKey && e.key.toLowerCase() === 'v') { e.preventDefault(); doQB('plain'); return; }
   if (mod && e.key.toLowerCase() === 'p') { e.preventDefault(); doQB('pin'); return; }
   if (e.key === 'Escape' && inSearch) { e.target.value = ''; qb.query = ''; qb.focusSearch = false; renderApp(); return; }
-  if (inSearch) return;
   const vis = visibleItems();
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
@@ -744,9 +750,11 @@ document.addEventListener('keydown', e => {
     let i = vis.findIndex(x => x.id === qb.selId); if (i < 0) i = 0;
     i = e.key === 'ArrowDown' ? (i + 1) % vis.length : (i - 1 + vis.length) % vis.length;
     qb.selId = vis[i].id; qb.plain = false; qb.toast = ''; renderApp();
+    return;
   }
+  if (e.key === 'Enter' && selItem() && !selItem().tooLarge) { e.preventDefault(); doQB('paste'); return; }
+  if (inSearch) return;
   if (e.key.toLowerCase() === '/') { e.preventDefault(); qb.focusSearch = true; renderApp(); }
-  if (e.key === 'Enter' && selItem() && !selItem().tooLarge) { e.preventDefault(); doQB('paste'); }
 });
 boot();
 </script>

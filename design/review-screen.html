@@ -101,10 +101,10 @@ footer{margin-top:34px;padding-top:16px;border-top:1px solid rgba(255,255,255,.0
   <div class="panel" style="margin-top:14px">
     <h3>Same journey timed in headless Chrome 159 (CDP input, automation round-trips included, 3 runs each)</h3>
     <table><thead><tr><th>Direction</th><th>Mode</th><th>Steps</th><th>Inputs</th><th>3-run range</th><th>Result</th></tr></thead><tbody>
-    <tr><td>A · Overlay strip</td><td>Mouse</td><td rowspan="2">Select region → blur name → add arrow → copy → pin</td><td>1 drag + 4 clicks = 5 mouse actions</td><td>349–352 ms</td><td>Pinned card, blur and arrow verified</td></tr>
-    <tr><td>A · Overlay strip</td><td>Keyboard only</td><td>5 actions / 7 physical key presses</td><td>198–216 ms</td><td>Same final state, 0 console errors</td></tr>
-    <tr><td>B · Workbench</td><td>Mouse</td><td rowspan="2">same</td><td>7 clicks (tool + place for blur and arrow)</td><td>295–303 ms</td><td>Pinned preview, blur and arrow verified</td></tr>
-    <tr><td>B · Workbench</td><td>Keyboard only</td><td>5 actions / 7 physical key presses</td><td>213–223 ms</td><td>Same final state, 0 console errors</td></tr>
+    <tr><td>A · Overlay strip</td><td>Mouse</td><td rowspan="2">Select region → blur name → add arrow → copy → pin</td><td>1 drag + 4 clicks = 5 mouse actions</td><td>348–359 ms</td><td>Pinned card, blur and arrow verified</td></tr>
+    <tr><td>A · Overlay strip</td><td>Keyboard only</td><td>5 actions / 7 physical key presses</td><td>212–217 ms</td><td>Same final state, 0 console errors</td></tr>
+    <tr><td>B · Workbench</td><td>Mouse</td><td rowspan="2">same</td><td>7 clicks (tool + place for blur and arrow)</td><td>298–309 ms</td><td>Pinned preview, blur and arrow verified</td></tr>
+    <tr><td>B · Workbench</td><td>Keyboard only</td><td>5 actions / 7 physical key presses</td><td>214–221 ms</td><td>Same final state, 0 console errors</td></tr>
     </tbody></table>
     <p class="muted" style="margin-top:8px;font-size:12px">A needs 2 fewer mouse inputs; B's simpler clicks finish faster in the automation harness because A's drag sends several move events. Both show every size and key; both exist for the same job.</p>
   </div>
@@ -131,10 +131,10 @@ footer{margin-top:34px;padding-top:16px;border-top:1px solid rgba(255,255,255,.0
   <div class="panel" style="margin-top:14px">
     <h3>Same journey timed in headless Chrome 159 (CDP input, automation round-trips included, 3 runs each)</h3>
     <table><thead><tr><th>Direction</th><th>Mode</th><th>Steps</th><th>Inputs</th><th>3-run range</th><th>Result</th></tr></thead><tbody>
-    <tr><td>A · Workbench</td><td>Mouse</td><td rowspan="2">Find the link copied yesterday → paste as plain text → pin</td><td>3 clicks</td><td>232–245 ms</td><td>Plain-text banner + pinned badge verified</td></tr>
-    <tr><td>A · Workbench</td><td>Keyboard only</td><td>3 actions / 11 physical keys</td><td>219–226 ms</td><td>Same final state, 0 console errors</td></tr>
-    <tr><td>B · Quick list</td><td>Mouse</td><td rowspan="2">same</td><td>3 clicks</td><td>233–247 ms</td><td>Plain-text banner + pinned badge verified</td></tr>
-    <tr><td>B · Quick list</td><td>Keyboard only</td><td>3 actions / 11 physical keys</td><td>208–218 ms</td><td>Same final state, 0 console errors</td></tr>
+    <tr><td>A · Workbench</td><td>Mouse</td><td rowspan="2">Find the link copied yesterday → paste as plain text → pin</td><td>3 clicks</td><td>232–235 ms</td><td>Plain-text banner + pinned badge verified</td></tr>
+    <tr><td>A · Workbench</td><td>Keyboard only</td><td>3 actions / 11 physical keys</td><td>225–226 ms</td><td>Same final state, 0 console errors</td></tr>
+    <tr><td>B · Quick list</td><td>Mouse</td><td rowspan="2">same</td><td>3 clicks</td><td>234–239 ms</td><td>Plain-text banner + pinned badge verified</td></tr>
+    <tr><td>B · Quick list</td><td>Keyboard only</td><td>3 actions / 11 physical keys</td><td>222–227 ms</td><td>Same final state, 0 console errors</td></tr>
     </tbody></table>
     <p class="muted" style="margin-top:8px;font-size:12px">Counts are identical for both directions; the choice is about how much preview room vs how many clips at once. Typing <code>github</code> is 6 of the 11 physical keys.</p>
   </div>
@@ -199,7 +199,7 @@ footer{margin-top:34px;padding-top:16px;border-top:1px solid rgba(255,255,255,.0
   <h2 style="margin-top:6px">Every prototype opens from disk, no network, no console errors</h2>
   <div class="proof">
     <div class="proof-card"><b>Prototypes</b>10 self-contained HTML files with embedded fonts (Selawik + Cascadia Mono). 100 load combinations (55 states in dark + light, high contrast and 200% text per screen) → 0 console errors, 0 external requests, 507 labelled buttons inspected.</div>
-    <div class="proof-card"><b>Interactions</b>172 mouse/DOM checks across all 10 prototypes and 113 keyboard-only checks passed, 0 console errors; all 142 controls stay reachable at 200% text. Both jobs ran end-to-end by mouse and by keyboard in both directions, 3 repeated runs each.</div>
+    <div class="proof-card"><b>Interactions</b>182 mouse/DOM checks across all 10 prototypes and 115 keyboard-only checks passed, 0 console errors; all 142 controls stay reachable at 200% text. Both jobs ran end-to-end by mouse and by keyboard in both directions, 3 repeated runs each.</div>
     <div class="proof-card"><b>Screenshots</b>85 PNGs in <code>design/screens/screen-*.png</code>: every screen × every state in dark (55), plus light and 200% text for every screen (15 + 15).</div>
     <div class="proof-card"><b>Limits</b>Sample data only; no screen reader or real Windows desktop tested. Tool pages use the 960×660 F frame; overlay scenes use 1040-wide desktop context. F theme tokens and approved overlay token values are reused unchanged; the preview-only mock-scene variables from task 32 are listed in <code>design/NOTES.md</code> for approval.</div>
   </div>

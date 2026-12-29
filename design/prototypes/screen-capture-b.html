@@ -300,6 +300,12 @@ textarea.input{height:auto;padding:8px;resize:vertical;line-height:1.45}
 .ov-tool-sep{width:1px;height:18px;background:var(--ov-border);margin:0 3px;flex:none}
 .ov-toolbar .lbl{font:500 calc(10px*var(--ts))/1 'Cascadia Mono',Consolas,monospace;color:var(--text-3);padding:0 4px;white-space:nowrap}
 .app[data-theme="hc"] .ov-tool[aria-pressed="true"]{box-shadow:inset 0 0 0 2px #FFFF00}
+
+.ov-tool:disabled{opacity:.4;cursor:default}
+.ov-tool:disabled:hover{background:transparent;color:var(--text-2)}
+.ov-tool.accent:disabled{background:var(--control);color:var(--text-3);border:1px solid var(--control-border);box-shadow:none}
+.ov-tool.accent:disabled:hover{background:var(--control)}
+@media (prefers-reduced-motion: reduce){*,*::before,*::after{transition-duration:.001ms!important;animation-duration:.001ms!important}}
 .wb-body{display:grid;grid-template-columns:1.18fr 1fr;flex:1;min-height:0}
 .wb-left{min-width:0;display:flex;flex-direction:column;background:var(--panel);border-right:1px solid var(--divider);min-height:0}
 .wb-left-head{display:flex;align-items:center;gap:8px;padding:9px 13px;border-bottom:1px solid var(--divider);flex:none;min-height:38px}
@@ -611,7 +617,7 @@ function previewHTML() {
     return `<div class="wb-protected" role="alert">
       <div class="pico">${ic('shield')}</div>
       <h3>Protected content can't be captured</h3>
-      <p>Windows returned a black frame for this region — playback is protected. Try another region or capture the full screen.</p>
+      <p>Windows returned a black frame for this region — playback is protected. Try another region or cancel.</p>
       <div class="row"><button type="button" class="btn pri sm" data-cb="retry">Try another region</button><button type="button" class="btn sm" data-cb="cancel">Cancel</button></div>
     </div>`;
   }
@@ -653,7 +659,7 @@ function controlsHTML() {
   let banner = '';
   if (c.phase === 'copied') banner = `<div class="wb-banner ok">${ic('check')}<div class="col grow"><b>Copied to the clipboard.</b><span>520 × 320 image · 164 KB. Pin it to keep it on screen, or keep editing.</span></div></div>`;
   if (c.phase === 'pinned') banner = `<div class="wb-banner ok">${ic('pin')}<div class="col grow"><b>Pinned to the screen.</b><span>Stays above other windows until you unpin it (Esc).</span></div></div>`;
-  if (c.phase === 'protected') banner = `<div class="wb-banner bad">${ic('alert')}<div class="col grow"><b>Protected content — black frame.</b><span>Windows blocked this region. Pick another region or capture the full screen.</span></div></div>`;
+  if (c.phase === 'protected') banner = `<div class="wb-banner bad">${ic('alert')}<div class="col grow"><b>Protected content — black frame.</b><span>Windows blocked this region. Pick another region or cancel.</span></div></div>`;
   if (c.phase === 'select') banner = `<div class="wb-banner info">${ic('crop')}<div class="col grow"><b>Choose what to capture.</b><span>Drag on the preview or press Enter to capture the suggested region.</span></div></div>`;
   let options = '';
   if (c.phase === 'blur' || (c.phase === 'arrow' && c.tool === 'blur')) {
@@ -687,7 +693,7 @@ function renderApp() {
   const hint = c.phase === 'select'
     ? `${caps(['Enter'])} Capture region ${caps(['Esc'])} Cancel`
     : c.phase === 'protected'
-    ? `${caps(['R'])} Try another region ${caps(['Esc'])} Choose region`
+    ? `${caps(['R'])} Try another region ${caps(['Esc'])} Cancel`
     : c.phase === 'pinned'
     ? `${caps(['Esc'])} Unpin ${caps(['Ctrl','C'])} Copy again`
     : `${caps(['B'])} Blur ${caps(['A'])} Arrow ${caps(['Ctrl','C'])} Copy ${caps(['Ctrl','P'])} Pin ${caps(['Esc'])} Region`;

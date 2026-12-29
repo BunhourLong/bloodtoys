@@ -237,10 +237,10 @@ Both start on the suggested 520 × 320 card and do the same job: capture a regio
 
 | Direction | Mode | 5-step journey | Inputs | 3-run range | Result |
 | --- | --- | --- | --- | --- | --- |
-| A · Overlay strip | Mouse | select region (drag) → blur → arrow → copy → pin | 5 mouse actions (1 drag + 4 clicks) | 349–352 ms | Pinned card, blur and arrow verified |
-| A · Overlay strip | Keyboard only | Enter → B → A → Ctrl+C → Ctrl+P | 5 actions / 7 physical key presses | 198–216 ms | Same final state; 0 console errors |
-| B · Workbench | Mouse | click preview to capture → Blur tool + click preview → Arrow tool + click preview → Copy → Pin | 7 clicks | 295–303 ms | Pinned preview, blur and arrow verified |
-| B · Workbench | Keyboard only | Enter → B → A → Ctrl+C → Ctrl+P | 5 actions / 7 physical key presses | 213–223 ms | Same final state; 0 console errors |
+| A · Overlay strip | Mouse | select region (drag) → blur → arrow → copy → pin | 5 mouse actions (1 drag + 4 clicks) | 348–359 ms | Pinned card, blur and arrow verified |
+| A · Overlay strip | Keyboard only | Enter → B → A → Ctrl+C → Ctrl+P | 5 actions / 7 physical key presses | 212–217 ms | Same final state; 0 console errors |
+| B · Workbench | Mouse | click preview to capture → Blur tool + click preview → Arrow tool + click preview → Copy → Pin | 7 clicks | 298–309 ms | Pinned preview, blur and arrow verified |
+| B · Workbench | Keyboard only | Enter → B → A → Ctrl+C → Ctrl+P | 5 actions / 7 physical key presses | 214–221 ms | Same final state; 0 console errors |
 
 A needs 2 fewer mouse inputs (B trades the two extra clicks for click-to-place precision). The automation harness makes B's plain clicks slightly faster in wall-clock time than A's multi-event drag; every step answered well under 100 ms.
 
@@ -255,10 +255,10 @@ Both find the link copied yesterday (`bloodtoys — Pull requests · GitHub`, 46
 
 | Direction | Mode | Journey | Inputs | 3-run range | Result |
 | --- | --- | --- | --- | --- | --- |
-| A · Workbench | Mouse | click row → Paste as plain text → Pin it | 3 clicks | 232–245 ms | Plain-text banner + pinned badge verified |
-| A · Workbench | Keyboard only | github (6 keys) → Ctrl+Shift+V (3) → Ctrl+P (2) | 3 actions / 11 physical key presses | 219–226 ms | Same final state; 0 console errors |
-| B · Quick list | Mouse | click row → Paste as plain text → Pin it | 3 clicks | 233–247 ms | Plain-text banner + pinned badge verified |
-| B · Quick list | Keyboard only | github (6 keys) → Ctrl+Shift+V (3) → Ctrl+P (2) | 3 actions / 11 physical key presses | 208–218 ms | Same final state; 0 console errors |
+| A · Workbench | Mouse | click row → Paste as plain text → Pin it | 3 clicks | 232–235 ms | Plain-text banner + pinned badge verified |
+| A · Workbench | Keyboard only | github (6 keys) → Ctrl+Shift+V (3) → Ctrl+P (2) | 3 actions / 11 physical key presses | 225–226 ms | Same final state; 0 console errors |
+| B · Quick list | Mouse | click row → Paste as plain text → Pin it | 3 clicks | 234–239 ms | Plain-text banner + pinned badge verified |
+| B · Quick list | Keyboard only | github (6 keys) → Ctrl+Shift+V (3) → Ctrl+P (2) | 3 actions / 11 physical key presses | 222–227 ms | Same final state; 0 console errors |
 
 ## One-direction screens
 
@@ -280,8 +280,8 @@ Both find the link copied yesterday (`bloodtoys — Pull requests · GitHub`, 46
 ## Checks (scripts in $TMPDIR, not committed)
 
 - `smoke.mjs`: 100 load combinations (55 states dark + light, high contrast and 200% text per screen) across 10 prototypes → 0 console errors, 0 external network requests, 0 unlabelled buttons, app frame sizes exact (507 interactive buttons inspected).
-- `interact.mjs`: 172 mouse/DOM checks across all 10 prototypes → 172/172 passed, 0 console errors.
-- `keyboard.mjs`: 113 keyboard-only checks (CDP key events only, including Tab-to-switch + Space) → 113/113 passed, 0 console errors.
+- `interact.mjs`: 182 mouse/DOM checks across all 10 prototypes → 182/182 passed, 0 console errors.
+- `keyboard.mjs`: 115 keyboard-only checks (CDP key events only, including Tab-to-switch + Space) → 115/115 passed, 0 console errors.
 - `bar.mjs`: 55 review-bar state chips clicked across all 10 prototypes → 55/55 passed, 0 console errors.
 - `huge.mjs`: all 142 interactive controls across 15 screens stay reachable at 200% text → 0 issues.
 - `journey.mjs`: both jobs × both directions × mouse/keyboard × 3 repeats → all final states verified, 0 console errors; ranges above.
@@ -292,6 +292,8 @@ Both find the link copied yesterday (`bloodtoys — Pull requests · GitHub`, 46
 Fixes found by real-input and visual checks: clipboard row clicks passed `data-v` instead of `data-id` (fixed in both clipboard prototypes, covered by interact + journey); recorder segmented buttons ignored `data-v` (fixed, covered by interact); clipboard B double-click now works across the row re-render (click-timing detection); ruler C key copied only with Ctrl (now plain C as its hint says); extractor OCR boxes are drawn on the actual text lines, the result has 7 lines matching 7 boxes and the QR sample is 29×29 Version 3 with matching labels; Capture A shows the card content in the Region/Select state, the suggested-card tag sits below the dashed box (and the hint pill moves to the bottom at 200%) and the protected-state hint no longer overlaps the disabled strip; Capture B's pinned preview sits in the padded preview stage; capture/recorder/zoom/extract/ruler/colour mock-screen content stays at fixed pixel size at 200% text while overlay chrome scales, so previews stay readable and never overlap.
 
 Fresh-context review fixes (same model/variant, fresh reviewer): arrows in both Capture directions now end on the blurred name instead of crossing the email/phone line; Recorder paused `Esc Discard` discards instead of saving; AI paste consent `Esc` cancels without copying; Paste-as `Ctrl+Shift+V` pastes plain text; contrast `F` only applies to a failing pair and backgrounds are 4 presets mapped to 7–0 (matching the hint); Capture B shows “Blocked at step 1” when protected and keeps the Region step current/clickable in step 1; AI paste's secondary button reads “Copy instead” and fits; Break timer Dismiss now closes the overlay back to Zoom with a toast. All re-verified by the 172 interact / 113 keyboard checks, 100-load smoke, 142-control 200% reachability check and 85 recaptured screenshots.
+
+Second fresh-context review pass (same model/variant, fresh reviewer, after commit `9294947`) found no blocking defects and 7 minor issues, all fixed: protected-content copy still mentioned a removed full-screen action (now “Try another region or cancel” in both Capture directions); Recorder hardcoded 1080p while showing a 1280×720 region / 2560×1440 full screen (the label now follows the mode: 720p / 1080p / 1440p); the colour editor toast covered recent swatches (moved to the top of the page, verified by hit-test); the clipboard Files chip counted 1 and hid the large file row (the large file shares type `files`; chip reads 2 and the filter shows both); the focused clipboard search box swallowed the advertised ↑↓ / Enter keys (arrows and Enter now work while search is focused); the clipboard A 200% toast could cover Delete clip after scrolling (toast moves to the top at 200%); disabled toolbar tools in the Capture A protected state looked enabled (disabled styling added to the shared overlay CSS, plus `prefers-reduced-motion` handling). Re-verified by 182 interact / 115 keyboard checks, 100-load smoke, 55 state chips, 142-control 200% reachability, 3-run journeys and 85 recaptured screenshots.
 
 ## Open questions (asked as A/B on the review page)
 
