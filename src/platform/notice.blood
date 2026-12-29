@@ -9,8 +9,8 @@ pub enum NoticeKind {
 
 priv fn notice_message(kind: NoticeKind) -> str {
     match kind {
-        .HotkeyTaken => "Alt+Space is already in use, often by PowerToys Run. Close that app or change its shortcut, then start BloodToys again.",
-        .HotkeyUnavailable => "BloodToys could not set up Alt+Space. Start BloodToys again.",
+        .HotkeyTaken => "The configured BloodToys launcher hotkey is already in use, often by PowerToys Run. Close that app or change the launcher hotkey in config.toml, then start BloodToys again.",
+        .HotkeyUnavailable => "BloodToys could not set up the configured launcher hotkey. Check the launcher hotkey in config.toml and start BloodToys again.",
     }
 }
 
@@ -18,7 +18,7 @@ priv fn notice_caption() -> str {
     "BloodToys"
 }
 
-/// Chooses the warning for a failed Alt+Space registration. Only a normal hidden
+/// Chooses the warning for a failed launcher hotkey registration. Only a normal hidden
 /// start explains the failure; visible starts (`--show`) never show a box.
 pub fn hotkey_failure_notice(status: HotkeyStatus, normal_hidden_start: bool) -> Option<NoticeKind> {
     if !normal_hidden_start {
@@ -45,10 +45,10 @@ pub layer LiveNotice: Notice needs { WinNotice } {
         if std.os.target() is .Windows {
             match kind {
                 .HotkeyTaken => {
-                    let _ = WinNotice.MessageBoxA(0u64, c"Alt+Space is already in use, often by PowerToys Run. Close that app or change its shortcut, then start BloodToys again.", c"BloodToys", 0x30u32)
+                    let _ = WinNotice.MessageBoxA(0u64, c"The configured BloodToys launcher hotkey is already in use, often by PowerToys Run. Close that app or change the launcher hotkey in config.toml, then start BloodToys again.", c"BloodToys", 0x30u32)
                 }
                 .HotkeyUnavailable => {
-                    let _ = WinNotice.MessageBoxA(0u64, c"BloodToys could not set up Alt+Space. Start BloodToys again.", c"BloodToys", 0x30u32)
+                    let _ = WinNotice.MessageBoxA(0u64, c"BloodToys could not set up the configured launcher hotkey. Check the launcher hotkey in config.toml and start BloodToys again.", c"BloodToys", 0x30u32)
                 }
             }
         }

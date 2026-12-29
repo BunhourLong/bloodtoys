@@ -2,12 +2,6 @@ namespace bloodtoys
 
 /// Hotkey ID registered with Win32 `RegisterHotKey`.
 pub const HOTKEY_ID: u32 = 1u32
-/// Hotkey display name used by `--hotkey-check` and logs.
-pub const HOTKEY_LABEL: str = "Alt+Space"
-/// `MOD_ALT | MOD_NOREPEAT`.
-pub const HOTKEY_MODS: u32 = 0x0001u32 | 0x4000u32
-/// Virtual-key code for Space.
-pub const HOTKEY_VK_SPACE: u32 = 0x20u32
 
 const WM_HOTKEY: u32 = 0x0312u32
 const WM_QUIT: u32 = 0x0012u32
@@ -38,11 +32,13 @@ pub fn status_from_code(code: u32) -> HotkeyStatus {
     }
 }
 
-pub fn status_text(s: HotkeyStatus) -> str {
+/// Status line for a configured hotkey combo (`hotkey Ctrl+Alt+K: ok`).
+pub fn status_text_for(combo: Combo, s: HotkeyStatus) -> str {
+    let label = format_combo(combo)
     match s {
-        .Ok => "hotkey Alt+Space: ok\n",
-        .Taken => "hotkey Alt+Space: taken\n",
-        .Unsupported => "hotkey Alt+Space: unsupported\n",
+        .Ok => "hotkey $label: ok\n",
+        .Taken => "hotkey $label: taken\n",
+        .Unsupported => "hotkey $label: unsupported\n",
     }
 }
 
@@ -57,15 +53,18 @@ pub fn status_exit_code(s: HotkeyStatus) -> u8 {
 /// Platform hotkey registration check. `LiveHotkeys` is the production backend; `FakeHotkeys`
 /// keeps `--hotkey-check` tests host-independent (no Win32 calls on macOS/Linux CI).
 pub service Hotkeys {
-    fn check_registration() -> HotkeyStatus
+    fn check_registration(combo: Combo) -> HotkeyStatus
 }
 
 pub layer FakeHotkeys(result: HotkeyStatus): Hotkeys {
-    fn check_registration() -> HotkeyStatus { result }
+    fn check_registration(combo: Combo) -> HotkeyStatus {
+        let _ = combo
+        result
+    }
 }
 
 pub layer LiveHotkeys: Hotkeys needs { WinHotkey } {
-    fn check_registration() -> HotkeyStatus { live_check_registration() }
+    fn check_registration(combo: Combo) -> HotkeyStatus { live_check_registration_for(combo) }
 }
 
 /// Win32 `MSG` (48 bytes on x64).
@@ -104,11 +103,12 @@ shareable extern service UiInbox {
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
 }
 
-/// Synchronous registration probe for `--hotkey-check`: registers on the calling thread with
-/// `hwnd = NULL`, then unregisters immediately. Non-Windows targets report `Unsupported`.
-pub fn live_check_registration() -> HotkeyStatus needs { WinHotkey } {
+/// Synchronous registration probe for `--hotkey-check`: registers the parsed
+/// combo on the calling thread with `hwnd = NULL`, then unregisters immediately.
+/// Non-Windows targets report `Unsupported`.
+pub fn live_check_registration_for(combo: Combo) -> HotkeyStatus needs { WinHotkey } {
     if std.os.target() is .Windows {
-        let ok = WinHotkey.RegisterHotKey(0u64, HOTKEY_ID.to_i32(), HOTKEY_MODS, HOTKEY_VK_SPACE) != 0i32
+        let ok = WinHotkey.RegisterHotKey(0u64, HOTKEY_ID.to_i32(), combo_register_mods(combo), combo_vk(combo)) != 0i32
         if ok {
             let _ = WinHotkey.UnregisterHotKey(0u64, HOTKEY_ID.to_i32())
         }
@@ -118,14 +118,15 @@ pub fn live_check_registration() -> HotkeyStatus needs { WinHotkey } {
     }
 }
 
-/// Dedicated hotkey thread: creates its message queue (`PeekMessageW` with PM_NOREMOVE),
-/// publishes its thread id, registers `Alt+Space` with `hwnd = NULL`, then pumps its own
-/// `GetMessageW` loop until `WM_QUIT`. On `WM_HOTKEY` it posts `EV_HOTKEY` into the UI window
-/// inbox (non-blocking; the UI thread never pumps hotkey messages). Writes the handshake status
-/// (`1` ok, `2` taken, `3` aborted before registering) to the shared atomic. Even after a failed
-/// registration the thread stays in its message loop until `WM_QUIT`, so the owner can always
-/// stop and join it safely.
-pub fn run_hotkey_listener(host: u64, status: std.sync.Shared<std.sync.Atomic<u32>>, tid: std.sync.Shared<std.sync.Atomic<u32>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, arrival: std.sync.Shared<std.sync.Atomic<u64>>) needs { WinHotkey, UiInbox } {
+/// Dedicated hotkey thread for the parsed combo: creates its message queue
+/// (`PeekMessageW` with PM_NOREMOVE), publishes its thread id, registers the
+/// combo with `hwnd = NULL`, then pumps its own `GetMessageW` loop until
+/// `WM_QUIT`. On `WM_HOTKEY` it posts `EV_HOTKEY` into the UI window inbox
+/// (non-blocking; the UI thread never pumps hotkey messages). Writes the
+/// handshake status (`1` ok, `2` taken, `3` aborted before registering) to the
+/// shared atomic. Even after a failed registration the thread stays in its
+/// message loop until `WM_QUIT`, so the owner can always stop and join it safely.
+pub fn run_hotkey_listener_for(combo: Combo, host: u64, status: std.sync.Shared<std.sync.Atomic<u32>>, tid: std.sync.Shared<std.sync.Atomic<u32>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, arrival: std.sync.Shared<std.sync.Atomic<u64>>) needs { WinHotkey, UiInbox } {
     if std.os.target() is .Windows {
         let s = status.share()
         let t = tid.share()
@@ -146,7 +147,7 @@ pub fn run_hotkey_listener(host: u64, status: std.sync.Shared<std.sync.Atomic<u3
             ar.release_atomic()
             return
         }
-        let ok = WinHotkey.RegisterHotKey(0u64, HOTKEY_ID.to_i32(), HOTKEY_MODS, HOTKEY_VK_SPACE) != 0i32
+        let ok = WinHotkey.RegisterHotKey(0u64, HOTKEY_ID.to_i32(), combo_register_mods(combo), combo_vk(combo)) != 0i32
         s.with { a => a.store(if ok { STATUS_OK } else { STATUS_TAKEN }, .Release) }
         loop {
             let r = WinHotkey.GetMessageW(mut msg, 0u64, 0u32, 0u32)
@@ -167,6 +168,11 @@ pub fn run_hotkey_listener(host: u64, status: std.sync.Shared<std.sync.Atomic<u3
         sp.release_atomic()
         ar.release_atomic()
     }
+}
+
+/// Default-combo listener wrapper for callers without a config (perf probe).
+pub fn run_hotkey_listener(host: u64, status: std.sync.Shared<std.sync.Atomic<u32>>, tid: std.sync.Shared<std.sync.Atomic<u32>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, arrival: std.sync.Shared<std.sync.Atomic<u64>>) needs { WinHotkey, UiInbox } {
+    run_hotkey_listener_for(default_combo(), host, status, tid, stop, arrival)
 }
 
 /// Waits (bounded, 2 s) for the listener thread's registration handshake. A timeout or an

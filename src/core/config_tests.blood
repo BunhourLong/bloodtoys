@@ -1,0 +1,285 @@
+namespace bloodtoys
+
+fn ct_render_ok(cfg: Config) -> str {
+    match config_render(cfg) {
+        .Ok(text) => text,
+        .Err(e) => {
+            let _ = e
+            assert false
+            ""
+        }
+    }
+}
+
+fn ct_parse_ok(text: str) -> Config {
+    match config_parse(text) {
+        .Ok(cfg) => cfg,
+        .Err(e) => {
+            let _ = e
+            assert false
+            config_default()
+        }
+    }
+}
+
+fn ct_combo(text: str) -> Combo {
+    match parse_combo(text) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            default_combo()
+        }
+    }
+}
+
+fn ct_expect_error(text: str, key: str, needle: str) {
+    match config_parse(text) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.key == key
+            let msg = config_error_text(e)
+            assert msg.contains(key)
+            assert msg.contains(needle)
+        }
+    }
+}
+
+fn ct_expect_model_error(cfg: Config, key: str, needle: str) {
+    match config_validate(cfg) {
+        .None => assert false,
+        .Some(e) => {
+            assert e.key == key
+            let msg = config_error_text(e)
+            assert msg.contains(key)
+            assert msg.contains(needle)
+        }
+    }
+}
+
+test "config defaults match schema v1 and render as canonical TOML" {
+    let cfg = config_default()
+    assert cfg.schema == 1
+    assert cfg.language == "en"
+    assert !cfg.start_with_windows
+    assert cfg.hotkey == default_combo()
+    assert cfg.clear_query_on_open
+    assert cfg.max_results == 8
+    assert cfg.monitor is .Focused
+    assert cfg.providers.len() == 1
+    assert cfg.providers[0].name == "apps"
+    assert cfg.providers[0].enabled
+    assert cfg.source is .None
+    assert config_validate(cfg) is .None
+
+    let expected = "schema = 1\n\n[general]\nlanguage = \"en\"\nstart_with_windows = false\n\n[hotkeys]\nlauncher = \"Alt+Space\"\n\n[launcher]\nclear_query_on_open = true\nmax_results = 8\nmonitor = \"focused\"\n\n[providers.apps]\nenabled = true\n"
+    assert config_default_toml() == expected
+    let rendered = ct_render_ok(cfg)
+    assert rendered == expected
+
+    let parsed = ct_parse_ok(rendered)
+    assert config_same_values(parsed, cfg)
+    match parsed.source {
+        .Some(s) => assert s == expected,
+        .None => assert false,
+    }
+}
+
+test "config parses every valid field and fills missing defaults" {
+    let text = "schema = 1\n\n[general]\nlanguage = \"pt-BR\"\nstart_with_windows = true\n\n[hotkeys]\nlauncher = \" ctrl+alt+k \"\n\n[launcher]\nclear_query_on_open = false\nmax_results = 20\nmonitor = \"cursor\"\n\n[providers.apps]\nenabled = false\n\n[providers.snip]\nenabled = true\n"
+    let cfg = ct_parse_ok(text)
+    assert cfg.schema == 1
+    assert cfg.language == "pt-BR"
+    assert cfg.start_with_windows
+    assert format_combo(cfg.hotkey) == "Ctrl+Alt+K"
+    assert !cfg.clear_query_on_open
+    assert cfg.max_results == 20
+    assert cfg.monitor is .Cursor
+    assert cfg.providers.len() == 2
+    assert cfg.providers[0].name == "apps" && !cfg.providers[0].enabled
+    assert cfg.providers[1].name == "snip" && cfg.providers[1].enabled
+
+    let minimal = ct_parse_ok("[launcher]\nmax_results = 1\nmonitor = \"primary\"\n")
+    assert minimal.language == "en"
+    assert minimal.max_results == 1
+    assert minimal.monitor is .Primary
+    assert minimal.providers.len() == 1 && minimal.providers[0].name == "apps" && minimal.providers[0].enabled
+
+    let lang32 = std.text.repeat("a", 32)
+    let cfg32 = ct_parse_ok("[general]\nlanguage = \"$lang32\"\n")
+    assert cfg32.language.len() == 32
+
+    let only_other = ct_parse_ok("[providers.snip]\nenabled = false\n")
+    assert only_other.providers.len() == 2
+    assert only_other.providers[0].name == "snip" && !only_other.providers[0].enabled
+    assert only_other.providers[1].name == "apps" && only_other.providers[1].enabled
+
+    let missing_enabled = ct_parse_ok("[providers.apps]\nnote = \"kept\"\n")
+    assert missing_enabled.providers[0].enabled
+}
+
+test "config reports TOML syntax errors with a location" {
+    match config_parse("schema = \n") {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.key == "toml"
+            let msg = config_error_text(e)
+            assert msg.starts_with("toml: line ")
+            assert msg.contains("column")
+        }
+    }
+    ct_expect_error("not = [valid\n", "toml", "toml:")
+}
+
+test "config rejects every invalid schema value with key path and reason" {
+    ct_expect_error("schema = \"1\"\n", "schema", "expected integer 1")
+    ct_expect_error("schema = 1.0\n", "schema", "expected integer 1")
+    ct_expect_error("schema = 2\n", "schema", "unsupported schema version 2 (expected 1)")
+    ct_expect_error("schema = 0\n", "schema", "unsupported schema version 0 (expected 1)")
+    ct_expect_error("schema = -1\n", "schema", "unsupported schema version -1 (expected 1)")
+
+    ct_expect_error("general = 1\n", "general", "expected table")
+    ct_expect_error("[general]\nlanguage = 1\n", "general.language", "expected string")
+    ct_expect_error("[general]\nlanguage = \"\"\n", "general.language", "must not be empty")
+    let lang33 = std.text.repeat("a", 33)
+    ct_expect_error("[general]\nlanguage = \"$lang33\"\n", "general.language", "must be at most 32 bytes")
+    ct_expect_error("[general]\nlanguage = \"a\\nb\"\n", "general.language", "must not contain control characters")
+    ct_expect_error("[general]\nlanguage = \"a\\tb\"\n", "general.language", "must not contain control characters")
+    ct_expect_error("[general]\nlanguage = \"a\\u0007b\"\n", "general.language", "must not contain control characters")
+    ct_expect_error("[general]\nstart_with_windows = \"yes\"\n", "general.start_with_windows", "expected boolean")
+
+    ct_expect_error("hotkeys = 1\n", "hotkeys", "expected table")
+    ct_expect_error("[hotkeys]\nlauncher = 5\n", "hotkeys.launcher", "expected string")
+    match config_parse("[hotkeys]\nlauncher = \"Alt\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.key == "hotkeys.launcher"
+            let msg = config_error_text(e)
+            assert msg.contains("hotkeys.launcher")
+            assert msg.contains("invalid hotkey")
+            assert msg.contains("position 1")
+            assert msg.contains("Alt")
+        }
+    }
+    match config_parse("[hotkeys]\nlauncher = \"Ctrl+Foo\"\n") {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            let msg = config_error_text(e)
+            assert msg.contains("position 2")
+            assert msg.contains("Foo")
+        }
+    }
+
+    ct_expect_error("launcher = 1\n", "launcher", "expected table")
+    ct_expect_error("[launcher]\nclear_query_on_open = 1\n", "launcher.clear_query_on_open", "expected boolean")
+    ct_expect_error("[launcher]\nmax_results = \"8\"\n", "launcher.max_results", "expected integer 1-20")
+    ct_expect_error("[launcher]\nmax_results = 0\n", "launcher.max_results", "found 0")
+    ct_expect_error("[launcher]\nmax_results = 21\n", "launcher.max_results", "found 21")
+    ct_expect_error("[launcher]\nmonitor = 1\n", "launcher.monitor", "expected one of focused, cursor, primary")
+    ct_expect_error("[launcher]\nmonitor = \"side\"\n", "launcher.monitor", "expected one of focused, cursor, primary")
+
+    ct_expect_error("providers = 1\n", "providers", "expected table")
+    ct_expect_error("[providers]\napps = 1\n", "providers.apps", "expected table")
+    ct_expect_error("[providers.Apps]\nenabled = true\n", "providers.Apps", "provider name must match [a-z0-9_-]+")
+    ct_expect_error("[providers.\"a b\"]\nenabled = true\n", "providers.a b", "provider name must match [a-z0-9_-]+")
+    ct_expect_error("[providers.\"\"]\nenabled = true\n", "providers.", "provider name must match [a-z0-9_-]+")
+    ct_expect_error("[providers.apps]\nenabled = \"yes\"\n", "providers.apps.enabled", "expected boolean")
+}
+
+test "config round-trips unknown keys and comments while applying changed values" {
+    let src = "# keep top comment\nschema = 1\nunknown_top = \"keep\"\n\n[general]\n# keep language comment\nlanguage = \"fr\" # inline language\nextra_general = 7\n\n[providers.apps]\nenabled = false\nnote = \"keep app note\"\n\n[providers.snip]\nenabled = true\n"
+    let cfg = ct_parse_ok(src)
+    assert cfg.language == "fr"
+    assert !cfg.providers[0].enabled
+
+    cfg.language = "de"
+    cfg.start_with_windows = true
+    cfg.hotkey = ct_combo("Ctrl+Alt+K")
+    cfg.clear_query_on_open = false
+    cfg.max_results = 12
+    cfg.monitor = .Primary
+    cfg.providers[0].enabled = true
+
+    let out = ct_render_ok(cfg)
+    assert out.contains("# keep top comment")
+    assert out.contains("unknown_top = \"keep\"")
+    assert out.contains("# keep language comment")
+    assert out.contains("language = \"de\" # inline language")
+    assert out.contains("extra_general = 7")
+    assert out.contains("note = \"keep app note\"")
+    assert out.contains("[providers.snip]")
+    assert out.contains("launcher = \"Ctrl+Alt+K\"")
+    assert out.contains("max_results = 12")
+    assert out.contains("monitor = \"primary\"")
+
+    let reloaded = ct_parse_ok(out)
+    assert reloaded.language == "de"
+    assert reloaded.start_with_windows
+    assert format_combo(reloaded.hotkey) == "Ctrl+Alt+K"
+    assert !reloaded.clear_query_on_open
+    assert reloaded.max_results == 12
+    assert reloaded.monitor is .Primary
+    assert reloaded.providers[0].enabled
+    assert reloaded.providers[1].name == "snip" && reloaded.providers[1].enabled
+    assert config_same_values(reloaded, cfg)
+
+    let out2 = ct_render_ok(reloaded)
+    assert out2.contains("unknown_top = \"keep\"")
+    assert out2.contains("# keep top comment")
+}
+
+test "config render inserts missing keys and tables into a partial comment-only source" {
+    let cfg = ct_parse_ok("# just a comment\n")
+    cfg.language = "es"
+    let out = ct_render_ok(cfg)
+    assert out.contains("# just a comment")
+    assert out.contains("schema = 1")
+    let reloaded = ct_parse_ok(out)
+    assert reloaded.language == "es"
+    assert format_combo(reloaded.hotkey) == "Alt+Space"
+    assert reloaded.providers.len() == 1 && reloaded.providers[0].name == "apps"
+
+    let empty = ct_parse_ok("")
+    let out_empty = ct_render_ok(empty)
+    assert out_empty == config_default_toml()
+}
+
+test "config validation refuses invalid models before rendering or saving" {
+    let bad_max = config_default()
+    bad_max.max_results = 0
+    ct_expect_model_error(bad_max, "launcher.max_results", "found 0")
+    assert config_render(bad_max) is .Err
+
+    let bad_max_hi = config_default()
+    bad_max_hi.max_results = 21
+    ct_expect_model_error(bad_max_hi, "launcher.max_results", "found 21")
+
+    let bad_lang = config_default()
+    bad_lang.language = ""
+    ct_expect_model_error(bad_lang, "general.language", "must not be empty")
+
+    let long_lang = config_default()
+    long_lang.language = std.text.repeat("x", 33)
+    ct_expect_model_error(long_lang, "general.language", "must be at most 32 bytes")
+
+    let ctrl_lang = config_default()
+    ctrl_lang.language = "a\nb"
+    ct_expect_model_error(ctrl_lang, "general.language", "must not contain control characters")
+    assert config_render(ctrl_lang) is .Err
+
+    let bad_schema = config_default()
+    bad_schema.schema = 2
+    ct_expect_model_error(bad_schema, "schema", "unsupported schema version 2")
+
+    let bad_hotkey = config_default()
+    bad_hotkey.hotkey = Combo { key: default_combo().key }
+    ct_expect_model_error(bad_hotkey, "hotkeys.launcher", "invalid hotkey")
+    assert config_render(bad_hotkey) is .Err
+
+    let bad_provider = config_default()
+    bad_provider.providers.push(ConfigProvider { name: "Bad Name", enabled: true })
+    ct_expect_model_error(bad_provider, "providers.Bad Name", "provider name must match [a-z0-9_-]+")
+
+    let dup_provider = config_default()
+    dup_provider.providers.push(ConfigProvider { name: "apps", enabled: false })
+    ct_expect_model_error(dup_provider, "providers.apps", "duplicate provider")
+}

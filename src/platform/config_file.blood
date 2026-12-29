@@ -1,0 +1,269 @@
+namespace bloodtoys
+
+/// Result status of loading `config.toml`.
+@derive(Copy, Eq, Show)
+pub enum ConfigLoadStatus {
+    Missing
+    Ok
+    Backup
+    Invalid
+}
+
+/// Outcome of loading a config path: effective model, how it was obtained, and
+/// the original primary error when a backup or defaults had to be used.
+@derive(Eq, Show)
+pub struct ConfigLoad {
+    pub config: Config
+    pub status: ConfigLoadStatus
+    pub error: Option<str>
+}
+
+priv fn config_join_dir(dir: str) -> str {
+    let n = dir.len()
+    if n > 0u64 {
+        let last = dir.byte(n - 1u64)
+        if last == '/' || last == '\\' {
+            return "${dir}config.toml"
+        }
+    }
+    "$dir/config.toml"
+}
+
+/// Pure path selection: `--config FILE`, then `$BLOODTOYS_CONFIG_DIR`
+/// (`config.toml` inside it), then Windows `%APPDATA%\BloodToys\config.toml`,
+/// then `$XDG_CONFIG_HOME/bloodtoys/config.toml` or
+/// `$HOME/.config/bloodtoys/config.toml` elsewhere.
+pub fn config_path_from(
+    explicit: Option<str>,
+    config_dir: Option<str>,
+    app_data: Option<str>,
+    xdg_config_home: Option<str>,
+    home: Option<str>,
+    windows: bool,
+) -> str {
+    match explicit {
+        .Some(p) => return p.clone(),
+        .None => (),
+    }
+    match config_dir {
+        .Some(d) => if d.len() > 0u64 {
+            return config_join_dir(d)
+        },
+        .None => (),
+    }
+    if windows {
+        match app_data {
+            .Some(d) => if d.len() > 0u64 {
+                return "$d/BloodToys/config.toml"
+            },
+            .None => (),
+        }
+        return "BloodToys/config.toml"
+    }
+    match xdg_config_home {
+        .Some(d) => if d.len() > 0u64 {
+            return "$d/bloodtoys/config.toml"
+        },
+        .None => (),
+    }
+    match home {
+        .Some(h) => if h.len() > 0u64 {
+            return "$h/.config/bloodtoys/config.toml"
+        },
+        .None => (),
+    }
+    "bloodtoys/config.toml"
+}
+
+/// Resolves the config path from the process environment.
+pub fn default_config_path(explicit: Option<str>) -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("BLOODTOYS_CONFIG_DIR")
+    let app_data = std.sys.Env.var("APPDATA")
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    let home = std.sys.Env.var("HOME")
+    config_path_from(explicit, dir, app_data, xdg, home, std.os.target() is .Windows)
+}
+
+/// Loads a config file with v1 semantics. Missing file -> defaults (nothing is
+/// created). Invalid primary -> valid `.bak` model with status Backup, else
+/// defaults with status Invalid. The primary file is never modified.
+pub fn config_load_file(path: str) -> ConfigLoad needs { FsAtomic } {
+    let primary_err = ""
+    match FsAtomic.read_bounded(path, CONFIG_MAX_FILE_BYTES) {
+        .Missing => return ConfigLoad { config: config_default(), status: .Missing, error: .None },
+        .Ok(text) => match config_parse(text) {
+            .Ok(cfg) => return ConfigLoad { config: cfg, status: .Ok, error: .None },
+            .Err(e) => primary_err = config_error_text(e),
+        },
+        .Unreadable(reason) => primary_err = "cannot read config: $reason",
+    }
+    let bak_path = "$path.bak"
+    match FsAtomic.read_bounded(bak_path, CONFIG_MAX_FILE_BYTES) {
+        .Ok(btext) => match config_parse(btext) {
+            .Ok(cfg) => return ConfigLoad { config: cfg, status: .Backup, error: .Some(primary_err) },
+            .Err(_) => (),
+        },
+        _ => (),
+    }
+    ConfigLoad { config: config_default(), status: .Invalid, error: .Some(primary_err) }
+}
+
+priv fn atomic_write_bytes(path: str, bytes: Vec<u8>) -> str needs { FsAtomic } {
+    let err = try {
+        FsAtomic.write_synced_close(path, bytes)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    err
+}
+
+priv fn atomic_write_text(path: str, text: str) -> str needs { FsAtomic } {
+    let bytes = std.bytes.of_str(text)
+    atomic_write_bytes(path, bytes)
+}
+
+priv fn atomic_replace(from: str, to: str) -> str needs { FsAtomic } {
+    let err = try {
+        FsAtomic.replace(from, to)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    err
+}
+
+priv fn atomic_remove_quiet(path: str) -> str needs { FsAtomic } {
+    let err = try {
+        FsAtomic.remove(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { "" } else { kind.message() },
+    }
+    err
+}
+
+/// Saves a valid model atomically with a last-good backup:
+/// 1. refuse invalid models; 2. write/sync/close `path.tmp`; 3. if `path` exists
+/// and validates, copy it to `path.bak` through `path.bak.tmp`; 4. atomically
+/// replace `path` with `path.tmp`. Any failure restores the previous backup and
+/// leaves `path` and `path.bak` as they were, with no temp files left behind.
+priv fn config_save_file(path: str, model: Config) -> Result<(), str> needs { FsAtomic } {
+    match config_validate(model) {
+        .Some(e) => return .Err(config_error_text(e)),
+        .None => (),
+    }
+    let text = match config_render(model) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(config_error_text(e)),
+    }
+    let tmp = "$path.tmp"
+    let bak = "$path.bak"
+    let bak_tmp = "$path.bak.tmp"
+
+    let parent_err = try {
+        FsAtomic.ensure_parent(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => kind.message(),
+    }
+    if parent_err != "" {
+        return .Err("cannot create config directory: $parent_err")
+    }
+
+    let tmp_err = atomic_write_text(tmp, text)
+    if tmp_err != "" {
+        let _ = atomic_remove_quiet(tmp)
+        return .Err("cannot write temp file: $tmp_err")
+    }
+
+    let old_valid = false
+    let old_text = ""
+    match FsAtomic.read_bounded(path, CONFIG_MAX_FILE_BYTES) {
+        .Ok(existing) => match config_parse(existing) {
+            .Ok(_) => {
+                old_valid = true
+                old_text = existing
+            }
+            .Err(_) => (),
+        },
+        _ => (),
+    }
+
+    let prev_bak: AtomicBytes = .Missing
+    if old_valid {
+        prev_bak = FsAtomic.read_raw_bounded(bak, CONFIG_MAX_FILE_BYTES)
+        match prev_bak {
+            .Unreadable(reason) => {
+                let _ = atomic_remove_quiet(tmp)
+                return .Err("cannot back up existing config: existing backup is unreadable: $reason")
+            }
+            _ => (),
+        }
+        let bak_tmp_err = atomic_write_text(bak_tmp, old_text)
+        if bak_tmp_err != "" {
+            let _ = atomic_remove_quiet(bak_tmp)
+            let _ = atomic_remove_quiet(tmp)
+            return .Err("cannot write backup temp file: $bak_tmp_err")
+        }
+        let bak_err = atomic_replace(bak_tmp, bak)
+        if bak_err != "" {
+            let _ = atomic_remove_quiet(bak_tmp)
+            let _ = atomic_remove_quiet(tmp)
+            return .Err("cannot replace backup: $bak_err")
+        }
+    }
+
+    let replace_err = atomic_replace(tmp, path)
+    if replace_err != "" {
+        let restore_err = ""
+        if old_valid {
+            match prev_bak {
+                .Ok(prev_bytes) => {
+                    let werr = atomic_write_bytes(bak_tmp, prev_bytes)
+                    if werr != "" {
+                        restore_err = werr
+                        let _ = atomic_remove_quiet(bak_tmp)
+                    } else {
+                        let rerr = atomic_replace(bak_tmp, bak)
+                        if rerr != "" {
+                            restore_err = rerr
+                            let _ = atomic_remove_quiet(bak_tmp)
+                        }
+                    }
+                }
+                .Missing => {
+                    restore_err = atomic_remove_quiet(bak)
+                }
+                .Unreadable(_) => (),
+            }
+        }
+        let _ = atomic_remove_quiet(tmp)
+        if restore_err != "" {
+            return .Err("cannot replace config: $replace_err; cannot restore backup: $restore_err")
+        }
+        return .Err("cannot replace config: $replace_err")
+    }
+    .Ok(())
+}
+
+/// One-line CLI/status text without a trailing newline.
+pub fn config_check_line(load: ConfigLoad, path: str) -> str {
+    match load.status {
+        .Missing => "config: ok ($path)",
+        .Ok => "config: ok ($path)",
+        .Backup => "config: backup ($path): ${load.error ?? ""}",
+        .Invalid => "config: invalid ($path): ${load.error ?? ""}",
+    }
+}
+
+pub fn config_check_exit_code(load: ConfigLoad) -> u8 {
+    match load.status {
+        .Invalid => 1u8,
+        _ => 0u8,
+    }
+}
+
+pub fn config_startup_log_line(load: ConfigLoad, path: str) -> str {
+    "bloodtoys start: ${config_check_line(load, path)}"
+}

@@ -1,0 +1,265 @@
+namespace bloodtoys
+
+/// Canonical key names and Win32 virtual-key codes, in the task 04 order:
+/// A-Z, 0-9, named keys including F1-F24, then punctuation names.
+priv const KEY_COUNT: u64 = 86u64
+const KEY_SPACE_INDEX: u8 = 36u8
+
+priv const KEY_NAMES: [str; 86] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "Space", "Enter", "Tab", "Esc", "Backspace", "Delete", "Insert", "Home", "End",
+    "PageUp", "PageDown", "Up", "Down", "Left", "Right",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+    "Minus", "Equal", "Comma", "Period", "Slash", "Backslash", "Semicolon", "Quote",
+    "LeftBracket", "RightBracket", "Grave",
+]
+
+priv const KEY_VKS: [u32; 86] = [
+    0x41u32, 0x42u32, 0x43u32, 0x44u32, 0x45u32, 0x46u32, 0x47u32, 0x48u32, 0x49u32,
+    0x4Au32, 0x4Bu32, 0x4Cu32, 0x4Du32, 0x4Eu32, 0x4Fu32, 0x50u32, 0x51u32, 0x52u32,
+    0x53u32, 0x54u32, 0x55u32, 0x56u32, 0x57u32, 0x58u32, 0x59u32, 0x5Au32,
+    0x30u32, 0x31u32, 0x32u32, 0x33u32, 0x34u32, 0x35u32, 0x36u32, 0x37u32, 0x38u32, 0x39u32,
+    0x20u32, 0x0Du32, 0x09u32, 0x1Bu32, 0x08u32, 0x2Eu32, 0x2Du32, 0x24u32, 0x23u32,
+    0x21u32, 0x22u32, 0x26u32, 0x28u32, 0x25u32, 0x27u32,
+    0x70u32, 0x71u32, 0x72u32, 0x73u32, 0x74u32, 0x75u32, 0x76u32, 0x77u32,
+    0x78u32, 0x79u32, 0x7Au32, 0x7Bu32, 0x7Cu32, 0x7Du32, 0x7Eu32, 0x7Fu32,
+    0x80u32, 0x81u32, 0x82u32, 0x83u32, 0x84u32, 0x85u32, 0x86u32, 0x87u32,
+    0xBDu32, 0xBBu32, 0xBCu32, 0xBEu32, 0xBFu32, 0xDCu32, 0xBAu32, 0xDEu32,
+    0xDBu32, 0xDDu32, 0xC0u32,
+]
+
+/// Win32 `MOD_*` flags used with `RegisterHotKey`.
+pub const MOD_ALT: u32 = 0x0001u32
+pub const MOD_CTRL: u32 = 0x0002u32
+pub const MOD_SHIFT: u32 = 0x0004u32
+pub const MOD_WIN: u32 = 0x0008u32
+pub const MOD_NOREPEAT: u32 = 0x4000u32
+
+/// One non-modifier key in a hotkey combo. Constructed by `parse_combo`.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    priv index: u8 = 0u8,
+}
+
+/// A parsed hotkey: one or more modifiers plus exactly one key.
+@derive(Copy, Eq, Show)
+pub struct Combo {
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    pub shift: bool = false,
+    pub win: bool = false,
+    pub key: Key = Key {},
+}
+
+/// The default launcher hotkey (`Alt+Space`).
+pub fn default_combo() -> Combo {
+    Combo { alt: true, key: Key { index: KEY_SPACE_INDEX } }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ComboErrorKind {
+    EmptyCombo
+    EmptyToken
+    UnknownToken
+    DuplicateModifier
+    DuplicateKey
+    MissingKey
+    MissingModifier
+}
+
+/// Combo parse error with the offending token and its 1-based token position.
+@derive(Eq, Show)
+pub struct ComboError {
+    pub kind: ComboErrorKind = .EmptyCombo
+    pub token: str = ""
+    pub position: u64 = 0u64
+}
+
+pub fn combo_error_text(e: ComboError) -> str {
+    match e.kind {
+        .EmptyCombo => "empty hotkey",
+        .EmptyToken => "position ${e.position}: empty token",
+        .UnknownToken => "position ${e.position}: unknown token '${e.token}'",
+        .DuplicateModifier => "position ${e.position}: duplicate modifier '${e.token}'",
+        .DuplicateKey => "position ${e.position}: duplicate key '${e.token}'",
+        .MissingKey => "position ${e.position}: modifier-only hotkey (missing key after '${e.token}')",
+        .MissingModifier => "position ${e.position}: hotkey needs at least one modifier before '${e.token}'",
+    }
+}
+
+pub fn key_name(k: Key) -> str {
+    let i = k.index.to_u64()
+    if i >= KEY_COUNT {
+        return ""
+    }
+    KEY_NAMES[i]
+}
+
+pub fn key_vk(k: Key) -> u32 {
+    let i = k.index.to_u64()
+    if i >= KEY_COUNT {
+        return 0u32
+    }
+    KEY_VKS[i]
+}
+
+/// True when the combo has at least one modifier and a known key.
+pub fn combo_is_valid(c: Combo) -> bool {
+    let has_mod = c.ctrl || c.alt || c.shift || c.win
+    has_mod && c.key.index.to_u64() < KEY_COUNT
+}
+
+/// Win32 modifier flags (`MOD_ALT|MOD_CTRL|MOD_SHIFT|MOD_WIN`) for the combo.
+pub fn combo_mods(c: Combo) -> u32 {
+    let mods: u32 = 0u32
+    if c.ctrl {
+        mods |= MOD_CTRL
+    }
+    if c.alt {
+        mods |= MOD_ALT
+    }
+    if c.shift {
+        mods |= MOD_SHIFT
+    }
+    if c.win {
+        mods |= MOD_WIN
+    }
+    mods
+}
+
+/// Modifier flags for `RegisterHotKey`, including `MOD_NOREPEAT`.
+pub fn combo_register_mods(c: Combo) -> u32 {
+    combo_mods(c) | MOD_NOREPEAT
+}
+
+pub fn combo_vk(c: Combo) -> u32 {
+    key_vk(c.key)
+}
+
+/// Canonical string: modifiers in order `Ctrl`, `Alt`, `Shift`, `Win`, then the key name.
+pub fn format_combo(c: Combo) -> str {
+    let parts: Vec<str> = []
+    if c.ctrl {
+        parts.push("Ctrl")
+    }
+    if c.alt {
+        parts.push("Alt")
+    }
+    if c.shift {
+        parts.push("Shift")
+    }
+    if c.win {
+        parts.push("Win")
+    }
+    parts.push(key_name(c.key))
+    let out = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push("+")
+        }
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn split_plus(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == '+' {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+priv fn parse_key_token(tok: str) -> Option<Key> {
+    let i: u64 = 0u64
+    while i < KEY_COUNT {
+        if std.text.eq_ignore_ascii_case(tok, KEY_NAMES[i]) {
+            return .Some(Key { index: i.to_u8() })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses a hotkey combo string. Whitespace around tokens is ignored; matching is
+/// case-insensitive; modifiers and the key may appear in any order (formatting
+/// canonicalizes the modifier order). Errors name the offending token and its
+/// 1-based position.
+pub fn parse_combo(text: str) -> Result<Combo, ComboError> {
+    if std.text.trim(text).len() == 0u64 {
+        return .Err(ComboError { kind: .EmptyCombo, token: "", position: 0u64 })
+    }
+    let parts = split_plus(text)
+    let ctrl = false
+    let alt = false
+    let shift = false
+    let win = false
+    let has_key = false
+    let key = Key {}
+    let key_token = ""
+    let key_pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let pos = i + 1u64
+        let tok = std.text.trim(parts[i])
+        if tok.len() == 0u64 {
+            return .Err(ComboError { kind: .EmptyToken, token: "", position: pos })
+        }
+        if std.text.eq_ignore_ascii_case(tok, "ctrl") {
+            if ctrl {
+                return .Err(ComboError { kind: .DuplicateModifier, token: tok.clone(), position: pos })
+            }
+            ctrl = true
+        } else if std.text.eq_ignore_ascii_case(tok, "alt") {
+            if alt {
+                return .Err(ComboError { kind: .DuplicateModifier, token: tok.clone(), position: pos })
+            }
+            alt = true
+        } else if std.text.eq_ignore_ascii_case(tok, "shift") {
+            if shift {
+                return .Err(ComboError { kind: .DuplicateModifier, token: tok.clone(), position: pos })
+            }
+            shift = true
+        } else if std.text.eq_ignore_ascii_case(tok, "win") {
+            if win {
+                return .Err(ComboError { kind: .DuplicateModifier, token: tok.clone(), position: pos })
+            }
+            win = true
+        } else {
+            match parse_key_token(tok) {
+                .None => return .Err(ComboError { kind: .UnknownToken, token: tok.clone(), position: pos }),
+                .Some(k) => {
+                    if has_key {
+                        return .Err(ComboError { kind: .DuplicateKey, token: tok.clone(), position: pos })
+                    }
+                    key = k
+                    has_key = true
+                    key_token = tok.clone()
+                    key_pos = pos
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !has_key {
+        let last_index = parts.len() - 1u64
+        let last = std.text.trim(parts[last_index])
+        return .Err(ComboError { kind: .MissingKey, token: last, position: parts.len() })
+    }
+    if !(ctrl || alt || shift || win) {
+        return .Err(ComboError { kind: .MissingModifier, token: key_token, position: key_pos })
+    }
+    .Ok(Combo { ctrl: ctrl, alt: alt, shift: shift, win: win, key: key })
+}

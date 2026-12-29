@@ -2,9 +2,9 @@ namespace bloodtoys
 
 test "hotkey failure chooses the exact message for a normal hidden start" {
     assert hotkey_failure_notice(.Taken, true) is .Some(.HotkeyTaken)
-    assert notice_message(.HotkeyTaken) == "Alt+Space is already in use, often by PowerToys Run. Close that app or change its shortcut, then start BloodToys again."
+    assert notice_message(.HotkeyTaken) == "The configured BloodToys launcher hotkey is already in use, often by PowerToys Run. Close that app or change the launcher hotkey in config.toml, then start BloodToys again."
     assert hotkey_failure_notice(.Unsupported, true) is .Some(.HotkeyUnavailable)
-    assert notice_message(.HotkeyUnavailable) == "BloodToys could not set up Alt+Space. Start BloodToys again."
+    assert notice_message(.HotkeyUnavailable) == "BloodToys could not set up the configured launcher hotkey. Check the launcher hotkey in config.toml and start BloodToys again."
     assert notice_caption() == "BloodToys"
     assert hotkey_failure_notice(.Ok, true) is .None
 }

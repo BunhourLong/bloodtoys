@@ -1,0 +1,183 @@
+namespace bloodtoys
+
+fn kt_parse(text: str) -> Combo {
+    match parse_combo(text) {
+        .Ok(c) => c,
+        .Err(e) => {
+            assert false
+            let _ = e
+            default_combo()
+        }
+    }
+}
+
+fn kt_error(text: str) -> ComboError {
+    match parse_combo(text) {
+        .Ok(_) => {
+            assert false
+            ComboError {}
+        }
+        .Err(e) => e,
+    }
+}
+
+test "combo parses default hotkey and formats it canonically" {
+    let c = kt_parse("Alt+Space")
+    assert c.alt
+    assert !c.ctrl && !c.shift && !c.win
+    assert c.key == default_combo().key
+    assert format_combo(c) == "Alt+Space"
+    assert format_combo(default_combo()) == "Alt+Space"
+}
+
+test "combo parsing ignores case and surrounding whitespace and canonicalizes modifier order" {
+    let c = kt_parse("  k + ctrl + alt ")
+    assert c.ctrl && c.alt && !c.shift && !c.win
+    assert format_combo(c) == "Ctrl+Alt+K"
+
+    let all = kt_parse("win + shift + alt + ctrl + f12")
+    assert format_combo(all) == "Ctrl+Alt+Shift+Win+F12"
+
+    let win_alt = kt_parse("Win+Alt+Space")
+    assert format_combo(win_alt) == "Alt+Win+Space"
+
+    let single = kt_parse("ctrl+0")
+    assert format_combo(single) == "Ctrl+0"
+}
+
+test "combo accepts every named key, F1-F24, digits and letters" {
+    let named: [str; 27] = [
+        "Space", "Enter", "Tab", "Esc", "Backspace", "Delete", "Insert", "Home", "End",
+        "PageUp", "PageDown", "Up", "Down", "Left", "Right",
+        "Minus", "Equal", "Comma", "Period", "Slash", "Backslash", "Semicolon", "Quote",
+        "LeftBracket", "RightBracket", "Grave", "F1",
+    ]
+    for name in named {
+        let c = kt_parse("Ctrl+$name")
+        assert format_combo(c) == "Ctrl+$name"
+    }
+    let f2 = kt_parse("alt+f2")
+    assert format_combo(f2) == "Alt+F2"
+    let f24 = kt_parse("Ctrl+F24")
+    assert format_combo(f24) == "Ctrl+F24"
+
+    let digits: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    for d in digits {
+        let c = kt_parse("Alt+$d")
+        assert format_combo(c) == "Alt+$d"
+    }
+    let letters: [str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+        "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    ]
+    for l in letters {
+        let c = kt_parse("Shift+$l")
+        assert combo_is_valid(c)
+    }
+    let upper = kt_parse("Shift+Z")
+    assert format_combo(upper) == "Shift+Z"
+}
+
+test "combo error messages name the offending token and position" {
+    let empty = kt_error("")
+    assert empty.kind is .EmptyCombo
+    assert combo_error_text(empty) == "empty hotkey"
+    let spaces = kt_error("   ")
+    assert spaces.kind is .EmptyCombo
+
+    let trailing = kt_error("Alt+")
+    assert trailing.kind is .EmptyToken
+    assert trailing.position == 2
+    assert combo_error_text(trailing).contains("position 2")
+    let leading = kt_error("+Alt")
+    assert leading.kind is .EmptyToken && leading.position == 1
+    let middle = kt_error("Alt++Space")
+    assert middle.kind is .EmptyToken && middle.position == 2
+
+    let unknown = kt_error("Alt+Bogus")
+    assert unknown.kind is .UnknownToken
+    assert unknown.token == "Bogus" && unknown.position == 2
+    let unknown_msg = combo_error_text(unknown)
+    assert unknown_msg.contains("position 2")
+    assert unknown_msg.contains("Bogus")
+    assert unknown_msg.contains("unknown token")
+
+    let f25 = kt_error("Ctrl+F25")
+    assert f25.kind is .UnknownToken && f25.token == "F25" && f25.position == 2
+    let f0 = kt_error("Ctrl+f0")
+    assert f0.kind is .UnknownToken && f0.token == "f0" && f0.position == 2
+    let alias = kt_error("Control+K")
+    assert alias.kind is .UnknownToken && alias.token == "Control" && alias.position == 1
+
+    let dup_mod = kt_error("Ctrl+ctrl+K")
+    assert dup_mod.kind is .DuplicateModifier
+    assert dup_mod.token == "ctrl" && dup_mod.position == 2
+    let dup_mod_msg = combo_error_text(dup_mod)
+    assert dup_mod_msg.contains("position 2")
+    assert dup_mod_msg.contains("ctrl")
+    assert dup_mod_msg.contains("duplicate modifier")
+
+    let dup_key = kt_error("Alt+K+K")
+    assert dup_key.kind is .DuplicateKey && dup_key.token == "K" && dup_key.position == 3
+    let dup_key_msg = combo_error_text(dup_key)
+    assert dup_key_msg.contains("position 3")
+    assert dup_key_msg.contains("K")
+    assert dup_key_msg.contains("duplicate key")
+    let two_keys = kt_error("Alt+K+L")
+    assert two_keys.kind is .DuplicateKey && two_keys.token == "L" && two_keys.position == 3
+
+    let only_mods = kt_error("Ctrl+Alt")
+    assert only_mods.kind is .MissingKey
+    assert only_mods.token == "Alt" && only_mods.position == 2
+    let missing_msg = combo_error_text(only_mods)
+    assert missing_msg.contains("position 2")
+    assert missing_msg.contains("Alt")
+    let one_mod = kt_error("Win")
+    assert one_mod.kind is .MissingKey && one_mod.token == "Win" && one_mod.position == 1
+
+    let no_mod = kt_error("K")
+    assert no_mod.kind is .MissingModifier && no_mod.token == "K" && no_mod.position == 1
+    let no_mod_msg = combo_error_text(no_mod)
+    assert no_mod_msg.contains("position 1")
+    assert no_mod_msg.contains("K")
+}
+
+test "combo maps modifiers and keys to Win32 register values" {
+    let c = kt_parse("Ctrl+Alt+Shift+Win+K")
+    assert combo_mods(c) == 0x000Fu32
+    assert combo_register_mods(c) == 0x400Fu32
+    assert combo_vk(c) == 0x4Bu32
+
+    let def = default_combo()
+    assert combo_mods(def) == 0x0001u32
+    assert combo_register_mods(def) == 0x4001u32
+    assert combo_vk(def) == 0x20u32
+
+    assert key_vk(kt_parse("Alt+A").key) == 0x41u32
+    assert key_vk(kt_parse("Alt+0").key) == 0x30u32
+    assert key_vk(kt_parse("Alt+Enter").key) == 0x0Du32
+    assert key_vk(kt_parse("Alt+Tab").key) == 0x09u32
+    assert key_vk(kt_parse("Alt+Esc").key) == 0x1Bu32
+    assert key_vk(kt_parse("Alt+Minus").key) == 0xBDu32
+    assert key_vk(kt_parse("Alt+Grave").key) == 0xC0u32
+    assert key_vk(kt_parse("Alt+Quote").key) == 0xDEu32
+    assert key_vk(kt_parse("Alt+F1").key) == 0x70u32
+    assert key_vk(kt_parse("Alt+F24").key) == 0x87u32
+}
+
+test "combo_is_valid rejects a hand-built modifier-less combo" {
+    assert combo_is_valid(default_combo())
+    let c = kt_parse("Ctrl+Alt+K")
+    assert combo_is_valid(c)
+    let bad = Combo { key: default_combo().key }
+    assert !combo_is_valid(bad)
+}
+
+test "combo accepts modifiers after the key and canonicalizes them" {
+    let reversed = kt_parse("Space+Alt")
+    assert format_combo(reversed) == "Alt+Space"
+    let mixed = kt_parse("K+Alt+Ctrl")
+    assert format_combo(mixed) == "Ctrl+Alt+K"
+    let all = kt_parse("F2+Win+Shift+Alt+Ctrl")
+    assert format_combo(all) == "Ctrl+Alt+Shift+Win+F2"
+}

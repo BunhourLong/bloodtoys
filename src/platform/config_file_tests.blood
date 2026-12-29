@@ -1,0 +1,548 @@
+namespace bloodtoys
+
+fn cf_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn cf_write_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn cf_save_ok(path: str, cfg: Config) -> bool needs { FsAtomic } {
+    match config_save_file(path, cfg) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn cf_save_err(path: str, cfg: Config) -> str needs { FsAtomic } {
+    match config_save_file(path, cfg) {
+        .Ok(_) => {
+            assert false
+            ""
+        }
+        .Err(e) => e,
+    }
+}
+
+fn cf_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+fn cf_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn cf_parse_ok(text: str) -> Config {
+    match config_parse(text) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            config_default()
+        }
+    }
+}
+
+fn cf_env_one(k: str, v: str) -> std.sys.EnvMap {
+    let m = std.sys.EnvMap.empty()
+    let out: std.sys.EnvMap = try {
+        std.sys.EnvMap.set(move m, k, v)?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty(),
+    }
+    out
+}
+
+fn cf_old_backup() -> str {
+    "schema = 1\n\n[general]\nlanguage = \"fr\"\n"
+}
+
+test "config path follows explicit, config dir, then OS defaults" {
+    assert config_path_from(.Some("custom.toml"), .Some("dev/cfg"), .Some("C:/AppData"), .Some("/xdg"), .Some("/home/u"), true) == "custom.toml"
+    assert config_path_from(.None, .Some("dev/cfg"), .Some("C:/AppData"), .Some("/xdg"), .Some("/home/u"), true) == "dev/cfg/config.toml"
+    assert config_path_from(.None, .Some("dev/cfg/"), .Some("C:/AppData"), .Some("/xdg"), .Some("/home/u"), true) == "dev/cfg/config.toml"
+    assert config_path_from(.None, .Some(""), .Some("C:/AppData"), .Some("/xdg"), .Some("/home/u"), true) == "C:/AppData/BloodToys/config.toml"
+    assert config_path_from(.None, .None, .Some("C:/Users/u/AppData/Roaming"), .Some("/xdg"), .Some("/home/u"), true) == "C:/Users/u/AppData/Roaming/BloodToys/config.toml"
+    assert config_path_from(.None, .None, .None, .Some("/xdg"), .Some("/home/u"), true) == "BloodToys/config.toml"
+    assert config_path_from(.None, .None, .Some("C:/AppData"), .Some("/xdg"), .Some("/home/u"), false) == "/xdg/bloodtoys/config.toml"
+    assert config_path_from(.None, .None, .Some("C:/AppData"), .Some(""), .Some("/home/u"), false) == "/home/u/.config/bloodtoys/config.toml"
+    assert config_path_from(.None, .None, .Some("C:/AppData"), .None, .None, false) == "bloodtoys/config.toml"
+}
+
+test "default config path reads the environment without touching the filesystem" {
+    let windows = std.os.target() is .Windows
+    let fallback = if windows { "BloodToys/config.toml" } else { "bloodtoys/config.toml" }
+    provide { std.sys.Env.Empty } {
+        assert default_config_path(.None) == fallback
+        assert default_config_path(.Some("explicit.toml")) == "explicit.toml"
+    }
+    let m = cf_env_one("BLOODTOYS_CONFIG_DIR", "dev/cfg")
+    provide { std.sys.Env.Fixed(move m) } {
+        assert default_config_path(.None) == "dev/cfg/config.toml"
+        assert default_config_path(.Some("explicit.toml")) == "explicit.toml"
+    }
+}
+
+test "config load returns defaults for a missing file without creating it or reading backup" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            assert cf_write("missing/config.toml.bak", cf_old_backup())
+            let load = config_load_file("missing/config.toml")
+            assert load.status is .Missing
+            assert load.error is .None
+            assert load.config.language == "en"
+            assert load.config.source is .None
+            assert !cf_exists("missing/config.toml")
+        }
+    }
+}
+
+test "config load returns values and source for a valid primary" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let text = "schema = 1\n[general]\nlanguage = \"de\"\n[providers.snip]\nenabled = false\n"
+            assert cf_write("cfg/config.toml", text)
+            let load = config_load_file("cfg/config.toml")
+            assert load.status is .Ok
+            assert load.error is .None
+            assert load.config.language == "de"
+            assert load.config.providers.len() == 2
+            assert load.config.providers[0].name == "snip" && !load.config.providers[0].enabled
+            assert load.config.providers[1].name == "apps" && load.config.providers[1].enabled
+            match load.config.source {
+                .Some(s) => assert s == text,
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "config load falls back to a valid backup and keeps a broken primary byte-identical" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let broken = "schema = 2\n"
+            assert cf_write("cfg/config.toml", broken)
+            assert cf_write("cfg/config.toml.bak", cf_old_backup())
+            let before = std.sys.Fs.read("cfg/config.toml")?
+
+            let load = config_load_file("cfg/config.toml")
+            assert load.status is .Backup
+            assert load.config.language == "fr"
+            match load.error {
+                .Some(msg) => {
+                    assert msg.contains("schema")
+                    assert msg.contains("unsupported schema version 2")
+                }
+                .None => assert false,
+            }
+            let after = std.sys.Fs.read("cfg/config.toml")?
+            assert before == after
+            assert cf_text("cfg/config.toml") == broken
+            assert cf_text("cfg/config.toml.bak") == cf_old_backup()
+
+            // Invalid TOML syntax follows the same fallback path.
+            assert cf_write("cfg2/config.toml", "not = [valid\n")
+            assert cf_write("cfg2/config.toml.bak", cf_old_backup())
+            let load2 = config_load_file("cfg2/config.toml")
+            assert load2.status is .Backup
+            assert load2.config.language == "fr"
+            match load2.error {
+                .Some(msg) => assert msg.starts_with("toml: line "),
+                .None => assert false,
+            }
+            assert cf_text("cfg2/config.toml") == "not = [valid\n"
+
+            // Invalid UTF-8 in the primary is also recovered from backup, never rewritten.
+            let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8, 0x41u8]
+            assert cf_write_bytes("cfg3/config.toml", bad_bytes)
+            assert cf_write("cfg3/config.toml.bak", cf_old_backup())
+            let load3 = config_load_file("cfg3/config.toml")
+            assert load3.status is .Backup
+            assert load3.config.language == "fr"
+            let after3 = std.sys.Fs.read("cfg3/config.toml")?
+            assert after3 == bad_bytes
+        }
+    }
+}
+
+test "saving a backup-recovered model repairs the primary without altering the backup" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let path = "repair/config.toml"
+            assert cf_write(path, "schema = 2\n")
+            assert cf_write("repair/config.toml.bak", cf_old_backup())
+            let load = config_load_file(path)
+            assert load.status is .Backup
+            load.config.language = "de"
+            assert cf_save_ok(path, load.config)
+            let fixed = config_load_file(path)
+            assert fixed.status is .Ok
+            assert fixed.config.language == "de"
+            assert cf_text(path).contains("language = \"de\"")
+            assert cf_text("repair/config.toml.bak") == cf_old_backup()
+        }
+    }
+}
+
+test "config load falls back to defaults when primary and backup are both unusable" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            assert cf_write("both/config.toml", "schema = 99\n")
+            assert cf_write("both/config.toml.bak", "[launcher]\nmonitor = \"side\"\n")
+            let load = config_load_file("both/config.toml")
+            assert load.status is .Invalid
+            assert load.config.language == "en"
+            assert load.config.source is .None
+            match load.error {
+                .Some(msg) => assert msg.contains("unsupported schema version 99"),
+                .None => assert false,
+            }
+            assert cf_text("both/config.toml") == "schema = 99\n"
+            assert cf_text("both/config.toml.bak") == "[launcher]\nmonitor = \"side\"\n"
+
+            assert cf_write("only/config.toml", "schema = 99\n")
+            let no_bak = config_load_file("only/config.toml")
+            assert no_bak.status is .Invalid
+            match no_bak.error {
+                .Some(msg) => assert msg.contains("unsupported schema version 99"),
+                .None => assert false,
+            }
+            assert cf_text("only/config.toml") == "schema = 99\n"
+        }
+    }
+}
+
+test "config save round-trips, creates directories, and keeps the previous valid file as backup" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let path = "safe/BloodToys/config.toml"
+            let cfg1 = config_default()
+            cfg1.language = "fr"
+            assert cf_save_ok(path, cfg1)
+            assert cf_exists(path)
+            assert !cf_exists("safe/BloodToys/config.toml.bak")
+            let loaded1 = config_load_file(path)
+            assert loaded1.status is .Ok
+            assert config_same_values(loaded1.config, cfg1)
+            assert cf_text(path) == config_default_toml().replace("language = \"en\"", "language = \"fr\"")
+            assert !cf_exists("safe/BloodToys/config.toml.tmp")
+            assert !cf_exists("safe/BloodToys/config.toml.bak.tmp")
+
+            let cfg2 = config_default()
+            cfg2.language = "de"
+            cfg2.max_results = 15
+            assert cf_save_ok(path, cfg2)
+            let loaded2 = config_load_file(path)
+            assert loaded2.status is .Ok
+            assert config_same_values(loaded2.config, cfg2)
+            assert loaded2.config.language == "de"
+            assert loaded2.config.max_results == 15
+
+            let backup = config_load_file("safe/BloodToys/config.toml.bak")
+            assert backup.status is .Ok
+            assert backup.config.language == "fr"
+            assert backup.config.max_results == 8
+            assert cf_text("safe/BloodToys/config.toml.bak") == cf_text(path).replace("language = \"de\"", "language = \"fr\"").replace("max_results = 15", "max_results = 8")
+            assert !cf_exists("safe/BloodToys/config.toml.tmp")
+            assert !cf_exists("safe/BloodToys/config.toml.bak.tmp")
+        }
+    }
+}
+
+test "save and reload preserve provider order when the source omits providers.apps" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let path = "order/config.toml"
+            assert cf_write(path, "schema = 1\n\n[providers.snip]\nenabled = false\n")
+            let load = config_load_file(path)
+            assert load.status is .Ok
+            assert load.config.providers.len() == 2
+            assert load.config.providers[0].name == "snip" && !load.config.providers[0].enabled
+            assert load.config.providers[1].name == "apps" && load.config.providers[1].enabled
+            assert cf_save_ok(path, load.config)
+            let reloaded = config_load_file(path)
+            assert reloaded.status is .Ok
+            assert config_same_values(reloaded.config, load.config)
+            assert reloaded.config.providers[0].name == "snip"
+            assert reloaded.config.providers[1].name == "apps"
+            let rendered = match config_render(reloaded.config) {
+                .Ok(t) => t,
+                .Err(_) => {
+                    assert false
+                    ""
+                }
+            }
+            assert rendered == cf_text(path)
+        }
+    }
+}
+
+test "config save preserves unknown keys and comments through load, edit and save" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let path = "custom/config.toml"
+            let src = "# keep top comment\nschema = 1\nunknown_top = \"keep\"\n\n[general]\n# keep language comment\nlanguage = \"fr\" # inline language\nextra_general = 7\n\n[providers.apps]\nenabled = false\nnote = \"keep app note\"\n\n[providers.snip]\nenabled = true\n"
+            assert cf_write(path, src)
+            let load = config_load_file(path)
+            assert load.status is .Ok
+            load.config.language = "de"
+            load.config.providers[0].enabled = true
+            assert cf_save_ok(path, load.config)
+            let saved = cf_text(path)
+            assert saved.contains("# keep top comment")
+            assert saved.contains("unknown_top = \"keep\"")
+            assert saved.contains("# keep language comment")
+            assert saved.contains("language = \"de\" # inline language")
+            assert saved.contains("extra_general = 7")
+            assert saved.contains("note = \"keep app note\"")
+            assert saved.contains("[providers.snip]")
+            let reloaded = config_load_file(path)
+            assert reloaded.status is .Ok
+            assert reloaded.config.language == "de"
+            assert reloaded.config.providers[0].enabled
+            assert reloaded.config.providers[1].name == "snip"
+        }
+    }
+}
+
+test "config save never copies a broken primary into backup" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let path = "broken/config.toml"
+            assert cf_write(path, "schema = 2\n")
+            assert cf_write("broken/config.toml.bak", "keep this backup text\n")
+            let cfg = config_default()
+            assert cf_save_ok(path, cfg)
+            let loaded = config_load_file(path)
+            assert loaded.status is .Ok
+            assert cf_text("broken/config.toml.bak") == "keep this backup text\n"
+        }
+    }
+}
+
+test "config save refuses an invalid model without touching files or leaving temp files" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let path = "refuse/config.toml"
+            assert cf_write(path, cf_old_backup())
+            let bad = config_default()
+            bad.max_results = 0
+            let err = cf_save_err(path, bad)
+            assert err.contains("launcher.max_results")
+            assert cf_text(path) == cf_old_backup()
+            assert !cf_exists("refuse/config.toml.bak")
+            assert !cf_exists("refuse/config.toml.tmp")
+            assert !cf_exists("refuse/config.toml.bak.tmp")
+        }
+    }
+}
+
+test "config save refuses when an existing backup cannot be snapshotted for rollback" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            let path = "hugebak/config.toml"
+            let old_primary = config_default_toml()
+            let huge = std.text.repeat("a", CONFIG_MAX_FILE_BYTES + 1u64)
+            assert cf_write(path, old_primary)
+            assert cf_write("hugebak/config.toml.bak", huge)
+            let cfg = config_default()
+            cfg.language = "de"
+            let err = cf_save_err(path, cfg)
+            assert err.contains("cannot back up existing config")
+            assert err.contains("existing backup is unreadable")
+            assert cf_text(path) == old_primary
+            assert cf_text("hugebak/config.toml.bak") == huge
+            assert !cf_exists("hugebak/config.toml.tmp")
+            assert !cf_exists("hugebak/config.toml.bak.tmp")
+        }
+    }
+}
+
+test "failed final replace restores the previous backup and leaves the primary intact" {
+    provide { std.sys.MemFs } {
+        let path = "safe/config.toml"
+        let old_primary = config_default_toml()
+        let old_backup = cf_old_backup()
+        assert cf_write(path, old_primary)
+        assert cf_write("safe/config.toml.bak", old_backup)
+        provide { FakeFsAtomic("safe/config.toml") } {
+            let cfg = config_default()
+            cfg.language = "de"
+            let err = cf_save_err(path, cfg)
+            assert err.contains("cannot replace config")
+            assert cf_text(path) == old_primary
+            assert cf_text("safe/config.toml.bak") == old_backup
+            assert !cf_exists("safe/config.toml.tmp")
+            assert !cf_exists("safe/config.toml.bak.tmp")
+        }
+    }
+}
+
+test "failed final replace restores raw backup bytes even when the old backup was not UTF-8" {
+    provide { std.sys.MemFs } {
+        let path = "raw/config.toml"
+        let old_primary = config_default_toml()
+        let raw_backup: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8, 0x41u8]
+        assert cf_write(path, old_primary)
+        assert cf_write_bytes("raw/config.toml.bak", raw_backup)
+        provide { FakeFsAtomic("raw/config.toml") } {
+            let cfg = config_default()
+            cfg.language = "de"
+            let err = cf_save_err(path, cfg)
+            assert err.contains("cannot replace config")
+            assert cf_text(path) == old_primary
+            let after = std.sys.Fs.read("raw/config.toml.bak")?
+            assert after == raw_backup
+            assert !cf_exists("raw/config.toml.tmp")
+            assert !cf_exists("raw/config.toml.bak.tmp")
+        }
+    }
+}
+
+test "failed final replace with no previous backup removes the new backup" {
+    provide { std.sys.MemFs } {
+        let path = "fresh/config.toml"
+        let old_primary = config_default_toml()
+        assert cf_write(path, old_primary)
+        provide { FakeFsAtomic("fresh/config.toml") } {
+            let cfg = config_default()
+            cfg.language = "de"
+            let err = cf_save_err(path, cfg)
+            assert err.contains("cannot replace config")
+            assert cf_text(path) == old_primary
+            assert !cf_exists("fresh/config.toml.bak")
+            assert !cf_exists("fresh/config.toml.tmp")
+            assert !cf_exists("fresh/config.toml.bak.tmp")
+        }
+    }
+}
+
+test "failed backup replace leaves primary and backup untouched" {
+    provide { std.sys.MemFs } {
+        let path = "bk/config.toml"
+        let old_primary = config_default_toml()
+        let old_backup = cf_old_backup()
+        assert cf_write(path, old_primary)
+        assert cf_write("bk/config.toml.bak", old_backup)
+        provide { FakeFsAtomic("bk/config.toml.bak") } {
+            let cfg = config_default()
+            cfg.language = "de"
+            let err = cf_save_err(path, cfg)
+            assert err.contains("cannot replace backup")
+            assert cf_text(path) == old_primary
+            assert cf_text("bk/config.toml.bak") == old_backup
+            assert !cf_exists("bk/config.toml.tmp")
+            assert !cf_exists("bk/config.toml.bak.tmp")
+        }
+    }
+}
+
+test "config save fails cleanly when the parent path is blocked by a file" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            assert cf_write("blocker", "not a directory")
+            let err = cf_save_err("blocker/config.toml", config_default())
+            assert err != ""
+            assert cf_text("blocker") == "not a directory"
+        }
+    }
+}
+
+test "config check line, exit code and startup log line cover every load status" {
+    let path = "x/config.toml"
+    let ok_load = ConfigLoad { config: config_default(), status: .Ok, error: .None }
+    assert config_check_line(ok_load, path) == "config: ok (x/config.toml)"
+    assert config_check_exit_code(ok_load) == 0
+    assert config_startup_log_line(ok_load, path) == "bloodtoys start: config: ok (x/config.toml)"
+
+    let missing_load = ConfigLoad { config: config_default(), status: .Missing, error: .None }
+    assert config_check_line(missing_load, path) == "config: ok (x/config.toml)"
+    assert config_check_exit_code(missing_load) == 0
+
+    let backup_load = ConfigLoad { config: config_default(), status: .Backup, error: .Some("schema: bad") }
+    assert config_check_line(backup_load, path) == "config: backup (x/config.toml): schema: bad"
+    assert config_check_exit_code(backup_load) == 0
+    assert config_startup_log_line(backup_load, path) == "bloodtoys start: config: backup (x/config.toml): schema: bad"
+
+    let invalid_load = ConfigLoad { config: config_default(), status: .Invalid, error: .Some("schema: bad") }
+    assert config_check_line(invalid_load, path) == "config: invalid (x/config.toml): schema: bad"
+    assert config_check_exit_code(invalid_load) == 1
+    assert config_startup_log_line(invalid_load, path) == "bloodtoys start: config: invalid (x/config.toml): schema: bad"
+}
+
+test "config file real TempDir end-to-end save, reload, backup and corrupt recovery" {
+    provide { std.sys.Host } {
+        provide { LiveFsAtomic } {
+            let temp = std.test.TempDir.with_prefix("bloodtoys-config")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let path = "${temp.path()}/BloodToys/config.toml"
+            let cfg1 = config_default()
+            cfg1.language = "fr"
+            assert cf_save_ok(path, cfg1)
+            assert cf_text(path) == config_default_toml().replace("language = \"en\"", "language = \"fr\"")
+            let loaded = config_load_file(path)
+            assert loaded.status is .Ok
+            assert config_same_values(loaded.config, cfg1)
+
+            let cfg2 = config_default()
+            cfg2.language = "de"
+            assert cf_save_ok(path, cfg2)
+            let loaded2 = config_load_file(path)
+            assert loaded2.status is .Ok
+            assert loaded2.config.language == "de"
+            let backup = config_load_file("${path}.bak")
+            assert backup.status is .Ok
+            assert backup.config.language == "fr"
+
+            // Corrupt the primary beside the valid backup; loading must not rewrite it.
+            assert cf_write(path, "schema = 2\n")
+            let before = std.sys.Fs.read(path)?
+            let recovered = config_load_file(path)
+            assert recovered.status is .Backup
+            assert recovered.config.language == "fr"
+            match recovered.error {
+                .Some(msg) => assert msg.contains("unsupported schema version 2"),
+                .None => assert false,
+            }
+            let after = std.sys.Fs.read(path)?
+            assert before == after
+            assert cf_text(path) == "schema = 2\n"
+            assert cf_text("${path}.bak") == config_default_toml().replace("language = \"en\"", "language = \"fr\"")
+
+        }
+    }
+}

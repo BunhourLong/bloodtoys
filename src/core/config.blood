@@ -1,0 +1,381 @@
+namespace bloodtoys
+
+/// Current schema version for `config.toml`.
+pub const CONFIG_SCHEMA_VERSION: i64 = 1i64
+/// Upper bound for `general.language` in UTF-8 bytes.
+pub const CONFIG_LANGUAGE_MAX_LEN: u64 = 32u64
+/// Bounds for `launcher.max_results`.
+pub const CONFIG_MAX_RESULTS_MIN: i64 = 1i64
+pub const CONFIG_MAX_RESULTS_MAX: i64 = 20i64
+/// Largest config file read by the loader (1 MiB).
+pub const CONFIG_MAX_FILE_BYTES: u64 = 1_048_576u64
+
+/// Where the launcher panel appears.
+@derive(Copy, Eq, Show)
+pub enum ConfigMonitor {
+    Focused
+    Cursor
+    Primary
+}
+
+pub fn config_monitor_text(m: ConfigMonitor) -> str {
+    match m {
+        .Focused => "focused",
+        .Cursor => "cursor",
+        .Primary => "primary",
+    }
+}
+
+pub fn parse_config_monitor(s: str) -> Option<ConfigMonitor> {
+    if s == "focused" {
+        return .Some(.Focused)
+    }
+    if s == "cursor" {
+        return .Some(.Cursor)
+    }
+    if s == "primary" {
+        return .Some(.Primary)
+    }
+    .None
+}
+
+/// One `[providers.NAME]` table: only `enabled` is interpreted in v1; every
+/// other key in the table is an unknown key kept by the source text.
+@derive(Eq, Show)
+pub struct ConfigProvider {
+    pub name: str = ""
+    pub enabled: bool = true
+}
+
+/// Validated, effective config model. `source` is the valid TOML text this model
+/// was loaded from; `save` edits it in place so unknown keys and comments survive.
+@derive(Eq, Show)
+pub struct Config {
+    pub schema: i64 = 1i64
+    pub language: str = "en"
+    pub start_with_windows: bool = false
+    pub hotkey: Combo = default_combo()
+    pub clear_query_on_open: bool = true
+    pub max_results: i64 = 8i64
+    pub monitor: ConfigMonitor = .Focused
+    pub providers: Vec<ConfigProvider> = config_default_providers()
+    pub source: Option<str> = .None
+}
+
+pub fn config_default_providers() -> Vec<ConfigProvider> {
+    let v = Vec.new<ConfigProvider>()
+    v.push(ConfigProvider { name: "apps", enabled: true })
+    v
+}
+
+pub fn config_default() -> Config {
+    Config {}
+}
+
+/// Schema v1 canonical TOML with all defaults.
+pub fn config_default_toml() -> str {
+    "schema = 1\n\n[general]\nlanguage = \"en\"\nstart_with_windows = false\n\n[hotkeys]\nlauncher = \"Alt+Space\"\n\n[launcher]\nclear_query_on_open = true\nmax_results = 8\nmonitor = \"focused\"\n\n[providers.apps]\nenabled = true\n"
+}
+
+/// Validation error: the TOML key path (or `toml` for syntax errors) and reason.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub key: str = ""
+    pub reason: str = ""
+}
+
+pub fn config_error_text(e: ConfigError) -> str {
+    "${e.key}: ${e.reason}"
+}
+
+priv fn cfg_err(key: str, reason: str) -> ConfigError {
+    ConfigError { key: key.clone(), reason: reason.clone() }
+}
+
+pub fn config_provider_name_valid(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn config_language_problem(s: str) -> Option<ConfigError> {
+    if s.len() == 0u64 {
+        return .Some(cfg_err("general.language", "must not be empty"))
+    }
+    if s.len() > CONFIG_LANGUAGE_MAX_LEN {
+        return .Some(cfg_err("general.language", "must be at most 32 bytes"))
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .Some(cfg_err("general.language", "must not contain control characters"))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Checks the rules of schema v1 on an in-memory model (used before save/render).
+pub fn config_validate(cfg: Config) -> Option<ConfigError> {
+    if cfg.schema != CONFIG_SCHEMA_VERSION {
+        return .Some(cfg_err("schema", "unsupported schema version ${cfg.schema} (expected 1)"))
+    }
+    match config_language_problem(cfg.language) {
+        .Some(e) => return .Some(e),
+        .None => (),
+    }
+    if !combo_is_valid(cfg.hotkey) {
+        return .Some(cfg_err("hotkeys.launcher", "invalid hotkey"))
+    }
+    if cfg.max_results < CONFIG_MAX_RESULTS_MIN || cfg.max_results > CONFIG_MAX_RESULTS_MAX {
+        return .Some(cfg_err("launcher.max_results", "expected integer 1-20, found ${cfg.max_results}"))
+    }
+    let i: u64 = 0u64
+    while i < cfg.providers.len() {
+        let name = cfg.providers[i].name
+        if !config_provider_name_valid(name) {
+            return .Some(cfg_err("providers.$name", "provider name must match [a-z0-9_-]+"))
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if cfg.providers[j].name == name {
+                return .Some(cfg_err("providers.$name", "duplicate provider"))
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses and validates TOML config text. Unknown keys are allowed and kept by
+/// the returned model's `source`; semantic errors name the key path and reason.
+pub fn config_parse(text: str) -> Result<Config, ConfigError> {
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => return .Err(cfg_err("toml", "line $line, column $col: $msg")),
+    }
+    let cfg = config_default()
+    cfg.source = .Some(text.clone())
+
+    match doc.get("schema") {
+        .None => (),
+        .Some(v) => match v {
+            .Int { v: n } => {
+                if n != CONFIG_SCHEMA_VERSION {
+                    return .Err(cfg_err("schema", "unsupported schema version $n (expected 1)"))
+                }
+                cfg.schema = n
+            }
+            _ => return .Err(cfg_err("schema", "expected integer 1")),
+        },
+    }
+
+    match doc.get("general") {
+        .None => (),
+        .Some(v) => match v {
+            .Table { entries } => {
+                for entry in entries {
+                    if entry.key == "language" {
+                        match entry.value {
+                            .Str { v: s } => {
+                                match config_language_problem(s) {
+                                    .Some(e) => return .Err(e),
+                                    .None => cfg.language = s.clone(),
+                                }
+                            }
+                            _ => return .Err(cfg_err("general.language", "expected string")),
+                        }
+                    } else if entry.key == "start_with_windows" {
+                        match entry.value {
+                            .Bool { v: b } => cfg.start_with_windows = b,
+                            _ => return .Err(cfg_err("general.start_with_windows", "expected boolean")),
+                        }
+                    }
+                }
+            }
+            _ => return .Err(cfg_err("general", "expected table")),
+        },
+    }
+
+    match doc.get("hotkeys") {
+        .None => (),
+        .Some(v) => match v {
+            .Table { entries } => {
+                for entry in entries {
+                    if entry.key == "launcher" {
+                        match entry.value {
+                            .Str { v: s } => match parse_combo(s) {
+                                .Ok(c) => cfg.hotkey = c,
+                                .Err(e) => {
+                                    let reason = combo_error_text(e)
+                                    return .Err(cfg_err("hotkeys.launcher", "invalid hotkey: $reason"))
+                                }
+                            },
+                            _ => return .Err(cfg_err("hotkeys.launcher", "expected string")),
+                        }
+                    }
+                }
+            }
+            _ => return .Err(cfg_err("hotkeys", "expected table")),
+        },
+    }
+
+    match doc.get("launcher") {
+        .None => (),
+        .Some(v) => match v {
+            .Table { entries } => {
+                for entry in entries {
+                    if entry.key == "clear_query_on_open" {
+                        match entry.value {
+                            .Bool { v: b } => cfg.clear_query_on_open = b,
+                            _ => return .Err(cfg_err("launcher.clear_query_on_open", "expected boolean")),
+                        }
+                    } else if entry.key == "max_results" {
+                        match entry.value {
+                            .Int { v: n } => {
+                                if n < CONFIG_MAX_RESULTS_MIN || n > CONFIG_MAX_RESULTS_MAX {
+                                    return .Err(cfg_err("launcher.max_results", "expected integer 1-20, found $n"))
+                                }
+                                cfg.max_results = n
+                            }
+                            _ => return .Err(cfg_err("launcher.max_results", "expected integer 1-20")),
+                        }
+                    } else if entry.key == "monitor" {
+                        match entry.value {
+                            .Str { v: s } => match parse_config_monitor(s) {
+                                .Some(m) => cfg.monitor = m,
+                                .None => return .Err(cfg_err("launcher.monitor", "expected one of focused, cursor, primary, found '$s'")),
+                            },
+                            _ => return .Err(cfg_err("launcher.monitor", "expected one of focused, cursor, primary")),
+                        }
+                    }
+                }
+            }
+            _ => return .Err(cfg_err("launcher", "expected table")),
+        },
+    }
+
+    match doc.get("providers") {
+        .None => (),
+        .Some(v) => match v {
+            .Table { entries } => {
+                let parsed = Vec.new<ConfigProvider>()
+                for entry in entries {
+                    let name = entry.key.clone()
+                    if !config_provider_name_valid(name) {
+                        return .Err(cfg_err("providers.$name", "provider name must match [a-z0-9_-]+"))
+                    }
+                    match entry.value {
+                        .Table { entries: p_entries } => {
+                            let enabled = true
+                            for pe in p_entries {
+                                if pe.key == "enabled" {
+                                    match pe.value {
+                                        .Bool { v: b } => enabled = b,
+                                        _ => return .Err(cfg_err("providers.$name.enabled", "expected boolean")),
+                                    }
+                                }
+                            }
+                            parsed.push(ConfigProvider { name: name.clone(), enabled: enabled })
+                        }
+                        _ => return .Err(cfg_err("providers.$name", "expected table")),
+                    }
+                }
+                cfg.providers = parsed
+            }
+            _ => return .Err(cfg_err("providers", "expected table")),
+        },
+    }
+
+    let has_apps = false
+    let i: u64 = 0u64
+    while i < cfg.providers.len() {
+        if cfg.providers[i].name == "apps" {
+            has_apps = true
+        }
+        i += 1u64
+    }
+    if !has_apps {
+        // Append at the end so model order matches what rendering (which appends a
+        // missing [providers.apps] table) writes and reloading reads back.
+        cfg.providers.push(ConfigProvider { name: "apps", enabled: true })
+    }
+    .Ok(cfg)
+}
+
+priv fn config_same_values(a: Config, b: Config) -> bool {
+    if a.schema != b.schema || a.language != b.language || a.start_with_windows != b.start_with_windows {
+        return false
+    }
+    if a.hotkey != b.hotkey || a.clear_query_on_open != b.clear_query_on_open || a.max_results != b.max_results {
+        return false
+    }
+    if a.monitor != b.monitor || a.providers.len() != b.providers.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.providers.len() {
+        if a.providers[i].name != b.providers[i].name || a.providers[i].enabled != b.providers[i].enabled {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bool_raw(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Serializes a valid model as canonical TOML. Loaded sources are edited in
+/// place so comments and unknown keys survive; unknown new providers are inserted.
+pub fn config_render(model: Config) -> Result<str, ConfigError> {
+    match config_validate(model) {
+        .Some(e) => return .Err(e),
+        .None => (),
+    }
+    let base = match model.source {
+        .Some(s) => s.clone(),
+        .None => config_default_toml(),
+    }
+    let ops: Vec<toml.EditOp> = []
+    ops.push(.Set { path: "schema", raw_value: "${model.schema}", as_string: false })
+    ops.push(.Set { path: "general.language", raw_value: model.language.clone(), as_string: true })
+    ops.push(.Set { path: "general.start_with_windows", raw_value: bool_raw(model.start_with_windows), as_string: false })
+    ops.push(.Set { path: "hotkeys.launcher", raw_value: format_combo(model.hotkey), as_string: true })
+    ops.push(.Set { path: "launcher.clear_query_on_open", raw_value: bool_raw(model.clear_query_on_open), as_string: false })
+    ops.push(.Set { path: "launcher.max_results", raw_value: "${model.max_results}", as_string: false })
+    ops.push(.Set { path: "launcher.monitor", raw_value: config_monitor_text(model.monitor), as_string: true })
+    let i: u64 = 0u64
+    while i < model.providers.len() {
+        let path = "providers.${model.providers[i].name}.enabled"
+        ops.push(.Set { path: path, raw_value: bool_raw(model.providers[i].enabled), as_string: false })
+        i += 1u64
+    }
+    let edited: str = try {
+        toml.edit_with(base, ops.view_of(), .V1_1)?
+    } catch {
+        toml.EditError.Parse { error } => return .Err(cfg_err("toml", "line ${error.line}, column ${error.col}: ${error.msg}")),
+        toml.EditError.NotFound { path } => return .Err(cfg_err(path, "path not found")),
+        toml.EditError.Conflict { path, msg } => return .Err(cfg_err(path, msg)),
+    }
+    let formatted: str = try {
+        toml.format(edited)?
+    } catch {
+        toml.Error { line, col, msg, .. } => return .Err(cfg_err("toml", "line $line, column $col: $msg")),
+    }
+    .Ok(formatted)
+}

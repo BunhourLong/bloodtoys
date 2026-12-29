@@ -102,7 +102,7 @@ test "new flags accept --report, report errors like the legacy parser, and stay 
 
 test "hotkey check prints ok and writes the report file" {
     provide { FakeHotkeys(.Ok), std.sys.Stdio.Capture, std.sys.MemFs } {
-        assert run_hotkey_check(.Some("hotkey.txt")) == 0
+        assert run_hotkey_check_with(default_combo(), .Some("hotkey.txt")) == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Alt+Space: ok\n"
         assert std.sys.Fs.read_text("hotkey.txt")? == "hotkey Alt+Space: ok\n"
     }
@@ -110,14 +110,14 @@ test "hotkey check prints ok and writes the report file" {
 
 test "hotkey check reports taken with exit code 3" {
     provide { FakeHotkeys(.Taken), std.sys.Stdio.Capture, std.sys.MemFs } {
-        assert run_hotkey_check(.None) == 3
+        assert run_hotkey_check_with(default_combo(), .None) == 3
         assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Alt+Space: taken\n"
     }
 }
 
 test "hotkey check reports unsupported on platforms without the live backend" {
     provide { FakeHotkeys(.Unsupported), std.sys.Stdio.Capture, std.sys.MemFs } {
-        assert run_hotkey_check(.None) == 4
+        assert run_hotkey_check_with(default_combo(), .None) == 4
         assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Alt+Space: unsupported\n"
     }
 }
@@ -129,4 +129,190 @@ test "app usage line lists the new flags and keeps the BloodToys prefix" {
     assert u.contains("--show")
     assert u.contains("--hotkey-check")
     assert u.contains("--report FILE")
+}
+
+fn flags_combo(text: str) -> Combo {
+    match parse_combo(text) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            default_combo()
+        }
+    }
+}
+
+test "config flags parse --config, --config-check and --print-config" {
+    let .Ok(.Run(check)) = parse_app_args(["--config", "my.toml", "--config-check"], true) else {
+        assert false
+        return
+    }
+    assert check.mode is .ConfigCheck
+    match check.config_path {
+        .Some(p) => assert p == "my.toml",
+        .None => assert false,
+    }
+
+    let .Ok(.Run(printer)) = parse_app_args(["--print-config", "--report", "out.txt", "--config", "x.toml"], true) else {
+        assert false
+        return
+    }
+    assert printer.mode is .PrintConfig
+    match printer.config_path {
+        .Some(p) => assert p == "x.toml",
+        .None => assert false,
+    }
+    match printer.report {
+        .Some(p) => assert p == "out.txt",
+        .None => assert false,
+    }
+
+    let .Ok(.Run(only)) = parse_app_args(["--config", "x.toml"], true) else {
+        assert false
+        return
+    }
+    assert only.mode is .Run
+    match only.config_path {
+        .Some(p) => assert p == "x.toml",
+        .None => assert false,
+    }
+    assert only.use_hotkey && !only.start_visible
+
+    let missing = parse_app_args(["--config-check", "--config"], true)
+    let .Err(e) = missing else {
+        assert false
+        return
+    }
+    assert parse_error_text(e) == "missing value for --config"
+
+    let .Ok(.Run(hk)) = parse_app_args(["--hotkey-check", "--config", "hk.toml"], true) else {
+        assert false
+        return
+    }
+    assert hk.mode is .HotkeyCheck
+    match hk.config_path {
+        .Some(p) => assert p == "hk.toml",
+        .None => assert false,
+    }
+}
+
+test "app usage line lists the config flags" {
+    let u = app_usage_line()
+    assert u.contains("--config FILE")
+    assert u.contains("--config-check")
+    assert u.contains("--print-config")
+}
+
+test "run config carries the loaded hotkey into the panel config" {
+    let .Ok(.Run(show)) = parse_app_args(["--show"], true) else {
+        assert false
+        return
+    }
+    let combo = flags_combo("Ctrl+Alt+K")
+    let rc = show.run_config(combo)
+    assert rc.start_visible && rc.use_hotkey && !rc.exit_on_hide
+    assert rc.hotkey == combo
+}
+
+test "hotkey check with a configured combo prints its canonical label" {
+    provide { FakeHotkeys(.Ok), std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert run_hotkey_check_with(flags_combo("Ctrl+Alt+K"), .Some("hotkey2.txt")) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Ctrl+Alt+K: ok\n"
+        assert std.sys.Fs.read_text("hotkey2.txt")? == "hotkey Ctrl+Alt+K: ok\n"
+    }
+    provide { FakeHotkeys(.Taken), std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert run_hotkey_check_with(flags_combo("Win+Shift+Space"), .None) == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Shift+Win+Space: taken\n"
+    }
+}
+
+test "config check CLI reports ok, backup and invalid states with exit codes and reports" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.write_text("good.toml", "schema = 1\n")?
+                assert run_config_check("good.toml", .Some("good-report.txt")) == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == "config: ok (good.toml)\n"
+                assert std.sys.Fs.read_text("good-report.txt")? == "config: ok (good.toml)\n"
+            }
+            provide { std.sys.Stdio.Capture } {
+                std.sys.write_text("bad.toml", "schema = 2\n")?
+                std.sys.write_text("bad.toml.bak", "schema = 1\n[general]\nlanguage = \"fr\"\n")?
+                assert run_config_check("bad.toml", .None) == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == "config: backup (bad.toml): schema: unsupported schema version 2 (expected 1)\n"
+            }
+            provide { std.sys.Stdio.Capture } {
+                std.sys.write_text("broken.toml", "schema = 2\n")?
+                assert run_config_check("broken.toml", .Some("broken-report.txt")) == 1
+                assert std.sys.Stdio.Capture.stdout_text()? == "config: invalid (broken.toml): schema: unsupported schema version 2 (expected 1)\n"
+                assert std.sys.Fs.read_text("broken-report.txt")? == "config: invalid (broken.toml): schema: unsupported schema version 2 (expected 1)\n"
+            }
+            provide { std.sys.Stdio.Capture } {
+                assert run_config_check("missing.toml", .None) == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == "config: ok (missing.toml)\n"
+                assert !(std.sys.Fs.exists("missing.toml")?)
+            }
+        }
+    }
+}
+
+test "print config CLI emits canonical TOML for defaults, configured values and invalid fallback" {
+    provide { std.sys.MemFs } {
+        provide { LiveFsAtomic } {
+            provide { std.sys.Stdio.Capture } {
+                assert run_print_config("default.toml", .Some("printed.toml")) == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == config_default_toml()
+                assert std.sys.Fs.read_text("printed.toml")? == config_default_toml()
+            }
+            provide { std.sys.Stdio.Capture } {
+                std.sys.write_text("custom.toml", "# keep\nschema = 1\nunknown = \"x\"\n[general]\nlanguage = \"de\"\n[hotkeys]\nlauncher = \" ctrl+alt+k \"\n[launcher]\nmax_results = 12\n[providers.snip]\nenabled = false\n")?
+                assert run_print_config("custom.toml", .None) == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("# keep")
+                assert out.contains("unknown = \"x\"")
+                assert out.contains("language = \"de\"")
+                assert out.contains("launcher = \"Ctrl+Alt+K\"")
+                assert out.contains("max_results = 12")
+                assert out.contains("[providers.snip]")
+                assert out.contains("enabled = false")
+                assert out.contains("[providers.apps]")
+            }
+            provide { std.sys.Stdio.Capture } {
+                std.sys.write_text("badprint.toml", "schema = 2\n")?
+                assert run_print_config("badprint.toml", .None) == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == config_default_toml()
+            }
+        }
+    }
+}
+
+test "legacy diagnostic commands tolerate --config FILE and strip it before dispatch" {
+    assert parse_app_args(["--selftest", "--config", "x.toml"], true) is .Ok(.Legacy)
+    assert parse_app_args(["--version", "--config", "x.toml"], true) is .Ok(.Legacy)
+    assert parse_app_args(["--config", "x.toml", "--selftest"], true) is .Ok(.Legacy)
+    let missing = parse_app_args(["--selftest", "--config"], true)
+    let .Err(e) = missing else {
+        assert false
+        return
+    }
+    assert parse_error_text(e) == "missing value for --config"
+
+    let .Ok(stripped) = strip_config_flag(["--selftest", "--config", "x.toml", "--report", "r.txt"]) else {
+        assert false
+        return
+    }
+    assert stripped.len() == 3
+    assert stripped[0] == "--selftest"
+    assert stripped[1] == "--report"
+    assert stripped[2] == "r.txt"
+    let .Ok(empty) = strip_config_flag(["--config", "only.toml"]) else {
+        assert false
+        return
+    }
+    assert empty.len() == 0
+    let bad = strip_config_flag(["--selftest", "--config"])
+    let .Err(e2) = bad else {
+        assert false
+        return
+    }
+    assert parse_error_text(e2) == "missing value for --config"
 }

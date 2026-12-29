@@ -10,6 +10,7 @@ pub struct PanelRunConfig {
     pub start_visible: bool = false
     pub use_hotkey: bool = false
     pub exit_on_hide: bool = false
+    pub hotkey: Combo = default_combo()
 }
 
 /// App state owned by the Runner loop.
@@ -189,7 +190,7 @@ fn run_ui_loop(mut runner: ui.app.Runner<PanelWin, PanelMsg>, mut state: PanelAp
     0u8
 }
 
-/// Runs the panel app: opens/pre-warms the hidden window, registers Alt+Space on a dedicated
+/// Runs the panel app: opens/pre-warms the hidden window, registers the configured hotkey on a dedicated
 /// thread (Windows, unless `--panel-demo`), optionally shows the panel immediately, and loops
 /// until exit. Returns 0 cleanly, 2 if the window could not open, 3 if the hotkey was unavailable
 /// (taken or timed out) on a normal hidden start.
@@ -198,7 +199,7 @@ pub fn run_panel(config: PanelRunConfig) -> u8 needs {
 } {
     let windows = std.os.target() is .Windows
     let exit_on_hide = config.exit_on_hide || (!windows && config.start_visible)
-    let cfg = PanelRunConfig { start_visible: config.start_visible, use_hotkey: config.use_hotkey, exit_on_hide: exit_on_hide }
+    let cfg = PanelRunConfig { start_visible: config.start_visible, use_hotkey: config.use_hotkey, exit_on_hide: exit_on_hide, hotkey: config.hotkey }
     let state = PanelAppState { config: cfg }
     let status = std.sync.Shared.new_atomic<u32>(0u32)
     let tid = std.sync.Shared.new_atomic<u32>(0u32)
@@ -225,15 +226,16 @@ pub fn run_panel(config: PanelRunConfig) -> u8 needs {
                 let _ = runner.send(mut state, PanelWin {}, PanelMsg.OpenInitial, { mut s, move msg, mut cmds => update_panel(mut s, move msg, mut cmds, arrival) })
             }
             if cfg.use_hotkey && windows {
-                let task = fork { run_hotkey_listener(host, status, tid, stop, arrival) }
+                let task = fork { run_hotkey_listener_for(cfg.hotkey, host, status, tid, stop, arrival) }
                 let st = wait_hotkey_status(status)
                 let hotkey_ok = st is .Ok
+                let label = format_combo(cfg.hotkey)
                 if hotkey_ok {
-                    log("bloodtoys start: hotkey Alt+Space: ok")
+                    log("bloodtoys start: hotkey $label: ok")
                 } else if st is .Taken {
-                    log("bloodtoys start: hotkey Alt+Space: taken")
+                    log("bloodtoys start: hotkey $label: taken")
                 } else {
-                    log("bloodtoys start: hotkey Alt+Space: unavailable")
+                    log("bloodtoys start: hotkey $label: unavailable")
                 }
                 if hotkey_ok || cfg.start_visible {
                     code = run_ui_loop(mut runner, mut state, arrival)

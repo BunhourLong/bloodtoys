@@ -3,7 +3,7 @@ namespace bloodtoys
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let entry_ns = std.perf.now_ns()
     let args = std.os.args()
-    provide { ui.WindowHost, std.tasks.PoolTasks, LiveHotkeys, WinHotkey, WinMonitors, UiInbox, LiveNotice, WinNotice, LivePerfCounters, WinPerf } {
+    provide { ui.WindowHost, std.tasks.PoolTasks, LiveHotkeys, WinHotkey, WinMonitors, UiInbox, LiveNotice, WinNotice, LivePerfCounters, WinPerf, LiveFsAtomic } {
         if perf_is_invocation(args) {
             run_bench_cli(args, entry_ns)
         } else {

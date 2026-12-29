@@ -8,6 +8,8 @@ pub enum AppMode {
     PanelDemo
     Show
     HotkeyCheck
+    ConfigCheck
+    PrintConfig
 }
 
 /// Parsed launcher invocation.
@@ -17,6 +19,7 @@ pub struct ParsedApp {
     pub use_hotkey: bool
     pub exit_on_hide: bool
     pub report: Option<str> = .None
+    pub config_path: Option<str> = .None
 }
 
 pub enum AppSelection {
@@ -27,17 +30,19 @@ pub enum AppSelection {
 pub enum AppParseError {
     UnknownFlag(str)
     MissingReportPath
+    MissingConfigPath
 }
 
 /// Usage line covering both legacy and app flags (used by app-mode parse errors).
 pub fn app_usage_line() -> str {
-    "usage: BloodToys [--version] [--selftest] [--panel-demo] [--show] [--hotkey-check] [--report FILE]"
+    "usage: BloodToys [--version] [--selftest] [--panel-demo] [--show] [--hotkey-check] [--config-check] [--print-config] [--config FILE] [--report FILE]"
 }
 
 pub fn parse_error_text(e: AppParseError) -> str {
     match e {
         .UnknownFlag(flag) => "unknown flag: $flag",
         .MissingReportPath => "missing value for --report",
+        .MissingConfigPath => "missing value for --config",
     }
 }
 
@@ -46,12 +51,26 @@ pub fn parse_error_text(e: AppParseError) -> str {
 /// the legacy version output (no hotkey backend there).
 pub fn parse_app_args(args: [str], windows: bool) -> Result<AppSelection, AppParseError> {
     let has_new = false
+    let has_config = false
+    let has_legacy = false
     for a in args {
-        if a == "--panel-demo" || a == "--show" || a == "--hotkey-check" {
+        if a == "--panel-demo" || a == "--show" || a == "--hotkey-check" || a == "--config-check" || a == "--print-config" {
             has_new = true
         }
+        if a == "--config" {
+            has_config = true
+        }
+        if a == "--version" || a == "--selftest" {
+            has_legacy = true
+        }
     }
-    if !has_new {
+    if !has_new && has_config && has_legacy {
+        match strip_config_flag(args) {
+            .Ok(_) => return .Ok(.Legacy),
+            .Err(_) => return .Err(.MissingConfigPath),
+        }
+    }
+    if !has_new && !has_config {
         if args.len() == 0u64 && windows {
             return .Ok(.Run(ParsedApp {
                 mode: .Run
@@ -64,6 +83,7 @@ pub fn parse_app_args(args: [str], windows: bool) -> Result<AppSelection, AppPar
     }
     let mode = AppMode.Run
     let report: Option<str> = .None
+    let config_path: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
@@ -76,6 +96,18 @@ pub fn parse_app_args(args: [str], windows: bool) -> Result<AppSelection, AppPar
         } else if a == "--hotkey-check" {
             mode = .HotkeyCheck
             i += 1u64
+        } else if a == "--config-check" {
+            mode = .ConfigCheck
+            i += 1u64
+        } else if a == "--print-config" {
+            mode = .PrintConfig
+            i += 1u64
+        } else if a == "--config" {
+            if i + 1u64 >= args.len() {
+                return .Err(.MissingConfigPath)
+            }
+            config_path = .Some(args[i + 1u64].clone())
+            i += 2u64
         } else if a == "--report" {
             if i + 1u64 >= args.len() {
                 return .Err(.MissingReportPath)
@@ -89,11 +121,29 @@ pub fn parse_app_args(args: [str], windows: bool) -> Result<AppSelection, AppPar
     let start_visible = mode is .PanelDemo || mode is .Show
     let use_hotkey = mode is .Show || mode is .Run
     let exit_on_hide = mode is .PanelDemo
-    .Ok(.Run(ParsedApp { mode: mode, start_visible: start_visible, use_hotkey: use_hotkey, exit_on_hide: exit_on_hide, report: report }))
+    .Ok(.Run(ParsedApp { mode: mode, start_visible: start_visible, use_hotkey: use_hotkey, exit_on_hide: exit_on_hide, report: report, config_path: config_path }))
 }
 
-pub fn ParsedApp.run_config(p: ParsedApp) -> PanelRunConfig {
-    PanelRunConfig { start_visible: p.start_visible, use_hotkey: p.use_hotkey, exit_on_hide: p.exit_on_hide }
+/// Removes `--config FILE` pairs from legacy arguments (version/selftest don't read config).
+pub fn strip_config_flag(args: [str]) -> Result<Vec<str>, AppParseError> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--config" {
+            if i + 1u64 >= args.len() {
+                return .Err(.MissingConfigPath)
+            }
+            i += 2u64
+        } else {
+            out.push(args[i].clone())
+            i += 1u64
+        }
+    }
+    .Ok(out)
+}
+
+pub fn ParsedApp.run_config(p: ParsedApp, hotkey: Combo) -> PanelRunConfig {
+    PanelRunConfig { start_visible: p.start_visible, use_hotkey: p.use_hotkey, exit_on_hide: p.exit_on_hide, hotkey: hotkey }
 }
 
 fn emit_text(text: str, report: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
@@ -122,20 +172,48 @@ fn emit_text(text: str, report: Option<str>) -> u8 needs { std.sys.Stdio, std.sy
     }
 }
 
-/// `--hotkey-check`: tries to register Alt+Space, prints `hotkey Alt+Space: ok|taken|unsupported`
-/// to stdout and `--report FILE`, exits 0 / 3 / 4.
-pub fn run_hotkey_check(report: Option<str>) -> u8 needs { Hotkeys, std.sys.Stdio, std.sys.Fs } {
-    let st = Hotkeys.check_registration()
-    let code = emit_text(status_text(st), report)
+/// `--hotkey-check`: tries to register the configured hotkey, prints
+/// `hotkey <COMBO>: ok|taken|unsupported` to stdout and `--report FILE`,
+/// exits 0 / 3 / 4.
+pub fn run_hotkey_check_with(combo: Combo, report: Option<str>) -> u8 needs { Hotkeys, std.sys.Stdio, std.sys.Fs } {
+    let st = Hotkeys.check_registration(combo)
+    let code = emit_text(status_text_for(combo, st), report)
     if code != 0u8 {
         return code
     }
     status_exit_code(st)
 }
 
+/// `--config-check`: loads the path, prints `config: ok|backup|invalid (PATH)[: MESSAGE]`
+/// to stdout and `--report FILE`; exit 0 for ok/backup, 1 for invalid.
+pub fn run_config_check(path: str, report: Option<str>) -> u8 needs { FsAtomic, std.sys.Stdio, std.sys.Fs } {
+    let load = config_load_file(path)
+    let exit_code = config_check_exit_code(load)
+    let text = "${config_check_line(load, path)}\n"
+    let code = emit_text(text, report)
+    if code != 0u8 {
+        return code
+    }
+    exit_code
+}
+
+/// `--print-config`: prints the effective config as canonical TOML to stdout
+/// and `--report FILE`, exit 0.
+pub fn run_print_config(path: str, report: Option<str>) -> u8 needs { FsAtomic, std.sys.Stdio, std.sys.Fs } {
+    let load = config_load_file(path)
+    let text = match config_render(load.config) {
+        .Ok(t) => t,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${config_error_text(e)}")
+            return 1u8
+        }
+    }
+    emit_text(text, report)
+}
+
 /// Entry point for all CLI invocations (called by `main`).
 pub fn run_app(args: [str]) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Hotkeys, Notice
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Hotkeys, Notice, FsAtomic
 } {
     let windows = std.os.target() is .Windows
     let selection = match parse_app_args(args, windows) {
@@ -147,19 +225,56 @@ pub fn run_app(args: [str]) -> u8 needs {
         }
     }
     match selection {
-        .Legacy => match parse_args(args) {
-            .Ok(_) => dispatch(args),
-            .Err(e) => {
-                std.sys.Stdio.eprintln(parse_error_message(e))
-                std.sys.Stdio.eprintln(app_usage_line())
-                2u8
+        .Legacy => {
+            let legacy_args = match strip_config_flag(args) {
+                .Ok(a) => a,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(parse_error_text(e))
+                    std.sys.Stdio.eprintln(app_usage_line())
+                    return 2u8
+                }
+            }
+            match parse_args(legacy_args.view_of()) {
+                .Ok(_) => dispatch(legacy_args.view_of()),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(parse_error_message(e))
+                    std.sys.Stdio.eprintln(app_usage_line())
+                    2u8
+                }
             }
         },
         .Run(p) => match p.mode {
-            .HotkeyCheck => run_hotkey_check(p.report),
-            .PanelDemo => run_panel(p.run_config()),
-            .Show => run_panel(p.run_config()),
-            .Run => run_panel(p.run_config()),
+            .HotkeyCheck => {
+                let path = default_config_path(p.config_path)
+                let load = config_load_file(path)
+                run_hotkey_check_with(load.config.hotkey, p.report)
+            }
+            .ConfigCheck => {
+                let path = default_config_path(p.config_path)
+                run_config_check(path, p.report)
+            }
+            .PrintConfig => {
+                let path = default_config_path(p.config_path)
+                run_print_config(path, p.report)
+            }
+            .PanelDemo => {
+                let path = default_config_path(p.config_path)
+                let load = config_load_file(path)
+                log(config_startup_log_line(load, path))
+                run_panel(p.run_config(load.config.hotkey))
+            }
+            .Show => {
+                let path = default_config_path(p.config_path)
+                let load = config_load_file(path)
+                log(config_startup_log_line(load, path))
+                run_panel(p.run_config(load.config.hotkey))
+            }
+            .Run => {
+                let path = default_config_path(p.config_path)
+                let load = config_load_file(path)
+                log(config_startup_log_line(load, path))
+                run_panel(p.run_config(load.config.hotkey))
+            }
             .Legacy => dispatch(args),
         },
     }

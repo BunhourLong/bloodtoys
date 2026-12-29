@@ -1,11 +1,11 @@
 namespace bloodtoys
 
 test "hotkey status text and exit codes match the CLI contract" {
-    assert status_text(.Ok) == "hotkey Alt+Space: ok\n"
+    assert status_text_for(default_combo(), .Ok) == "hotkey Alt+Space: ok\n"
     assert status_exit_code(.Ok) == 0
-    assert status_text(.Taken) == "hotkey Alt+Space: taken\n"
+    assert status_text_for(default_combo(), .Taken) == "hotkey Alt+Space: taken\n"
     assert status_exit_code(.Taken) == 3
-    assert status_text(.Unsupported) == "hotkey Alt+Space: unsupported\n"
+    assert status_text_for(default_combo(), .Unsupported) == "hotkey Alt+Space: unsupported\n"
     assert status_exit_code(.Unsupported) == 4
     assert status_from_register(true) is .Ok
     assert status_from_register(false) is .Taken
@@ -17,9 +17,28 @@ test "hotkey status text and exit codes match the CLI contract" {
 
 test "fake hotkey service reports a chosen result" {
     provide { FakeHotkeys(.Taken) } {
-        assert Hotkeys.check_registration() is .Taken
+        assert Hotkeys.check_registration(default_combo()) is .Taken
     }
     provide { FakeHotkeys(.Ok) } {
-        assert Hotkeys.check_registration() is .Ok
+        assert Hotkeys.check_registration(default_combo()) is .Ok
+    }
+}
+
+test "configured combo labels status lines and reaches the hotkey service" {
+    let c = match parse_combo("Ctrl+Alt+K") {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            default_combo()
+        }
+    }
+    assert status_text_for(c, .Ok) == "hotkey Ctrl+Alt+K: ok\n"
+    assert status_text_for(c, .Taken) == "hotkey Ctrl+Alt+K: taken\n"
+    assert status_text_for(c, .Unsupported) == "hotkey Ctrl+Alt+K: unsupported\n"
+    assert status_exit_code(.Ok) == 0
+    assert status_exit_code(.Taken) == 3
+    assert status_exit_code(.Unsupported) == 4
+    provide { FakeHotkeys(.Ok) } {
+        assert Hotkeys.check_registration(c) is .Ok
     }
 }
