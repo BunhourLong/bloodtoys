@@ -47,3 +47,18 @@ No UI code is written for a screen until it has a row here with **approved**.
 | Keys — Snippet library | [windows-snippets.html?screen=library](prototypes/windows-snippets.html?screen=library) | 47 | waiting | 2026-12-29 | — |
 | Keys — Snippet editor | [windows-snippets.html?screen=editor](prototypes/windows-snippets.html?screen=editor) | 47 | waiting | 2026-12-29 | — |
 | Keys — {input:Name} form | [windows-snippets.html?screen=form](prototypes/windows-snippets.html?screen=form) | 47 | waiting | 2026-12-29 | — |
+| Screen tools — Capture flow A · Overlay strip | [screen-capture-a.html](prototypes/screen-capture-a.html?screen=capture) | 53 | waiting | 2026-12-29 | — |
+| Screen tools — Capture flow B · Workbench | [screen-capture-b.html](prototypes/screen-capture-b.html?screen=capture) | 53 | waiting | 2026-12-29 | — |
+| Clipboard — A · Workbench | [clipboard-panel-a.html](prototypes/clipboard-panel-a.html?screen=clipboard) | 55 | waiting | 2026-12-29 | — |
+| Clipboard — B · Quick list | [clipboard-panel-b.html](prototypes/clipboard-panel-b.html?screen=clipboard) | 55 | waiting | 2026-12-29 | — |
+| Screen tools — Colour picker · Loupe | [screen-color.html?screen=loupe](prototypes/screen-color.html?screen=loupe) | 49 | waiting | 2026-12-29 | — |
+| Screen tools — Colour picker · Editor | [screen-color.html?screen=editor](prototypes/screen-color.html?screen=editor) | 49 | waiting | 2026-12-29 | — |
+| Screen tools — Colour picker · Contrast check | [screen-color.html?screen=contrast](prototypes/screen-color.html?screen=contrast) | 49 | waiting | 2026-12-29 | — |
+| Screen tools — Screen ruler | [screen-ruler.html?screen=ruler](prototypes/screen-ruler.html?screen=ruler) | 50 | waiting | 2026-12-29 | — |
+| Screen tools — Text & QR extractor | [screen-extract.html?screen=extract](prototypes/screen-extract.html?screen=extract) | 51 | waiting | 2026-12-29 | — |
+| Screen tools — Zoom & draw toolbar | [screen-zoom.html?screen=zoomdraw](prototypes/screen-zoom.html?screen=zoomdraw) | 52 | waiting | 2026-12-29 | — |
+| Screen tools — Break timer | [screen-zoom.html?screen=break](prototypes/screen-zoom.html?screen=break) | 52 | waiting | 2026-12-29 | — |
+| Screen tools — Screen recorder · Controls | [screen-recorder.html?screen=recorder](prototypes/screen-recorder.html?screen=recorder) | 54 | waiting | 2026-12-29 | — |
+| Screen tools — Screen recorder · Live overlay | [screen-recorder.html?screen=live](prototypes/screen-recorder.html?screen=live) | 54 | waiting | 2026-12-29 | — |
+| Clipboard — Paste as menu with preview | [screen-paste.html?screen=pasteas](prototypes/screen-paste.html?screen=pasteas) | 56 | waiting | 2026-12-29 | — |
+| Clipboard — AI paste | [screen-paste.html?screen=ai](prototypes/screen-paste.html?screen=ai) | 57 | waiting | 2026-12-29 | — |

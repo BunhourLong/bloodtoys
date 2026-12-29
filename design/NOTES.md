@@ -202,3 +202,101 @@ Q1 Zone editor direction (A Canvas / B Precision) — the main choice. Q2–Q7 d
 ## Limits and status
 
 Sample data only; no screen reader or real Windows tested. The list of Windows-owned chords (`Tab`, `F4`, `S`, `D`) is a hand-written sample — tasks 16/25/45 must verify it against Microsoft documentation and Windows APIs before using it in code. F theme tokens and the approved shared overlay token values are reused unchanged (`--ov-border`, `--ov-plate`, `--ov-scrim`, `--ov-bg`; label colours alias the approved plate/text). Preview-only mock-scene variables local to these prototypes — `--desk-1`, `--desk-2`, `--desk-3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border` — are listed here for approval and are not production F tokens. **Status: waiting for user approval.** Task 32 is `needs user approval` in `PLAN.md`; 24 rows are `waiting` in `design/approvals.md`; the user gets `design/review-windows.html`. No Blood UI code was written.
+
+---
+
+# Screen and clipboard tools — task 48 (waiting for user approval)
+
+The design gate for the colour picker, ruler, text/QR extractor, zoom and draw, break timer, recorder, paste-as and AI paste, plus the Capture and Clipboard flows (spec A12/A12a). Nothing under `src/` changed for it. Every screen fits the approved **F, combined** shell (`suite-f.html`): tool pages are 960 × 660 with preview left (1.18fr) and controls right (1fr), switching to one column at 200% text; overlay scenes sit in 1040 × 680 desktop context; list screens use a master-detail or list + rail split. The approved shared overlay set from `suite-overlays.html` (toast, label, pill toolbar, selection, countdown, border) is reused with its exact token values; no new shell tokens or layouts were introduced.
+
+## Open this first
+
+- **`design/review-screen.html`** — the one review page: links every prototype, shows all 85 screenshots (every screen × every state in dark, plus light and 200% text per screen), explains what to decide and lists open questions Q1–Q7 as A/B.
+- Interactive prototypes (self-contained, embedded fonts, no network):
+  - `design/prototypes/screen-capture-a.html` — Capture flow A · Overlay strip
+  - `design/prototypes/screen-capture-b.html` — Capture flow B · Workbench
+  - `design/prototypes/clipboard-panel-a.html` — Clipboard A · Workbench
+  - `design/prototypes/clipboard-panel-b.html` — Clipboard B · Quick list
+  - `design/prototypes/screen-color.html` — Colour picker: loupe, editor, contrast check
+  - `design/prototypes/screen-ruler.html` — Screen ruler: bounds, spacing, units
+  - `design/prototypes/screen-extract.html` — Text & QR extractor
+  - `design/prototypes/screen-zoom.html` — Zoom & draw toolbar, break timer
+  - `design/prototypes/screen-recorder.html` — Recorder controls, countdown, recording, paused, failed
+  - `design/prototypes/screen-paste.html` — Paste-as menu with preview, AI paste
+- Screenshots: **85 PNGs** in `design/screens/screen-*.png` — 55 state shots in dark (one per state), plus light theme and 200% text per screen (15 + 15).
+- Approvals: **15 new `waiting` rows** in `design/approvals.md` (not approved; no Blood UI code written).
+
+## Capture flow — two directions, same job
+
+Both start on the suggested 520 × 320 card and do the same job: capture a region → blur the name → add an arrow → copy → pin. Tool order, sizes and keys are shown in both. States in both: 1 Region, Selected, 2 Blur, 3 Arrow, 4 Copied, 5 Pinned, Protected content (black frame with shield notice and Try another region / Cancel).
+
+- **A · Overlay strip** (`screen-capture-a.html`, 1040 × 680 desktop context): stays on the desktop. Selection rectangle (2px accent border, 8px handles, mono size tag) + a 44px pill strip with the tool order `1 Blur (B) · 2 Arrow (A) · 3 Copy (C) · 4 Pin (P)`; the size row swaps to Blur size 12/24/40 px or Arrow width 2/4/6 px; approved toast after copy; pinned card uses the approved 2px accent frame + 4px corner ticks; protected state shows a black frame with the shield notice and a disabled strip.
+- **B · Workbench** (`screen-capture-b.html`, 960 × 660 F tool page): preview left (1.18fr), controls right (1fr). Numbered 5-step tool order (1 Region, 2 Blur, 3 Arrow, 4 Copy, 5 Pin) with keys, exact blur sizes 12/24/40 px and arrow widths 2/4/6 px, click-to-place on the preview, inline copied/pinned banners and the protected black-frame state with Try another region / Cancel.
+
+### Journey timing and counts (headless Chrome 159, CDP input, automation round-trips included, 3 runs each)
+
+| Direction | Mode | 5-step journey | Inputs | 3-run range | Result |
+| --- | --- | --- | --- | --- | --- |
+| A · Overlay strip | Mouse | select region (drag) → blur → arrow → copy → pin | 5 mouse actions (1 drag + 4 clicks) | 349–352 ms | Pinned card, blur and arrow verified |
+| A · Overlay strip | Keyboard only | Enter → B → A → Ctrl+C → Ctrl+P | 5 actions / 7 physical key presses | 198–216 ms | Same final state; 0 console errors |
+| B · Workbench | Mouse | click preview to capture → Blur tool + click preview → Arrow tool + click preview → Copy → Pin | 7 clicks | 295–303 ms | Pinned preview, blur and arrow verified |
+| B · Workbench | Keyboard only | Enter → B → A → Ctrl+C → Ctrl+P | 5 actions / 7 physical key presses | 213–223 ms | Same final state; 0 console errors |
+
+A needs 2 fewer mouse inputs (B trades the two extra clicks for click-to-place precision). The automation harness makes B's plain clicks slightly faster in wall-clock time than A's multi-event drag; every step answered well under 100 ms.
+
+## Clipboard panel — two directions, same job
+
+Both find the link copied yesterday (`bloodtoys — Pull requests · GitHub`, 46 chars), paste it as plain text (the link title is stripped to the bare URL) and pin it. States in both: Start, Found link (yesterday), Pasted as plain text, Pinned, Nothing copied yet, Item too large (1.24 GB vs the 8 MB preview/pin limit).
+
+- **A · Workbench** (`clipboard-panel-a.html`, 960 × 660 master-detail): search + kind chips + Today/Yesterday list on the left (336px), full preview with metadata and the formatted → plain-text conversion on the right, fixed action bar — Paste as plain text (Ctrl+Shift+V), Pin it (Ctrl+P), Copy again, Delete.
+- **B · Quick list** (`clipboard-panel-b.html`, 960 × 660 list + 308px rail): dense 46px Fluent rows with the 3 × 16px accent selection pill, narrow preview rail with compact metadata and key list, bottom action bar with keycaps. Double-click pastes; same chords.
+
+### Journey timing and counts (3 runs each)
+
+| Direction | Mode | Journey | Inputs | 3-run range | Result |
+| --- | --- | --- | --- | --- | --- |
+| A · Workbench | Mouse | click row → Paste as plain text → Pin it | 3 clicks | 232–245 ms | Plain-text banner + pinned badge verified |
+| A · Workbench | Keyboard only | github (6 keys) → Ctrl+Shift+V (3) → Ctrl+P (2) | 3 actions / 11 physical key presses | 219–226 ms | Same final state; 0 console errors |
+| B · Quick list | Mouse | click row → Paste as plain text → Pin it | 3 clicks | 233–247 ms | Plain-text banner + pinned badge verified |
+| B · Quick list | Keyboard only | github (6 keys) → Ctrl+Shift+V (3) → Ctrl+P (2) | 3 actions / 11 physical key presses | 208–218 ms | Same final state; 0 console errors |
+
+## One-direction screens
+
+- **Colour picker** (`screen-color.html`): loupe (1040 × 680 desktop): 7 × 7 magnifier, 3 × 3 average, click any page block to sample, hex/RGB/HSL, contrast-on-white; states Sample, Picked & copied, Protected content (black). Editor (960 × 660): live HEX/RGB/HSL, recents, palette “Product blues” with 8 swatches, harmony suggestions; states Edit colour, Palette & harmony. Contrast check (960 × 660): live WCAG ratio computed from the two hex values, four AA/AAA badges, computed suggested fix (targets AA 4.5 : 1); states Pass, Fail.
+- **Screen ruler** (`screen-ruler.html`, 1040 × 680 desktop): Bounds with draggable corner + arrow-key resize, Spacing (two 24px gaps + 40px margin), Units menu converting px ↔ pt ↔ mm ↔ cm live; Copy copies the current unit.
+- **Text & QR extractor** (`screen-extract.html`, 960 × 660): boxed OCR lines with copyable result, decoded QR link with Open / Copy, and No text found state with three tips.
+- **Zoom & draw** (`screen-zoom.html`, 1040 × 680 overlays): Frozen zoom with pen/highlighter/eraser, 4 colours, widths 2/4/8 px, Clear, zoom levels 1 / 1.5 / 2 / 3×; Live zoom lens (1.5×, follows pointer, Freeze); annotations draw by mouse drag or erase last stroke. Break timer uses the approved 104px countdown plate + 3px ring with Add 1 minute / Skip / End break and Break's over with Take 5 more / Dismiss.
+- **Screen recorder** (`screen-recorder.html`): 960 × 660 controls page (Ready; Recording failed with the disconnected microphone “Yeti Nano” reason reused from suite F, Turn mic off / Retry / Open log) and 1040 × 680 live overlay (Countdown with approved plate + selection border; Recording and Paused with REC/PAUSED label and approved pill toolbar with timer, pause, mic, Stop).
+- **Paste as & AI paste** (`screen-paste.html`): Paste-as menu over Notepad (1040 × 680) with 6 formats (Plain text, Markdown, JSON, Smart table, HTML, CSV file) each with a live preview and `↑↓` / digits / Enter / Esc; states Plain text, JSON, Smart table. AI paste (960 × 660 tool page) is off by default: state Off explains local-first; Consent shows the exact line “This will be sent to Anthropic (api.anthropic.com) using your own API key.” plus the 206 copied characters, task chips, provider/model and explicit Send; Result shows the answer with Paste result / Copy result / Discard and never pastes automatically.
+
+## States required by the task
+
+- Protected content (black): `screen-capture-a.html` and `screen-capture-b.html` (`protected`), also `screen-color.html` loupe (`protected`).
+- No text found: `screen-extract.html` (`none`).
+- Nothing copied yet: `clipboard-panel-a.html` and `clipboard-panel-b.html` (`empty`).
+- Item too large: `clipboard-panel-a.html` and `clipboard-panel-b.html` (`large`).
+- Recording failed: `screen-recorder.html` recorder (`failed`).
+
+## Checks (scripts in $TMPDIR, not committed)
+
+- `smoke.mjs`: 100 load combinations (55 states dark + light, high contrast and 200% text per screen) across 10 prototypes → 0 console errors, 0 external network requests, 0 unlabelled buttons, app frame sizes exact (507 interactive buttons inspected).
+- `interact.mjs`: 172 mouse/DOM checks across all 10 prototypes → 172/172 passed, 0 console errors.
+- `keyboard.mjs`: 113 keyboard-only checks (CDP key events only, including Tab-to-switch + Space) → 113/113 passed, 0 console errors.
+- `bar.mjs`: 55 review-bar state chips clicked across all 10 prototypes → 55/55 passed, 0 console errors.
+- `huge.mjs`: all 142 interactive controls across 15 screens stay reachable at 200% text → 0 issues.
+- `journey.mjs`: both jobs × both directions × mouse/keyboard × 3 repeats → all final states verified, 0 console errors; ranges above.
+- `capture.mjs`: 85 PNGs written to `design/screens/screen-*.png`; 0 console errors during capture.
+- `links.mjs`: review page 205 local links OK, 0 missing, 0 external; 85 unique screenshots shown; 0 external resource refs in the 10 prototypes and review page.
+- Blood gates unchanged (no product files touched): `blood check --frozen` ok, `blood lint` 0 findings, `blood test` 312/312.
+
+Fixes found by real-input and visual checks: clipboard row clicks passed `data-v` instead of `data-id` (fixed in both clipboard prototypes, covered by interact + journey); recorder segmented buttons ignored `data-v` (fixed, covered by interact); clipboard B double-click now works across the row re-render (click-timing detection); ruler C key copied only with Ctrl (now plain C as its hint says); extractor OCR boxes are drawn on the actual text lines, the result has 7 lines matching 7 boxes and the QR sample is 29×29 Version 3 with matching labels; Capture A shows the card content in the Region/Select state, the suggested-card tag sits below the dashed box (and the hint pill moves to the bottom at 200%) and the protected-state hint no longer overlaps the disabled strip; Capture B's pinned preview sits in the padded preview stage; capture/recorder/zoom/extract/ruler/colour mock-screen content stays at fixed pixel size at 200% text while overlay chrome scales, so previews stay readable and never overlap.
+
+Fresh-context review fixes (same model/variant, fresh reviewer): arrows in both Capture directions now end on the blurred name instead of crossing the email/phone line; Recorder paused `Esc Discard` discards instead of saving; AI paste consent `Esc` cancels without copying; Paste-as `Ctrl+Shift+V` pastes plain text; contrast `F` only applies to a failing pair and backgrounds are 4 presets mapped to 7–0 (matching the hint); Capture B shows “Blocked at step 1” when protected and keeps the Region step current/clickable in step 1; AI paste's secondary button reads “Copy instead” and fits; Break timer Dismiss now closes the overlay back to Zoom with a toast. All re-verified by the 172 interact / 113 keyboard checks, 100-load smoke, 142-control 200% reachability check and 85 recaptured screenshots.
+
+## Open questions (asked as A/B on the review page)
+
+Q1 Capture flow direction (A Overlay strip / B Workbench). Q2 Clipboard panel direction (A Workbench / B Quick list). Q3–Q7 default to A if not mentioned: colour editor placement (A F tool page / B floating panel); ruler default units (A pixels first + one-key cycle / B remember last unit per app); paste-as format order (A Plain text first / B Smart table first for tables); AI paste consent scope (A ask on every Send / B ask once per app); break timer style (A full-screen block / B corner card).
+
+## Limits and status
+
+Sample data only; no screen reader or real Windows tested. Tool pages use the 960 × 660 F frame; overlay scenes use 1040-wide desktop context. F theme tokens (`--app-bg`, `--panel`, `--accent`, …) and the approved shared overlay token values (`--ov-bg`, `--ov-border`, `--ov-plate`, `--ov-label-*`, `--ov-scrim`, `--ov-toast-bg`, `--ov-accent*`, `--ov-warn*`) are reused unchanged; the preview-only mock-scene variables from task 32 (`--desk-1/2/3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border`) are reused as-is. **Status: waiting for user approval.** Task 48 is `needs user approval` in `PLAN.md`; 15 rows are `waiting` in `design/approvals.md`; the user gets `design/review-screen.html`. No Blood UI code was written.
