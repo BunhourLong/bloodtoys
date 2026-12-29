@@ -1,7 +1,8 @@
 param(
     [string]$Exe = ".\BloodToys.exe",
     [string]$OutDir = ".",
-    [int]$HiddenSeconds = 60
+    [int]$HiddenSeconds = 60,
+    [string]$Monitor = "primary"
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +21,9 @@ $result = [ordered]@{
     userInteractive = [Environment]::UserInteractive
     started = $false
     hiddenSeconds = $HiddenSeconds
+    targetMonitor = $Monitor
+    monitorBounds = $null
+    fallbackUsed = $false
     screenshots = @()
     cpuMs = 0
     cpuMsHiddenDelta = 0
@@ -98,6 +102,9 @@ public static class BloodProbeNative
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetCursorPos(int x, int y);
 
     public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
@@ -240,16 +247,51 @@ function Test-Desktop {
     }
 }
 
+function Resolve-TargetMonitor {
+    Add-Type -AssemblyName System.Windows.Forms
+    $screens = @([System.Windows.Forms.Screen]::AllScreens)
+    $primary = [System.Windows.Forms.Screen]::PrimaryScreen
+    $chosen = $primary
+    $fallback = $false
+    if ($Monitor -eq "primary" -or [string]::IsNullOrWhiteSpace($Monitor)) {
+        $chosen = $primary
+    } elseif ($Monitor -eq "secondary") {
+        $others = @($screens | Where-Object { -not $_.Primary } | Sort-Object { $_.Bounds.X } -Descending)
+        if ($others.Count -gt 0) {
+            $chosen = $others[0]
+        } else {
+            $chosen = $primary
+            $fallback = $true
+        }
+    } elseif ($Monitor -match '^\d+$') {
+        $idx = [int]$Monitor
+        if ($idx -lt 0 -or $idx -ge $screens.Count) {
+            throw "monitor index $idx out of range (0..$($screens.Count - 1))"
+        }
+        $chosen = $screens[$idx]
+    } else {
+        throw "invalid -Monitor value '$Monitor' (expected primary, secondary, or 0-based index)"
+    }
+    $b = $chosen.Bounds
+    $script:MonitorBounds = [ordered]@{ x = $b.X; y = $b.Y; width = $b.Width; height = $b.Height; primary = $chosen.Primary; device = $chosen.DeviceName }
+    $result.targetMonitor = $chosen.DeviceName
+    $result.monitorBounds = $script:MonitorBounds
+    $result.fallbackUsed = $fallback
+}
+
 function Save-Screenshot {
     param([string]$Name)
     Add-Type -AssemblyName System.Drawing
-    $w = [BloodProbeNative]::GetSystemMetrics(0)
-    $h = [BloodProbeNative]::GetSystemMetrics(1)
+    $b = $script:MonitorBounds
+    $x = if ($null -ne $b) { [int]$b.x } else { 0 }
+    $y = if ($null -ne $b) { [int]$b.y } else { 0 }
+    $w = if ($null -ne $b) { [int]$b.width } else { [BloodProbeNative]::GetSystemMetrics(0) }
+    $h = if ($null -ne $b) { [int]$b.height } else { [BloodProbeNative]::GetSystemMetrics(1) }
     if ($w -le 0 -or $h -le 0) { return $false }
     $bmp = New-Object -TypeName System.Drawing.Bitmap -ArgumentList $w, $h
     try {
         $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+        $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
         $g.Dispose()
         $path = Join-Path $OutDir $Name
         $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
@@ -313,6 +355,12 @@ try {
         Write-Probe
         Write-Host $result.reason
         exit 0
+    }
+    Resolve-TargetMonitor
+    if (-not $script:MonitorBounds.primary) {
+        $cx = [int]($script:MonitorBounds.x + ($script:MonitorBounds.width / 2))
+        $cy = [int]($script:MonitorBounds.y + ($script:MonitorBounds.height / 2))
+        $null = [BloodProbeNative]::SetCursorPos($cx, $cy)
     }
 
     $proc = Start-Process -FilePath $Exe -PassThru

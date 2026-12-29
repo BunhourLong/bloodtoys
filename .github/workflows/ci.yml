@@ -41,6 +41,8 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
+          git diff --exit-code package.lock
           blood check --frozen
           blood lint
           blood test
@@ -144,6 +146,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "lld-link --version failed ($LASTEXITCODE)" }
           blood --version
           if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed ($LASTEXITCODE)" }
+          git diff --exit-code package.lock
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch modified package.lock ($LASTEXITCODE)" }
           blood check --frozen
           if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
           blood lint
