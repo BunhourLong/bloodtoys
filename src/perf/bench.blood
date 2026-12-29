@@ -1,0 +1,19 @@
+namespace bloodtoys
+
+// `blood bench -k perf` benchmark: the 8 synthetic keystrokes of P4 through the real
+// 5,000-entry scoring/filter/ranking path. One step = one full 8-keystroke sequence;
+// setup (fixture build + normalization) happens before the first `b.step()`.
+pub fn bench_perf_p4_keystrokes(mut b: std.perf.Bencher) -> u64 {
+    let batch = perf_fixture_batch()
+    let ctx = perf_p4_context(1_700_000_000u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let k: u64 = 0u64
+        while k < PERF_KEYSTROKE_COUNT {
+            let r = prepared_batch_query(batch, perf_query_key(k), ctx)
+            acc = acc.wrapping_add(perf_results_checksum(r))
+            k += 1u64
+        }
+    }
+    acc
+}

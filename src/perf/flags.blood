@@ -1,0 +1,128 @@
+namespace bloodtoys
+
+/// Internal helper modes spawned by the bench harness for P2 bursts and P5/P6 probes.
+@derive(Copy, Eq, Show)
+pub enum BenchMode {
+    Normal
+    Probe
+    Burn
+    Disk
+    Spawn
+}
+
+pub struct BenchOptions {
+    pub mode: BenchMode = .Normal
+    pub gate: bool = false
+    pub no_gpu: bool = false
+    pub quick: bool = false
+    pub json: bool = false
+    pub report: Option<str> = .None
+    pub helper_path: str = ""
+    pub helper_worker: u64 = 0u64
+}
+
+pub enum BenchParseError {
+    UnknownFlag(str)
+    MissingReportPath
+    MissingProbePath
+    MissingDiskArgs
+    InvalidWorker(str)
+}
+
+pub fn bench_usage_line() -> str {
+    "usage: BloodToys --bench [--gate] [--no-gpu] [--quick] [--json] [--report FILE]"
+}
+
+pub fn bench_parse_error_text(e: BenchParseError) -> str {
+    match e {
+        .UnknownFlag(flag) => "unknown flag: $flag",
+        .MissingReportPath => "missing value for --report",
+        .MissingProbePath => "missing value for --bench-probe",
+        .MissingDiskArgs => "missing value for --bench-disk",
+        .InvalidWorker(v) => "invalid worker id: $v",
+    }
+}
+
+/// True when `args` should be routed to the performance harness instead of the normal app CLI.
+pub fn perf_is_invocation(args: [str]) -> bool {
+    for a in args {
+        if a == "--bench" || a == "--gate" || a == "--no-gpu" || a == "--quick" || a == "--json" {
+            return true
+        }
+        if a.starts_with("--bench-") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_bench_args(args: [str]) -> Result<BenchOptions, BenchParseError> {
+    let opts = BenchOptions {}
+    if args.len() > 0u64 {
+        let first = args[0]
+        if first == "--bench-burn" {
+            opts.mode = .Burn
+            return .Ok(opts)
+        }
+        if first == "--bench-spawn" {
+            opts.mode = .Spawn
+            return .Ok(opts)
+        }
+        if first == "--bench-probe" {
+            if args.len() < 2u64 {
+                return .Err(.MissingProbePath)
+            }
+            opts.mode = .Probe
+            opts.helper_path = args[1].clone()
+            return .Ok(opts)
+        }
+        if first == "--bench-disk" {
+            if args.len() < 3u64 {
+                return .Err(.MissingDiskArgs)
+            }
+            opts.mode = .Disk
+            opts.helper_path = args[1].clone()
+            let worker: u64 = try {
+                std.text.parse_u64(args[2])?
+            } catch {
+                std.Malformed { .. } => return .Err(.InvalidWorker(args[2].clone())),
+                std.Overflow { .. } => return .Err(.InvalidWorker(args[2].clone())),
+            }
+            opts.helper_worker = worker
+            return .Ok(opts)
+        }
+    }
+    let enabled = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--bench" {
+            enabled = true
+            i += 1u64
+        } else if a == "--gate" {
+            opts.gate = true
+            i += 1u64
+        } else if a == "--no-gpu" {
+            opts.no_gpu = true
+            i += 1u64
+        } else if a == "--quick" {
+            opts.quick = true
+            i += 1u64
+        } else if a == "--json" {
+            opts.json = true
+            i += 1u64
+        } else if a == "--report" {
+            if i + 1u64 >= args.len() {
+                return .Err(.MissingReportPath)
+            }
+            opts.report = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            return .Err(.UnknownFlag(a.clone()))
+        }
+    }
+    if !enabled {
+        return .Err(.UnknownFlag(args[0].clone()))
+    }
+    .Ok(opts)
+}

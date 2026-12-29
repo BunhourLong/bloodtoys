@@ -1,0 +1,602 @@
+namespace bloodtoys
+
+/// MiB used for the "MB" rows of the budget tables.
+pub const PERF_MIB_BYTES: u64 = 1_048_576u64
+
+/// Default sample counts (scaled down by `--quick`).
+pub const PERF_P1_CYCLES: u64 = 200u64
+pub const PERF_P1_CYCLES_QUICK: u64 = 20u64
+pub const PERF_P4_ROUNDS: u64 = 100u64
+pub const PERF_P4_ROUNDS_QUICK: u64 = 10u64
+pub const PERF_P5_STARTS: u64 = 5u64
+pub const PERF_P11_CYCLES: u64 = 1_000u64
+pub const PERF_P11_CYCLES_QUICK: u64 = 100u64
+pub const PERF_HIDDEN_SETTLE_MS: u64 = 10_000u64
+pub const PERF_HIDDEN_MEASURE_MS: u64 = 60_000u64
+pub const PERF_QUICK_SETTLE_MS: u64 = 1_000u64
+pub const PERF_QUICK_MEASURE_MS: u64 = 5_000u64
+pub const PERF_VISIBLE_SETTLE_MS: u64 = 5_000u64
+pub const PERF_VISIBLE_MEASURE_MS: u64 = 10_000u64
+pub const PERF_QUICK_VISIBLE_SETTLE_MS: u64 = 1_000u64
+pub const PERF_QUICK_VISIBLE_MEASURE_MS: u64 = 2_000u64
+
+@derive(Copy, Eq, Show)
+pub enum MetricStatus {
+    Pass
+    Fail
+    Skipped
+}
+
+pub fn metric_status_name(s: MetricStatus) -> str {
+    match s {
+        .Pass => "pass",
+        .Fail => "fail",
+        .Skipped => "skipped",
+    }
+}
+
+pub fn metric_status_badge(s: MetricStatus) -> str {
+    match s {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .Skipped => "SKIPPED",
+    }
+}
+
+/// One row of the performance report. Percentile fields and `value` are in `unit`.
+pub struct MetricRow {
+    pub id: str
+    pub name: str
+    pub unit: str
+    pub samples: u64
+    pub p50: f64
+    pub p95: f64
+    pub p99: f64
+    pub value: f64
+    pub target: str
+    pub gate: str
+    pub status: MetricStatus
+    pub placeholder: bool = false
+    pub source: str = "real-hardware"
+    pub reason: str = ""
+    pub detail: str = ""
+}
+
+/// JSON shape of one metric row written by `--json` (`std.json.encode` escapes strings).
+@derive(std.Json)
+pub struct MetricJson {
+    pub id: str
+    pub name: str
+    pub unit: str
+    pub samples: u64
+    pub p50: f64
+    pub p95: f64
+    pub p99: f64
+    pub value: f64
+    pub target: str
+    pub gate: str
+    pub status: str
+    pub placeholder: bool
+    pub source: str
+    pub reason: str
+    pub detail: str
+}
+
+pub fn metric_row_json(row: MetricRow) -> MetricJson {
+    MetricJson {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        unit: row.unit.clone(),
+        samples: row.samples,
+        p50: row.p50,
+        p95: row.p95,
+        p99: row.p99,
+        value: row.value,
+        target: row.target.clone(),
+        gate: row.gate.clone(),
+        status: metric_status_name(row.status).clone(),
+        placeholder: row.placeholder,
+        source: row.source.clone(),
+        reason: row.reason.clone(),
+        detail: row.detail.clone(),
+    }
+}
+
+/// Harness environment flags.
+@derive(Copy, Eq, Show)
+pub struct BenchEnvironment {
+    pub windows: bool = false
+    pub ci: bool = false
+    pub no_gpu: bool = false
+    pub quick: bool = false
+}
+
+fn env_is_true(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s == "1" || s == "true" || s == "TRUE" || s == "True",
+        .None => false,
+    }
+}
+
+pub fn bench_ci_flag(github_actions: Option<str>, ci: Option<str>) -> bool {
+    env_is_true(github_actions) || env_is_true(ci)
+}
+
+priv fn bench_environment(windows: bool, ci: bool, no_gpu: bool, quick: bool) -> BenchEnvironment {
+    BenchEnvironment { windows, ci, no_gpu, quick }
+}
+
+pub fn bench_p1_cycles(env: BenchEnvironment) -> u64 {
+    if env.quick { PERF_P1_CYCLES_QUICK } else { PERF_P1_CYCLES }
+}
+
+pub fn bench_p4_rounds(env: BenchEnvironment) -> u64 {
+    if env.quick { PERF_P4_ROUNDS_QUICK } else { PERF_P4_ROUNDS }
+}
+
+pub fn bench_p11_cycles(env: BenchEnvironment) -> u64 {
+    if env.quick { PERF_P11_CYCLES_QUICK } else { PERF_P11_CYCLES }
+}
+
+pub fn bench_hidden_settle_ms(env: BenchEnvironment) -> u64 {
+    if env.quick { PERF_QUICK_SETTLE_MS } else { PERF_HIDDEN_SETTLE_MS }
+}
+
+pub fn bench_hidden_measure_ms(env: BenchEnvironment) -> u64 {
+    if env.quick { PERF_QUICK_MEASURE_MS } else { PERF_HIDDEN_MEASURE_MS }
+}
+
+pub fn bench_visible_settle_ms(env: BenchEnvironment) -> u64 {
+    if env.quick { PERF_QUICK_VISIBLE_SETTLE_MS } else { PERF_VISIBLE_SETTLE_MS }
+}
+
+pub fn bench_visible_measure_ms(env: BenchEnvironment) -> u64 {
+    if env.quick { PERF_QUICK_VISIBLE_MEASURE_MS } else { PERF_VISIBLE_MEASURE_MS }
+}
+
+/// On CI, rows that require a real GPU/visible desktop are reported as `skipped (ci)`.
+pub fn bench_ci_skips_real_hardware_rows(env: BenchEnvironment) -> bool {
+    env.windows && env.ci
+}
+
+/// Timer/duration quantile index (nearest-rank) for `permille` in 0..=1000 over `n` samples.
+pub fn perf_quantile_index(n: u64, permille: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    let rank = (n * permille + 999u64) / 1_000u64
+    if rank < 1u64 {
+        0u64
+    } else {
+        let idx = rank - 1u64
+        if idx >= n { n - 1u64 } else { idx }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PerfDistribution {
+    pub samples: u64 = 0u64
+    pub p50_ns: u64 = 0u64
+    pub p95_ns: u64 = 0u64
+    pub p99_ns: u64 = 0u64
+}
+
+pub fn perf_distribution_ns(mut durations: Vec<u64>) -> PerfDistribution {
+    let n = durations.len()
+    if n == 0u64 {
+        return PerfDistribution {}
+    }
+    durations.sort_u64()
+    PerfDistribution {
+        samples: n,
+        p50_ns: durations[perf_quantile_index(n, 500u64)],
+        p95_ns: durations[perf_quantile_index(n, 950u64)],
+        p99_ns: durations[perf_quantile_index(n, 990u64)],
+    }
+}
+
+pub fn perf_ms_f64(ns: u64) -> f64 { ns_to_ms_f64(ns) }
+pub fn perf_mb_f64(bytes: u64) -> f64 { bytes_to_mb_f64(bytes) }
+
+/// Gate thresholds from `plan/spec.md#4-performance-budgets`.
+pub fn perf_p1_gate_ok(p95_ms: f64) -> bool { p95_ms <= 50.0 }
+pub fn perf_p2_gate_ok(p95_ms: f64) -> bool { p95_ms <= 100.0 }
+pub fn perf_p3_gate_ok(violations: u64) -> bool { violations == 0u64 }
+pub fn perf_p4_gate_ok(p99_ms: f64) -> bool { p99_ms <= 33.0 }
+pub fn perf_p5_gate_ok(p50_ms: f64) -> bool { p50_ms <= 400.0 }
+pub fn perf_p6_gate_ok(p50_ms: f64) -> bool { p50_ms <= 3_000.0 }
+pub fn perf_p7_gate_ok(cpu_ms: f64) -> bool { cpu_ms <= 50.0 }
+pub fn perf_p8_gate_ok(disk_bytes: u64, growth_bytes: u64) -> bool {
+    disk_bytes == 0u64 && growth_bytes == 0u64
+}
+pub fn perf_p9_gate_ok(private_bytes: u64) -> bool { private_bytes <= 35u64 * PERF_MIB_BYTES }
+pub fn perf_p10_gate_ok(private_bytes: u64) -> bool { private_bytes <= 75u64 * PERF_MIB_BYTES }
+pub fn perf_p11_gate_ok(growth_bytes: u64) -> bool { growth_bytes <= 5u64 * PERF_MIB_BYTES }
+pub fn perf_p12_gate_ok(size_bytes: u64) -> bool { size_bytes <= 15u64 * PERF_MIB_BYTES }
+
+/// Row constructors. `ok` is the hard-gate verdict.
+priv fn perf_ms_row(
+    id: str, name: str, samples: u64,
+    p50_ns: u64, p95_ns: u64, p99_ns: u64, value_ns: u64,
+    target: str, gate: str, ok: bool,
+    placeholder: bool, source: str, detail: str,
+) -> MetricRow {
+    MetricRow {
+        id: id.clone(),
+        name: name.clone(),
+        unit: "ms",
+        samples,
+        p50: perf_ms_f64(p50_ns),
+        p95: perf_ms_f64(p95_ns),
+        p99: perf_ms_f64(p99_ns),
+        value: perf_ms_f64(value_ns),
+        target: target.clone(),
+        gate: gate.clone(),
+        status: if ok { .Pass } else { .Fail },
+        placeholder,
+        source: source.clone(),
+        reason: "",
+        detail: detail.clone(),
+    }
+}
+
+pub fn perf_ms_value_row(
+    id: str, name: str, value_ns: u64,
+    target: str, gate: str, ok: bool,
+    source: str, detail: str,
+) -> MetricRow {
+    perf_ms_row(id, name, 1u64, value_ns, value_ns, value_ns, value_ns, target, gate, ok, false, source, detail)
+}
+
+priv fn perf_count_row(
+    id: str, name: str, unit: str, samples: u64, value: u64,
+    target: str, gate: str, ok: bool,
+    placeholder: bool, source: str, detail: str,
+) -> MetricRow {
+    let v = value.to_f64()
+    MetricRow {
+        id: id.clone(),
+        name: name.clone(),
+        unit: unit.clone(),
+        samples,
+        p50: v,
+        p95: v,
+        p99: v,
+        value: v,
+        target: target.clone(),
+        gate: gate.clone(),
+        status: if ok { .Pass } else { .Fail },
+        placeholder,
+        source: source.clone(),
+        reason: "",
+        detail: detail.clone(),
+    }
+}
+
+pub fn perf_mb_row(
+    id: str, name: str, value_bytes: u64,
+    target: str, gate: str, ok: bool,
+    source: str, detail: str,
+) -> MetricRow {
+    let mb = perf_mb_f64(value_bytes)
+    MetricRow {
+        id: id.clone(),
+        name: name.clone(),
+        unit: "MB",
+        samples: 1u64,
+        p50: mb,
+        p95: mb,
+        p99: mb,
+        value: mb,
+        target: target.clone(),
+        gate: gate.clone(),
+        status: if ok { .Pass } else { .Fail },
+        placeholder: false,
+        source: source.clone(),
+        reason: "",
+        detail: detail.clone(),
+    }
+}
+
+priv fn perf_skipped_row(
+    id: str, reason: str, placeholder: bool, source: str,
+) -> MetricRow {
+    MetricRow {
+        id: id.clone(),
+        name: perf_row_title(id).clone(),
+        unit: perf_row_unit(id).clone(),
+        samples: 0u64,
+        p50: 0.0,
+        p95: 0.0,
+        p99: 0.0,
+        value: 0.0,
+        target: perf_row_target(id).clone(),
+        gate: perf_row_gate(id).clone(),
+        status: .Skipped,
+        placeholder,
+        source: source.clone(),
+        reason: reason.clone(),
+        detail: "",
+    }
+}
+
+pub fn perf_row_title(id: str) -> str {
+    if id == "P1" { return "Hotkey -> panel visible (warm)" }
+    if id == "P2" { return "Hotkey -> panel visible (startup burst)" }
+    if id == "P3" { return "First frame usable" }
+    if id == "P4" { return "Keystroke -> results (5,000 apps)" }
+    if id == "P5" { return "Cold start -> panel warmed" }
+    if id == "P6" { return "Process start -> index ready" }
+    if id == "P7" { return "Hidden idle 60 s CPU" }
+    if id == "P8" { return "Hidden idle 60 s disk/memory growth" }
+    if id == "P9" { return "Hidden private working set after trim" }
+    if id == "P10" { return "Visible idle private working set" }
+    if id == "P11" { return "Show/type/hide private growth" }
+    if id == "P12" { return "BloodToys.exe size on disk" }
+    "PowerToys Run comparison"
+}
+
+pub fn perf_row_unit(id: str) -> str {
+    if id == "P3" { return "violations" }
+    if id == "P8" { return "B" }
+    if id == "P9" || id == "P10" || id == "P11" || id == "P12" { return "MB" }
+    if id == "P13" { return "manual" }
+    "ms"
+}
+
+pub fn perf_row_target(id: str) -> str {
+    if id == "P1" { return "p50 <= 16 ms / p95 <= 33 ms" }
+    if id == "P2" { return "p95 <= 50 ms" }
+    if id == "P3" { return "always usable" }
+    if id == "P4" { return "p95 <= 8 ms / p99 <= 16 ms" }
+    if id == "P5" { return "<= 200 ms" }
+    if id == "P6" { return "<= 1000 ms" }
+    if id == "P7" { return "0 ms over 60 s" }
+    if id == "P8" { return "0 B disk / 0 B growth" }
+    if id == "P9" { return "<= 20 MB" }
+    if id == "P10" { return "<= 45 MB" }
+    if id == "P11" { return "<= 2 MB" }
+    if id == "P12" { return "<= 8 MB" }
+    ">= 5x faster; <= 1/4 RAM"
+}
+
+pub fn perf_row_gate(id: str) -> str {
+    if id == "P1" { return "p95 <= 50 ms" }
+    if id == "P2" { return "p95 <= 100 ms" }
+    if id == "P3" { return "0 violations" }
+    if id == "P4" { return "p99 <= 33 ms" }
+    if id == "P5" { return "<= 400 ms" }
+    if id == "P6" { return "<= 3000 ms" }
+    if id == "P7" { return "<= 50 ms over 60 s" }
+    if id == "P8" { return "no periodic write or growth" }
+    if id == "P9" { return "<= 35 MB" }
+    if id == "P10" { return "<= 75 MB" }
+    if id == "P11" { return "<= 5 MB" }
+    if id == "P12" { return "<= 15 MB" }
+    "beat PowerToys Run on both (manual)"
+}
+
+pub fn perf_skipped_not_windows(id: str, placeholder: bool) -> MetricRow {
+    perf_skipped_row(id, "skipped (not windows)", placeholder, "not-windows")
+}
+
+pub fn perf_skipped_ci(id: str, reason: str) -> MetricRow {
+    perf_skipped_row(id, reason, id == "P6", "ci-runner")
+}
+
+pub fn perf_skipped_manual() -> MetricRow {
+    perf_skipped_row("P13", "skipped (manual): see docs/performance.md", false, "manual")
+}
+
+/// Builds P4's row from the measured distribution.
+pub fn perf_p4_row(dist: PerfDistribution, source: str, detail: str) -> MetricRow {
+    let p99_ms = perf_ms_f64(dist.p99_ns)
+    perf_ms_row(
+        "P4", perf_row_title("P4"), dist.samples,
+        dist.p50_ns, dist.p95_ns, dist.p99_ns, dist.p99_ns,
+        perf_row_target("P4"), perf_row_gate("P4"), perf_p4_gate_ok(p99_ms),
+        false, source, detail,
+    )
+}
+
+/// All non-placeholder, non-skipped rows that failed their hard gate.
+pub fn perf_gate_failures(rows: [MetricRow]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        if !r.placeholder && r.status is .Fail {
+            out.push(r.id.clone())
+        }
+    }
+    out
+}
+
+priv fn perf_gate_pass(rows: [MetricRow]) -> bool {
+    perf_gate_failures(rows).len() == 0u64
+}
+
+/// Exit code for a finished bench run: 2 when the environment could not run the suite, otherwise
+/// 0 unless `--gate` was requested and a non-placeholder hard gate failed.
+priv fn perf_exit_code(rows: [MetricRow], gate_requested: bool, env_error: bool) -> u8 {
+    if env_error {
+        return 2u8
+    }
+    if !gate_requested {
+        return 0u8
+    }
+    if perf_gate_failures(rows).len() > 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn perf_failing_ids_text(rows: [MetricRow]) -> str {
+    let out = ""
+    let first = true
+    for r in rows {
+        if !r.placeholder && r.status is .Fail {
+            if !first {
+                out.push(", ")
+            }
+            out.push(r.id)
+            first = false
+        }
+    }
+    out
+}
+
+/// Number formatting without locale or float surprises: fixed decimals with round-half-up.
+pub fn perf_push_fixed(mut out: str, x: f64, decimals: u64) {
+    let safe = if std.f64.is_finite(x) && x >= 0.0 { x } else { 0.0 }
+    let scale: u64 = if decimals == 0u64 { 1u64 } else if decimals == 1u64 { 10u64 } else if decimals == 2u64 { 100u64 } else { 1_000u64 }
+    let scaled = std.f64.round(safe * scale.to_f64()).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    std.text.push_u64(mut out, whole)
+    if decimals == 0u64 {
+        return
+    }
+    out.push(".")
+    let div: u64 = scale / 10u64
+    while div > 0u64 {
+        let digit = (frac / div) % 10u64
+        std.text.push_u64(mut out, digit)
+        div /= 10u64
+    }
+}
+
+fn perf_unit_decimals(unit: str) -> u64 {
+    if unit == "MB" { 2u64 } else if unit == "ms" { 3u64 } else { 0u64 }
+}
+
+fn perf_push_num(mut out: str, value: f64, unit: str) {
+    perf_push_fixed(mut out, value, perf_unit_decimals(unit))
+}
+
+fn perf_push_pad(mut out: str, column: str, width: u64) {
+    out.push(column)
+    let n = column.len()
+    if n >= width {
+        out.push(" ")
+        return
+    }
+    let i = n
+    while i < width {
+        out.push(" ")
+        i += 1u64
+    }
+}
+
+/// Human-readable report table. Contains every row, its value(s), target, gate, status and any
+/// placeholder/skip/detail annotations, plus the gate summary.
+pub fn format_perf_report(rows: [MetricRow], env: BenchEnvironment, gate_requested: bool) -> str {
+    let out = std.text.with_capacity(4096)
+    out.push("BloodToys performance bench")
+    out.push(if env.windows { " (windows" } else { " (not windows" })
+    if env.ci { out.push(", ci") }
+    if env.no_gpu { out.push(", no-gpu") }
+    if env.quick { out.push(", quick") }
+    out.push(")\n")
+    perf_push_pad(mut out, "ID", 5u64)
+    perf_push_pad(mut out, "metric", 39u64)
+    perf_push_pad(mut out, "measured", 36u64)
+    perf_push_pad(mut out, "target", 31u64)
+    perf_push_pad(mut out, "gate", 32u64)
+    out.push("status\n")
+    let passes: u64 = 0u64
+    let fails: u64 = 0u64
+    let placeholder_fails: u64 = 0u64
+    let skipped: u64 = 0u64
+    for r in rows {
+        perf_push_pad(mut out, r.id, 5u64)
+        perf_push_pad(mut out, r.name, 39u64)
+        let measured = ""
+        match r.status {
+            .Skipped => measured.push("-"),
+            _ => {
+                if r.unit == "ms" && (r.id == "P1" || r.id == "P2" || r.id == "P4") {
+                    measured.push("p50=")
+                    perf_push_num(mut measured, r.p50, r.unit)
+                    measured.push(" p95=")
+                    perf_push_num(mut measured, r.p95, r.unit)
+                    measured.push(" p99=")
+                    perf_push_num(mut measured, r.p99, r.unit)
+                    measured.push(" ")
+                    measured.push(r.unit)
+                } else if r.unit == "ms" && (r.id == "P5" || r.id == "P6") {
+                    measured.push("p50=")
+                    perf_push_num(mut measured, r.p50, r.unit)
+                    measured.push(" p95=")
+                    perf_push_num(mut measured, r.p95, r.unit)
+                    measured.push(" p99=")
+                    perf_push_num(mut measured, r.p99, r.unit)
+                    measured.push(" ")
+                    measured.push(r.unit)
+                } else {
+                    perf_push_num(mut measured, r.value, r.unit)
+                    measured.push(" ")
+                    measured.push(r.unit)
+                }
+            }
+        }
+        perf_push_pad(mut out, measured, 36u64)
+        perf_push_pad(mut out, r.target, 31u64)
+        perf_push_pad(mut out, r.gate, 32u64)
+        match r.status {
+            .Pass => { out.push("PASS"); passes += 1u64 }
+            .Fail => {
+                out.push("FAIL")
+                if r.placeholder { placeholder_fails += 1u64 } else { fails += 1u64 }
+            }
+            .Skipped => { out.push("SKIPPED"); skipped += 1u64 }
+        }
+        if r.placeholder { out.push(" [placeholder]") }
+        if r.status is .Skipped && r.reason.len() > 0u64 {
+            out.push(" ")
+            out.push(r.reason)
+        }
+        if r.detail.len() > 0u64 {
+            out.push(" (")
+            out.push(r.detail)
+            out.push(")")
+        }
+        out.push("\n")
+    }
+    out.push("\nsummary: ")
+    std.text.push_u64(mut out, passes)
+    out.push(" pass, ")
+    std.text.push_u64(mut out, fails)
+    out.push(" fail, ")
+    std.text.push_u64(mut out, skipped)
+    out.push(" skipped")
+    if placeholder_fails > 0u64 {
+        out.push(", ")
+        std.text.push_u64(mut out, placeholder_fails)
+        out.push(" placeholder fail(s) not gated")
+    }
+    out.push("; ")
+    let failures = perf_gate_failures(rows)
+    if failures.len() > 0u64 {
+        out.push("gate: FAIL (failing: ")
+        out.push(perf_failing_ids_text(rows))
+        out.push(")")
+    } else if gate_requested {
+        out.push("gate: PASS")
+    } else {
+        out.push("gate: not requested")
+    }
+    out.push("\n")
+    out
+}
+
+/// `--json` output: one JSON object per metric inside a top-level array.
+pub fn format_perf_json(rows: [MetricRow]) -> str {
+    let out = std.text.with_capacity(4096)
+    out.push("[")
+    let first = true
+    for r in rows {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(std.json.encode(metric_row_json(r)))
+    }
+    out.push("]")
+    out
+}

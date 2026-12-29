@@ -1,0 +1,45 @@
+namespace bloodtoys
+
+test "filetime and cpu conversions add kernel and user ticks" {
+    assert filetime_to_ns(0u32, 0u32) == 0u64
+    assert filetime_to_ns(1u32, 0u32) == 100u64
+    assert filetime_to_ns(0u32, 1u32) == 429_496_729_600u64
+    assert cpu_times_to_ns(10u32, 0u32, 25u32, 0u32) == 3_500u64
+    assert io_write_bytes(4_096u64) == 4_096u64
+}
+
+test "process delta is saturating and clamps memory growth to zero" {
+    let before = ProcessSample { cpu_ns: 1_000u64, disk_write_bytes: 500u64, working_set_bytes: 2_000u64, private_bytes: 1_500u64 }
+    let after = ProcessSample { cpu_ns: 4_000u64, disk_write_bytes: 900u64, working_set_bytes: 2_400u64, private_bytes: 1_000u64 }
+    let d = process_delta(before, after)
+    assert d.ok
+    assert d.cpu_ns == 3_000u64
+    assert d.disk_write_bytes == 400u64
+    assert d.working_set_bytes == 400u64
+    assert d.private_bytes == 0u64
+    let bad = ProcessSample { ok: false, cpu_ns: 10u64, disk_write_bytes: 0u64, working_set_bytes: 0u64, private_bytes: 0u64 }
+    assert !process_delta(bad, after).ok
+    assert !process_delta(before, bad).ok
+}
+
+test "fake perf counters return the scripted sample and trim is a no-op" {
+    let sample = ProcessSample { cpu_ns: 123u64, disk_write_bytes: 0u64, working_set_bytes: 4_096u64, private_bytes: 2_048u64 }
+    provide { FakePerfCounters(sample) } {
+        assert PerfCounters.sample() == sample
+        PerfCounters.trim_working_set()
+    }
+}
+
+test "bench env setup is a safe no-op on non-Windows" {
+    provide { WinPerf } {
+        perf_prepare_bench_env("bench-temp", true)
+        perf_prepare_bench_env("bench-temp", false)
+    }
+    assert true
+}
+
+test "unit conversions use MiB for MB rows" {
+    assert ns_to_ms_f64(1_500_000u64) == 1.5
+    assert bytes_to_mb_f64(PERF_MIB_BYTES) == 1.0
+    assert bytes_to_mb_f64(PERF_MIB_BYTES / 2u64) == 0.5
+}

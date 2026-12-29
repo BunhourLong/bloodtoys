@@ -167,6 +167,42 @@ jobs:
             throw "selftest.txt does not contain 'selftest: ok'"
           }
 
+      - name: Run BloodToys.exe bench (informational, no GPU)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $exe = Join-Path (Get-Location) 'BloodToys.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--bench', '--no-gpu', '--report', 'bench-ci.txt' -WorkingDirectory (Get-Location) -PassThru
+          if (-not $p.WaitForExit(420000)) {
+            Write-Host 'bench timed out after 420 s; stopping'
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host "BloodToys.exe --bench exit code: $($p.ExitCode)"
+          if (Test-Path -LiteralPath 'bench-ci.txt') {
+            Get-Content -LiteralPath 'bench-ci.txt'
+          } else {
+            Write-Host 'bench-ci.txt was not written'
+          }
+
+      - name: CI desktop probe (informational)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $script = Join-Path (Get-Location) 'src/perf/ci-desktop-probe.ps1'
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File $script -Exe (Join-Path (Get-Location) 'BloodToys.exe') -OutDir (Get-Location) -HiddenSeconds 60
+          Write-Host "desktop probe script exit code: $LASTEXITCODE"
+
+      - name: Upload bench report and desktop probe
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bloodtoys-ci-informational
+          if-no-files-found: ignore
+          path: |
+            bench-ci.txt
+            probe.json
+            probe-*.png
+
       - name: Upload BloodToys.exe
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

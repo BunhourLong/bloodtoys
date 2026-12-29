@@ -1,0 +1,184 @@
+namespace bloodtoys
+
+/// One snapshot of the current process counters used by the performance harness.
+@derive(Copy, Eq, Show)
+pub struct ProcessSample {
+    /// False when any Win32 counter call failed; gate rows must not treat zeros as measurements.
+    pub ok: bool = true
+    /// Total CPU time (kernel + user) consumed by the process so far, in nanoseconds.
+    pub cpu_ns: u64 = 0u64
+    /// Bytes written by the process (file/device writes), from `GetProcessIoCounters`.
+    pub disk_write_bytes: u64 = 0u64
+    /// Current working set size in bytes.
+    pub working_set_bytes: u64 = 0u64
+    /// Current private bytes (commit, `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage`) in bytes.
+    pub private_bytes: u64 = 0u64
+}
+
+/// Converts a Win32 `FILETIME` pair (100 ns ticks since 1601) to nanoseconds.
+pub fn filetime_to_ns(low: u32, high: u32) -> u64 {
+    let ticks = (high.to_u64() << 32u64) | low.to_u64()
+    ticks * 100u64
+}
+
+/// Combines the kernel and user `FILETIME` values returned by `GetProcessTimes` into CPU nanoseconds.
+pub fn cpu_times_to_ns(kernel_low: u32, kernel_high: u32, user_low: u32, user_high: u32) -> u64 {
+    filetime_to_ns(kernel_low, kernel_high).wrapping_add(filetime_to_ns(user_low, user_high))
+}
+
+/// Pure conversion of the Win32 `IO_COUNTERS` write-transfer counter into `ProcessSample` disk bytes.
+pub fn io_write_bytes(write_transfer_count: u64) -> u64 { write_transfer_count }
+
+/// Platform counter service. `LivePerfCounters` reads the current process on Windows; the fake
+/// returns scripted snapshots so gate and report tests stay host-independent.
+pub shareable service PerfCounters {
+    fn sample() -> ProcessSample
+    fn trim_working_set()
+}
+
+pub layer FakePerfCounters(snapshot: ProcessSample): PerfCounters {
+    fn sample() -> ProcessSample { snapshot }
+    fn trim_working_set() {}
+}
+
+pub layer LivePerfCounters: PerfCounters needs { WinPerf } {
+    fn sample() -> ProcessSample { live_process_sample() }
+    fn trim_working_set() { live_trim_working_set() }
+}
+
+/// Win32 `FILETIME` (8 bytes).
+@repr(C) @derive(Copy)
+pub struct WinFileTime {
+    low: u32 = 0u32
+    high: u32 = 0u32
+}
+
+/// Win32 `IO_COUNTERS` (48 bytes).
+@repr(C) @derive(Copy)
+pub struct WinIoCounters {
+    read_ops: u64 = 0u64
+    write_ops: u64 = 0u64
+    other_ops: u64 = 0u64
+    read_bytes: u64 = 0u64
+    write_bytes: u64 = 0u64
+    other_bytes: u64 = 0u64
+}
+
+/// Win32 `PROCESS_MEMORY_COUNTERS_EX` (80 bytes on x64).
+@repr(C)
+pub struct WinProcessMemoryCountersEx {
+    cb: u32 = 80u32
+    page_faults: u32 = 0u32
+    peak_working_set: u64 = 0u64
+    working_set: u64 = 0u64
+    quota_peak_paged: u64 = 0u64
+    quota_paged: u64 = 0u64
+    quota_peak_nonpaged: u64 = 0u64
+    quota_nonpaged: u64 = 0u64
+    pagefile: u64 = 0u64
+    peak_pagefile: u64 = 0u64
+    private_usage: u64 = 0u64
+}
+
+/// Process counters FFI. Only Windows links these symbols (`psapi` + `kernel32`).
+shareable extern service WinPerf {
+    @target(os = "windows")
+    fn GetCurrentProcess() -> u64 = "GetCurrentProcess"
+    @target(os = "windows")
+    fn GetProcessTimes(h: u64, mut creation: WinFileTime, mut exit: WinFileTime, mut kernel: WinFileTime, mut user: WinFileTime) -> i32 = "GetProcessTimes"
+    @target(os = "windows")
+    fn GetProcessIoCounters(h: u64, mut counters: WinIoCounters) -> i32 = "GetProcessIoCounters"
+    @target(os = "windows")
+    fn GetProcessMemoryInfo(h: u64, mut counters: WinProcessMemoryCountersEx, cb: u32) -> i32 = "GetProcessMemoryInfo"
+    @target(os = "windows")
+    fn EmptyWorkingSet(h: u64) -> i32 = "EmptyWorkingSet"
+    @target(os = "windows")
+    fn SetEnvironmentVariableA(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "SetEnvironmentVariableA"
+}
+
+pub fn live_process_sample() -> ProcessSample needs { WinPerf } {
+    if !(std.os.target() is .Windows) {
+        return ProcessSample {}
+    }
+    let h = WinPerf.GetCurrentProcess()
+    let creation = WinFileTime {}
+    let exit = WinFileTime {}
+    let kernel = WinFileTime {}
+    let user = WinFileTime {}
+    let times_ok = WinPerf.GetProcessTimes(h, mut creation, mut exit, mut kernel, mut user) != 0i32
+    let cpu_ns = if times_ok {
+        cpu_times_to_ns(kernel.low, kernel.high, user.low, user.high)
+    } else {
+        0u64
+    }
+    let io = WinIoCounters {}
+    let io_ok = WinPerf.GetProcessIoCounters(h, mut io) != 0i32
+    let disk_write_bytes = if io_ok { io_write_bytes(io.write_bytes) } else { 0u64 }
+    let mem = WinProcessMemoryCountersEx {}
+    let mem_ok = WinPerf.GetProcessMemoryInfo(h, mut mem, 80u32) != 0i32
+    ProcessSample {
+        ok: times_ok && io_ok && mem_ok,
+        cpu_ns,
+        disk_write_bytes,
+        working_set_bytes: if mem_ok { mem.working_set } else { 0u64 },
+        private_bytes: if mem_ok { mem.private_usage } else { 0u64 },
+    }
+}
+
+pub fn live_trim_working_set() needs { WinPerf } {
+    if std.os.target() is .Windows {
+        let h = WinPerf.GetCurrentProcess()
+        let _ = WinPerf.EmptyWorkingSet(h)
+    }
+}
+
+fn perf_set_env_win(name: std.ffi.CStr, value: str) needs { WinPerf, std.mem.Arena } {
+    let val_opt: Option<std.ffi.CStr> = try {
+        Option.Some(std.ffi.CStr.from_str(value)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match val_opt {
+        .Some(v) => {
+            let _ = WinPerf.SetEnvironmentVariableA(name, v)
+        }
+        .None => (),
+    }
+}
+
+/// Points the bench and its child probes at the bench temp directory and disables trace logging so
+/// `--bench` can never read/write the user's real config, history or log folders. Also sets
+/// `BLOOD_UI_PREFER_WARP=1` for `--no-gpu` before any panel window opens. No-op off Windows.
+pub fn perf_prepare_bench_env(bench_dir: str, no_gpu: bool) needs { WinPerf } {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.mem.Arena } {
+        perf_set_env_win(c"BLOODTOYS_TRACE", "0")
+        perf_set_env_win(c"BLOODTOYS_CONFIG_DIR", bench_dir)
+        let history_path = std.path.join(bench_dir, "history")
+        perf_set_env_win(c"BLOODTOYS_HISTORY_FILE", history_path)
+        let log_path = std.path.join(bench_dir, "bloodtoys.log")
+        perf_set_env_win(c"BLOODTOYS_LOG_FILE", log_path)
+        if no_gpu {
+            perf_set_env_win(c"BLOOD_UI_PREFER_WARP", "1")
+        }
+    }
+}
+
+/// Pure delta of two snapshots: CPU/disk deltas are saturating, memory growth is clamped at zero.
+pub fn process_delta(before: ProcessSample, after: ProcessSample) -> ProcessSample {
+    ProcessSample {
+        ok: before.ok && after.ok,
+        cpu_ns: after.cpu_ns.saturating_sub(before.cpu_ns),
+        disk_write_bytes: after.disk_write_bytes.saturating_sub(before.disk_write_bytes),
+        working_set_bytes: after.working_set_bytes.saturating_sub(before.working_set_bytes),
+        private_bytes: after.private_bytes.saturating_sub(before.private_bytes),
+    }
+}
+
+/// Converts CPU nanoseconds to milliseconds.
+pub fn ns_to_ms_f64(ns: u64) -> f64 { ns.to_f64() / 1_000_000.0 }
+
+/// Converts bytes to MiB ("MB" in the budget tables).
+pub fn bytes_to_mb_f64(bytes: u64) -> f64 { bytes.to_f64() / 1_048_576.0 }

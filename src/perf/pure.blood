@@ -1,0 +1,95 @@
+namespace bloodtoys
+
+// Pure P4 keystroke path over the deterministic 5,000-entry launcher fixture. Setup
+// (fixture build + normalization + deterministic frecency) happens once; each timed
+// sample is one query -> rank call through the real task 06 pipeline.
+
+pub const PERF_KEYSTROKE_COUNT: u64 = 8u64
+
+/// One synthetic keystroke of the 8-key P4/P11 sequence.
+pub fn perf_query_key(i: u64) -> str {
+    if i == 0u64 { return "f" }
+    if i == 1u64 { return "fi" }
+    if i == 2u64 { return "fir" }
+    if i == 3u64 { return "fire" }
+    if i == 4u64 { return "firef" }
+    if i == 5u64 { return "firefo" }
+    if i == 6u64 { return "firefox" }
+    "firefoxx"
+}
+
+/// Deterministic frecency context matching the launcher benchmark (128 entries).
+pub fn perf_p4_context(now_unix: u64) -> Context {
+    let ctx = context_new(now_unix)
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let id = std.text.with_capacity(16)
+        id.push("app:")
+        std.text.push_u64(mut id, i)
+        let uses = (i % 9u64) + 1u64
+        let age = (i % 45u64) * 86_400u64
+        frecency_index_set_item(mut ctx.frecency, .Apps, id, FrecencyEntry {
+            uses,
+            last_used_unix: now_unix - age,
+        })
+        i += 1u64
+    }
+    ctx
+}
+
+pub fn perf_fixture_batch() -> PreparedBatch {
+    prepared_batch_new(.Apps, true, 100, 0, launch_fixture_candidates(5_000))
+}
+
+pub fn perf_results_checksum(results: [Candidate]) -> u64 {
+    let acc: u64 = results.len()
+    for r in results {
+        acc = acc.wrapping_add(r.id.len())
+        acc = acc.wrapping_add(r.title.len())
+    }
+    acc
+}
+
+/// Measures the 8 synthetic keystrokes for `rounds` rounds (8 samples per round) through the
+/// real query -> rank pipeline over the 5,000-entry fixture. One untimed warmup round first.
+pub fn perf_measure_p4(rounds: u64) -> PerfDistribution {
+    let batch = perf_fixture_batch()
+    let ctx = perf_p4_context(1_700_000_000u64)
+    let warm: u64 = 0u64
+    let k: u64 = 0u64
+    while k < PERF_KEYSTROKE_COUNT {
+        let r = prepared_batch_query(batch, perf_query_key(k), ctx)
+        warm = warm.wrapping_add(perf_results_checksum(r))
+        k += 1u64
+    }
+    warm.black_box()
+    let durations: Vec<u64> = Vec.with_capacity<u64>(rounds * PERF_KEYSTROKE_COUNT)
+    let checksum: u64 = 0u64
+    let round: u64 = 0u64
+    while round < rounds {
+        let k: u64 = 0u64
+        while k < PERF_KEYSTROKE_COUNT {
+            let q = perf_query_key(k)
+            let t0 = std.perf.now_ns()
+            let r = prepared_batch_query(batch, q, ctx)
+            let t1 = std.perf.now_ns()
+            durations.push(t1 - t0)
+            checksum = checksum.wrapping_add(perf_results_checksum(r))
+            k += 1u64
+        }
+        round += 1u64
+    }
+    checksum.black_box()
+    perf_distribution_ns(mut durations)
+}
+
+/// Number of synthetic keystrokes in one P4/P11 sequence.
+pub fn perf_keystroke_count() -> u64 {
+    PERF_KEYSTROKE_COUNT
+}
+
+/// First-frame usability check for P3: shown, empty query (default rows state), and the live
+/// presented scene has the query input focused with the three default rows laid out.
+priv fn perf_first_frame_usable(shown: bool, query_empty: bool, scene_ok: bool) -> bool {
+    shown && query_empty && scene_ok
+}

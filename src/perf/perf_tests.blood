@@ -1,0 +1,282 @@
+namespace bloodtoys
+
+test "nearest-rank quantile boundaries" {
+    assert perf_quantile_index(0u64, 500u64) == 0u64
+    assert perf_quantile_index(1u64, 500u64) == 0u64
+    assert perf_quantile_index(1u64, 999u64) == 0u64
+    assert perf_quantile_index(2u64, 500u64) == 0u64
+    assert perf_quantile_index(2u64, 950u64) == 1u64
+    assert perf_quantile_index(1_000u64, 500u64) == 499u64
+    assert perf_quantile_index(1_000u64, 950u64) == 949u64
+    assert perf_quantile_index(1_000u64, 990u64) == 989u64
+    assert perf_quantile_index(100u64, 1_000u64) == 99u64
+}
+
+test "distribution sorts samples and reports p50 p95 p99" {
+    let xs: Vec<u64> = [4_000u64, 1_000u64, 3_000u64, 2_000u64]
+    let d = perf_distribution_ns(mut xs)
+    assert d.samples == 4u64
+    assert d.p50_ns == 2_000u64
+    assert d.p95_ns == 4_000u64
+    assert d.p99_ns == 4_000u64
+    let empty: Vec<u64> = []
+    let z = perf_distribution_ns(mut empty)
+    assert z.samples == 0u64 && z.p50_ns == 0u64
+}
+
+test "gate thresholds match the budget table and pass at the boundary" {
+    assert perf_p1_gate_ok(50.0) && !perf_p1_gate_ok(50.001)
+    assert perf_p2_gate_ok(100.0) && !perf_p2_gate_ok(100.001)
+    assert perf_p3_gate_ok(0u64) && !perf_p3_gate_ok(1u64)
+    assert perf_p4_gate_ok(33.0) && !perf_p4_gate_ok(33.001)
+    assert perf_p5_gate_ok(400.0) && !perf_p5_gate_ok(400.001)
+    assert perf_p6_gate_ok(3_000.0) && !perf_p6_gate_ok(3_000.001)
+    assert perf_p7_gate_ok(50.0) && !perf_p7_gate_ok(50.001)
+    assert perf_p8_gate_ok(0u64, 0u64) && !perf_p8_gate_ok(1u64, 0u64) && !perf_p8_gate_ok(0u64, 1u64)
+    assert perf_p9_gate_ok(35u64 * PERF_MIB_BYTES) && !perf_p9_gate_ok(35u64 * PERF_MIB_BYTES + 1u64)
+    assert perf_p10_gate_ok(75u64 * PERF_MIB_BYTES) && !perf_p10_gate_ok(75u64 * PERF_MIB_BYTES + 1u64)
+    assert perf_p11_gate_ok(5u64 * PERF_MIB_BYTES) && !perf_p11_gate_ok(5u64 * PERF_MIB_BYTES + 1u64)
+    assert perf_p12_gate_ok(15u64 * PERF_MIB_BYTES) && !perf_p12_gate_ok(15u64 * PERF_MIB_BYTES + 1u64)
+}
+
+test "fixed number formatting is deterministic" {
+    let s = ""
+    perf_push_fixed(mut s, 12.3456, 3u64)
+    assert s == "12.346"
+    let t = ""
+    perf_push_fixed(mut t, 0.0, 2u64)
+    assert t == "0.00"
+    let u = ""
+    perf_push_fixed(mut u, 1_048_576.0, 0u64)
+    assert u == "1048576"
+    let v = ""
+    perf_push_fixed(mut v, 2.5, 1u64)
+    assert v == "2.5"
+}
+
+test "metric row rendering, gate failures, and exit codes" {
+    let rows: Vec<MetricRow> = [
+        perf_ms_row("P1", "Hotkey -> panel visible (warm)", 200u64, 3_000_000u64, 8_000_000u64, 12_000_000u64, 8_000_000u64, "p50 <= 16 ms / p95 <= 33 ms", "p95 <= 50 ms", true, false, "real-hardware", ""),
+        perf_p4_row(PerfDistribution { samples: 800u64, p50_ns: 200_000u64, p95_ns: 300_000u64, p99_ns: 400_000u64 }, "real-hardware", ""),
+    ]
+    assert rows[0].p50 == 3.0 && rows[0].p95 == 8.0 && rows[1].samples == 800u64
+    assert perf_gate_pass(rows.view_of())
+    assert perf_gate_failures(rows.view_of()).len() == 0u64
+    assert perf_exit_code(rows.view_of(), false, false) == 0u8
+    assert perf_exit_code(rows.view_of(), true, false) == 0u8
+    assert perf_exit_code(rows.view_of(), true, true) == 2u8
+
+    let bad: Vec<MetricRow> = [
+        perf_p4_row(PerfDistribution { samples: 8u64, p50_ns: 1_000_000u64, p95_ns: 2_000_000u64, p99_ns: 33_000_001u64 }, "real-hardware", ""),
+        perf_skipped_manual(),
+    ]
+    assert !perf_gate_pass(bad.view_of())
+    assert perf_exit_code(bad.view_of(), false, false) == 0u8
+    assert perf_exit_code(bad.view_of(), true, false) == 1u8
+    assert perf_failing_ids_text(bad.view_of()) == "P4"
+}
+
+test "placeholder rows do not fail the gate" {
+    let rows: Vec<MetricRow> = [
+        perf_ms_row("P6", "Process start -> index ready", 5u64, 9_000_000_000u64, 9_000_000_000u64, 9_000_000_000u64, 9_000_000_000u64, "<= 1000 ms", "<= 3000 ms", false, true, "real-hardware", "placeholder"),
+    ]
+    assert rows[0].status is .Fail
+    assert perf_gate_pass(rows.view_of())
+    assert perf_exit_code(rows.view_of(), true, false) == 0u8
+}
+
+test "environment helpers scale for quick mode and detect CI" {
+    assert bench_ci_flag(.Some("true"), .None)
+    assert bench_ci_flag(.None, .Some("1"))
+    assert !bench_ci_flag(.Some("false"), .None)
+    assert !bench_ci_flag(.None, .None)
+    let full = bench_environment(true, false, false, false)
+    let quick = bench_environment(true, false, false, true)
+    assert bench_p1_cycles(full) == 200u64 && bench_p1_cycles(quick) == 20u64
+    assert bench_p4_rounds(full) == 100u64 && bench_p4_rounds(quick) == 10u64
+    assert bench_p11_cycles(full) == 1_000u64 && bench_p11_cycles(quick) == 100u64
+    assert bench_hidden_settle_ms(full) == 10_000u64 && bench_hidden_settle_ms(quick) == 1_000u64
+    assert bench_hidden_measure_ms(full) == 60_000u64 && bench_hidden_measure_ms(quick) == 5_000u64
+    assert bench_visible_settle_ms(full) == 5_000u64 && bench_visible_settle_ms(quick) == 1_000u64
+    assert bench_visible_measure_ms(full) == 10_000u64 && bench_visible_measure_ms(quick) == 2_000u64
+    assert bench_ci_skips_real_hardware_rows(bench_environment(true, true, true, false))
+    assert !bench_ci_skips_real_hardware_rows(bench_environment(false, true, true, false))
+}
+
+test "report table prints values targets gates statuses and failures" {
+    let env = bench_environment(false, false, false, false)
+    let rows: Vec<MetricRow> = [
+        perf_p4_row(PerfDistribution { samples: 800u64, p50_ns: 200_000u64, p95_ns: 300_000u64, p99_ns: 400_000u64 }, "real-hardware", "real 5,000-entry pipeline"),
+        perf_skipped_not_windows("P1", false),
+        perf_skipped_manual(),
+    ]
+    let text = format_perf_report(rows.view_of(), env, true)
+    assert text.contains("BloodToys performance bench (not windows)")
+    assert text.contains("P4")
+    assert text.contains("p50=0.200 p95=0.300 p99=0.400 ms")
+    assert text.contains("PASS")
+    assert text.contains("SKIPPED skipped (not windows)")
+    assert text.contains("summary: 1 pass, 0 fail, 2 skipped; gate: PASS")
+
+    let failed: Vec<MetricRow> = [
+        perf_ms_row("P7", "Hidden idle 60 s CPU", 1u64, 80_000_000u64, 80_000_000u64, 80_000_000u64, 80_000_000u64, "0 ms over 60 s", "<= 50 ms over 60 s", false, false, "real-hardware", ""),
+    ]
+    let bad = format_perf_report(failed.view_of(), env, true)
+    assert bad.contains("FAIL")
+    assert bad.contains("gate: FAIL (failing: P7)")
+}
+
+test "json report is valid JSON with one object per metric and required fields" {
+    let rows: Vec<MetricRow> = [
+        perf_p4_row(PerfDistribution { samples: 800u64, p50_ns: 200_000u64, p95_ns: 300_000u64, p99_ns: 400_000u64 }, "real-hardware", "ok"),
+        perf_skipped_not_windows("P1", false),
+    ]
+    let text = format_perf_json(rows.view_of())
+    assert text.starts_with("[{")
+    assert text.ends_with("}]")
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let .Some(obj) = (c.next_elem()?) else {
+        assert false
+        return
+    }
+    assert obj.field("id")?.as_str()? == "P4"
+    assert obj.field("unit")?.as_str()? == "ms"
+    assert obj.field("samples")?.as_u64()? == 800u64
+    assert obj.field("status")?.as_str()? == "pass"
+    assert obj.field("target")?.as_str()? != ""
+    assert obj.field("gate")?.as_str()? != ""
+    assert obj.field("p50")?.as_f64()? > 0.0
+    assert obj.field("placeholder")?.as_bool()? == false
+    let .Some(second) = (c.next_elem()?) else {
+        assert false
+        return
+    }
+    assert second.field("status")?.as_str()? == "skipped"
+    assert (c.next_elem()? is .None)
+}
+
+test "bench flags parse combinable options and internal helper modes" {
+    let .Ok(o1) = parse_bench_args(["--bench"]) else { assert false; return }
+    assert o1.mode is .Normal && !o1.gate && !o1.no_gpu && !o1.quick && !o1.json && o1.report is .None
+    let .Ok(o2) = parse_bench_args(["--bench", "--gate", "--no-gpu", "--quick", "--json", "--report", "perf.txt"]) else { assert false; return }
+    assert o2.gate && o2.no_gpu && o2.quick && o2.json
+    match o2.report {
+        .Some(p) => assert p == "perf.txt",
+        .None => assert false,
+    }
+    let .Err(e1) = parse_bench_args(["--bench", "--report"]) else { assert false; return }
+    assert bench_parse_error_text(e1) == "missing value for --report"
+    let .Err(e2) = parse_bench_args(["--bench", "--bogus"]) else { assert false; return }
+    assert bench_parse_error_text(e2) == "unknown flag: --bogus"
+    let .Err(e3) = parse_bench_args(["--gate"]) else { assert false; return }
+    assert bench_parse_error_text(e3) == "unknown flag: --gate"
+    let .Ok(probe) = parse_bench_args(["--bench-probe", "p.txt"]) else { assert false; return }
+    assert probe.mode is .Probe && probe.helper_path == "p.txt"
+    let .Ok(burn) = parse_bench_args(["--bench-burn"]) else { assert false; return }
+    assert burn.mode is .Burn
+    let .Ok(disk) = parse_bench_args(["--bench-disk", "dir", "2"]) else { assert false; return }
+    assert disk.mode is .Disk && disk.helper_worker == 2u64
+    let .Err(e4) = parse_bench_args(["--bench-disk", "dir", "x"]) else { assert false; return }
+    assert bench_parse_error_text(e4) == "invalid worker id: x"
+    assert perf_is_invocation(["--bench"])
+    assert perf_is_invocation(["--bench", "--gate"])
+    assert perf_is_invocation(["--json"])
+    assert perf_is_invocation(["--bench-probe", "x"])
+    assert !perf_is_invocation(["--version"])
+    assert !perf_is_invocation(["--selftest", "--report", "x"])
+}
+
+test "P4 fixture path measures 8 synthetic keystrokes and is deterministic" {
+    assert perf_keystroke_count() == 8u64
+    let keys = perf_query_key(0)
+    assert keys == "f"
+    assert perf_query_key(7) == "firefoxx"
+    let batch = perf_fixture_batch()
+    let ctx = perf_p4_context(1_700_000_000u64)
+    let r1 = prepared_batch_query(batch, "fire", ctx)
+    assert r1.len() == 8u64
+    let r3 = prepared_batch_query(batch, "firefox", ctx)
+    assert r3.len() > 0u64
+    assert r3[0].title == "Firefox"
+    let r2 = prepared_batch_query(batch, "fire", ctx)
+    assert r1[0].id == r2[0].id && r1[0].title == r2[0].title
+    assert perf_results_checksum(r1) == perf_results_checksum(r2)
+    let d = perf_measure_p4(2u64)
+    assert d.samples == 16u64
+    assert d.p50_ns > 0u64 && d.p99_ns >= d.p95_ns && d.p95_ns >= d.p50_ns
+}
+
+test "first-frame usability predicate covers every P3 condition" {
+    assert perf_first_frame_usable(true, true, true)
+    assert !perf_first_frame_usable(false, true, true)
+    assert !perf_first_frame_usable(true, false, true)
+    assert !perf_first_frame_usable(true, true, false)
+}
+
+test "non-Windows rows skip Windows-only budgets and keep P13 manual" {
+    let p1 = perf_skipped_not_windows("P1", false)
+    assert p1.id == "P1" && p1.status is .Skipped && p1.reason == "skipped (not windows)"
+    let p6 = perf_skipped_not_windows("P6", true)
+    assert p6.placeholder
+    let p13 = perf_skipped_manual()
+    assert p13.id == "P13" && p13.status is .Skipped
+}
+
+@budget(max_heap_allocs: 0)
+fn perf_pure_budget_probe() {
+    assert perf_first_frame_usable(true, true, true)
+    assert perf_keystroke_count() == 8u64
+    assert perf_quantile_index(1_000u64, 950u64) == 949u64
+    assert perf_p1_gate_ok(10.0)
+    assert perf_p3_gate_ok(0u64)
+    assert metric_status_name(.Pass) == "pass"
+    let _ = perf_row_unit("P10")
+}
+
+test "pure performance helpers allocate nothing" {
+    perf_pure_budget_probe()
+}
+
+test "probe result format and parse round-trip" {
+    let r = ProbeResult { window: "ok", hotkey: "ok", warmed_ns: 123_456u64, index_ns: 234_567u64, error: "none" }
+    let text = format_probe_result(r)
+    assert text.contains("window=ok")
+    assert text.contains("hotkey=ok")
+    assert text.contains("warmed_ns=123456")
+    assert text.contains("index_ns=234567")
+    let parsed = parse_probe_result(text)
+    assert parsed is .Some(ProbeResult { window: "ok", hotkey: "ok", warmed_ns: 123_456u64, index_ns: 234_567u64, error: "none" })
+    assert parse_probe_result("").is_none()
+    assert parse_probe_result("garbage").is_none()
+    let bad = parse_probe_result("window=ok\nhotkey=taken\nwarmed_ns=x\nindex_ns=5\nerror=\n")
+    match bad {
+        .Some(v) => {
+            assert v.hotkey == "taken" && v.warmed_ns == 0u64 && v.index_ns == 5u64
+        }
+        .None => assert false,
+    }
+}
+
+test "CI skip row carries the skipped (ci) prefix and placeholder flag for P6" {
+    let row = perf_skipped_ci("P6", "skipped (ci): real-hardware row; CI runner has no real GPU")
+    assert row.status is .Skipped
+    assert row.placeholder
+    assert row.reason.starts_with("skipped (ci)")
+    assert row.source == "ci-runner"
+    let p1 = perf_skipped_ci("P1", "skipped (ci): no real GPU")
+    assert !p1.placeholder && p1.source == "ci-runner"
+}
+
+test "placeholder gate misses are counted separately from gated failures" {
+    let env = bench_environment(true, false, false, false)
+    let rows: Vec<MetricRow> = [
+        perf_ms_row("P6", "Process start -> index ready", 5u64, 9_000_000_000u64, 9_000_000_000u64, 9_000_000_000u64, 9_000_000_000u64, "<= 1000 ms", "<= 3000 ms", false, true, "real-hardware", "placeholder"),
+    ]
+    let text = format_perf_report(rows.view_of(), env, true)
+    assert text.contains("FAIL [placeholder]")
+    assert text.contains("0 fail")
+    assert text.contains("1 placeholder fail(s) not gated")
+    assert text.contains("gate: PASS")
+    assert perf_exit_code(rows.view_of(), true, false) == 0u8
+}

@@ -23,9 +23,15 @@ Package {
             "GetMonitorInfoW",
             "GetDpiForMonitor",
             "MessageBoxA",
+            "GetCurrentProcess",
+            "GetProcessTimes",
+            "GetProcessIoCounters",
+            "GetProcessMemoryInfo",
+            "EmptyWorkingSet",
+            "SetEnvironmentVariableA",
         ]
         windows: Link {
-            libs: ["user32", "shcore"]
+            libs: ["user32", "shcore", "psapi"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

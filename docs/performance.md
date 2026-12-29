@@ -1,10 +1,227 @@
 # Performance
 
-The full `--bench` suite, the reference-machine record block, the first baseline table and the
-PowerToys Run comparison procedure belong to task 03 (blocked on task 02's Windows checkpoint).
-This file currently carries the task 06 launcher-core section, the task 07 calculator-provider
-section, the task 10 quick-commands-provider section, and the task 12 history/frecency section.
-Task 03 will add the remaining sections and the Windows `BloodToys.exe --bench` numbers.
+Performance is a number the project can fail, not an opinion. `BloodToys.exe --bench` measures the
+budget rows of `plan/spec.md#4-performance-budgets` that are measurable now, prints PASS/FAIL
+against the hard gates, and writes a report. The first baseline and the pending Windows rows are
+below; the task 06–12 local measurements stay in their sections after the task 03 material.
+
+## How to run (task 03)
+
+```sh
+# Full gate on a real Windows 10/11 x64 desktop (free Alt+Space first):
+BloodToys.exe --bench --gate --report perf.txt
+
+# Machine-readable output: a JSON array with one object per metric
+# (id, name, unit, samples, p50, p95, p99, value, target, gate, status, placeholder, source,
+# reason, detail). Stdout is valid JSON; the report file gets the same text.
+BloodToys.exe --bench --json --report perf.json
+BloodToys.exe --bench --gate --quick --report perf-quick.txt
+
+# CI runner (no real GPU): software/WARP path, real-hardware rows listed as skipped (ci).
+BloodToys.exe --bench --no-gpu --report bench-ci.txt
+```
+
+- Flags combine: `--bench`, `--gate`, `--no-gpu`, `--quick`, `--json`, `--report FILE`.
+- `--report FILE` writes the report there; without it the report is written to the harness's own
+  temp directory (`%TEMP%\bloodtoys-bench-<tag>\report.txt` or `.json`) and the path is printed to
+  stderr. Reports never go into `%APPDATA%\BloodToys`, `%LOCALAPPDATA%\BloodToys` or the user's
+  config/history/log folders. Probe and burst temp files are removed after use.
+- `--quick` scales the run: P1/P2 20 cycles, P4 10 rounds (80 samples), P11 100 cycles, hidden
+  settle/measure 1 s/5 s, visible settle/measure 1 s/2 s. P5/P6 keep 5 fresh probe starts because
+  p50 of 5 starts is the metric definition.
+- `--no-gpu` sets `BLOOD_UI_PREFER_WARP=1` before any panel window opens and lets the suite run
+  on software rendering. On a non-CI machine where the panel cannot open (with or without
+  `--no-gpu`), the run exits 2 (environment cannot run the requested suite) instead of letting
+  skipped rows pass a gate. On CI, the rows that only make sense on real hardware
+  (P1/P2/P3/P10/P11) are reported as `skipped (ci)` with the reason.
+- On Windows the bench points `BLOODTOYS_CONFIG_DIR`, `BLOODTOYS_HISTORY_FILE` and
+  `BLOODTOYS_LOG_FILE` at its own temp directory and forces `BLOODTOYS_TRACE=0` before opening
+  any panel window, so bench/probe runs never read or write the real config, history or log
+  folders; probes inherit the same overrides.
+- Exit codes: `--bench --gate` returns 0 when every non-placeholder hard gate passes, 1 when any
+  hard gate fails (failing IDs are printed), 2 when the environment cannot run the requested suite
+  (e.g. no GPU without `--no-gpu`, or the report file cannot be written). Without `--gate`, a
+  completed run returns 0; suite/environment errors return 2.
+- On non-Windows hosts `--bench` runs only the pure in-process P4 benchmark (5,000-entry
+  scoring/filter/ranking) and lists every Windows-only row as `skipped (not windows)`; P13 is
+  always `skipped (manual)`.
+- P3 is checked from the live presented scene of every P1 cycle (query input focus id, the three
+  default row titles and their presented rects), not from a hardcoded flag.
+- P9–P11 (and the CI desktop probe) read `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage` per task 03's
+  Windows counter list; the P13 recipe below uses the OS `WorkingSetPrivate` counter for both
+  apps, so record `PrivateUsage` from `GetProcessMemoryInfo` too when comparing P13 if the two
+  numbers need to line up exactly.
+- Placeholder rows: P6 is marked `placeholder: true` and excluded from the gate until task 08
+  installs the real apps index (the harness currently builds the 5,000-entry fixture as the index
+  readiness stand-in). P4 already uses the real task 06 pipeline (`launch_fixture_candidates(5000)`
+  → `prepared_batch_new` once → `prepared_batch_query` per synthetic keystroke), so it is not a
+  placeholder.
+- Internal helper invocations (spawned by the harness, not user flags): `--bench-probe FILE`,
+  `--bench-burn`, `--bench-disk DIR N`, `--bench-spawn`.
+
+## Budgets and hard gates
+
+Source: `plan/spec.md#4-performance-budgets` (P1–P13, rules R1–R10). MiB ("MB") is 1,048,576 bytes.
+A hard gate is a failing gate; no gate is edited in this file.
+
+| ID | Metric | Target | Hard gate |
+|---|---|---|---|
+| P1 | Hotkey → panel visible, warm, p50 / p95 | ≤ 16 ms / ≤ 33 ms | p95 ≤ 50 ms |
+| P2 | Hotkey → panel visible during login/startup burst, p95 | ≤ 50 ms | ≤ 100 ms |
+| P3 | First frame after show is usable (input focused, default rows painted) | always | any violation |
+| P4 | Keystroke → updated results, 5,000 indexed apps, p95 / p99 | ≤ 8 ms / ≤ 16 ms | p99 ≤ 33 ms |
+| P5 | Cold process start → panel fully warmed (hidden panel rendered, hotkey registered) | ≤ 200 ms | ≤ 400 ms |
+| P6 | Process start → 5,000-app index fully ready | ≤ 1 s | ≤ 3 s |
+| P7 | Hidden idle, 60 s: CPU time consumed | 0 ms | > 50 ms (i.e. gate passes at ≤ 50 ms) |
+| P8 | Hidden idle, 60 s: disk bytes written / heap growth | 0 B / 0 B | any periodic write or growth |
+| P9 | Hidden idle: private working set after trim-on-hide | ≤ 20 MB | ≤ 35 MB |
+| P10 | Visible panel, idle: private working set (10 s average) | ≤ 45 MB | ≤ 75 MB |
+| P11 | 1,000 × (show → type 8 chars → hide): private working set growth | ≤ 2 MB | ≤ 5 MB |
+| P12 | `BloodToys.exe` size on disk | ≤ 8 MB | ≤ 15 MB |
+| P13 | Against PowerToys Run on the same machine (hotkey→visible p50, hidden idle private working set) | ≥ 5× faster; ≤ ¼ RAM | must beat PowerToys Run on both; record both |
+
+## Reference-machine record block
+
+Fill and keep with every baseline table:
+
+```text
+Date:
+Machine / model:
+CPU:
+RAM:
+GPU / display driver:
+Windows build (winver / Get-ComputerInfo OsVersion):
+Power plan:
+BloodToys commit / exe size:
+Blood toolchain: 0.0.25
+PowerToys version (for P13):
+Notes (running apps, antivirus, network):
+```
+
+Local macOS host used for the non-Windows P4 check below (not a Windows baseline):
+
+```text
+Date: 2026-12-29
+Machine / model: Apple Mac (arm64)
+CPU: Apple M5
+RAM: 16 GB
+GPU: Apple M5 integrated
+OS: macOS 26.6.2 (arm64)
+Blood toolchain: 0.0.25
+```
+
+## First baseline (task 03, 2026-12-29)
+
+No public push or Windows desktop was available in the agent environment; the Windows rows are
+pending the exact commands in the next section. This table is filled in once the Windows run
+happens and is kept per ID with its source (real hardware, CI runner, or pending).
+
+| ID | Baseline value | Target | Hard gate | Status | Source |
+|---|---|---|---|---|---|
+| P1 | pending | ≤ 16 ms / ≤ 33 ms | p95 ≤ 50 ms | pending (Windows) | real hardware needed |
+| P2 | pending | ≤ 50 ms | ≤ 100 ms | pending (Windows) | real hardware needed |
+| P3 | pending | always | 0 violations | pending (Windows) | real hardware needed |
+| P4 | p50 0.231 ms / p95 0.409 ms / p99 0.564 ms (800 samples, 8-key sequence) | ≤ 8 ms / ≤ 16 ms | p99 ≤ 33 ms | **PASS** | local macOS host, real 5,000-entry pipeline |
+| P5 | pending | ≤ 200 ms | ≤ 400 ms | pending (Windows) | real hardware / CI probe |
+| P6 | pending (placeholder index until task 08) | ≤ 1 s | ≤ 3 s | pending (Windows) | real hardware / CI probe |
+| P7 | pending | 0 ms | ≤ 50 ms | pending (Windows) | real hardware / CI |
+| P8 | pending | 0 B / 0 B | no periodic write/growth | pending (Windows) | real hardware / CI |
+| P9 | pending | ≤ 20 MB | ≤ 35 MB | pending (Windows) | real hardware / CI |
+| P10 | pending | ≤ 45 MB | ≤ 75 MB | pending (Windows) | real hardware needed |
+| P11 | pending | ≤ 2 MB | ≤ 5 MB | pending (Windows) | real hardware needed |
+| P12 | pending | ≤ 8 MB | ≤ 15 MB | pending (Windows) | CI / real hardware |
+| P13 | pending (not measured) | ≥ 5× faster; ≤ ¼ RAM | beat both | pending (manual) | real hardware needed |
+
+Local host commands and evidence (macOS, Apple M5, 16 GB, macOS 26.6.2, Blood 0.0.25):
+
+```sh
+blood build bloodtoys.main -o /tmp/bloodtoys
+/tmp/bloodtoys --bench --gate --report /tmp/perf-macos.txt
+# exit 0; clean table; P4 p50=0.231 p95=0.409 p99=0.564 ms PASS; P1-P3,P5-P13 skipped
+/tmp/bloodtoys --bench --quick --json --report /tmp/perf-macos.json
+# exit 0; valid JSON array of 13 metric objects; P4 source=local-host
+blood bench -k perf
+# bloodtoys.bench_perf_p4_keystrokes: median 2,114,042 ns/iter, p95 2,967,542 ns/iter,
+# 8.2 MiB peak RSS; 1 benchmark (-O3), each iter = 8 synthetic keystrokes
+```
+
+The previous task 06 `blood bench -k launch` also covers the 5,000-entry pure scoring/filter path
+(medians 191–248 µs/query, recorded in the Launcher core section below).
+
+### Pending Windows baseline — exact commands
+
+1. Real Windows 10/11 x64 desktop (close PowerToys Run or any other owner of Alt+Space first):
+   `BloodToys.exe --bench --gate --report perf.txt`
+   Copy the printed table, exit code, and reference-machine block into the table above; if a hard
+   gate misses, leave the gate unchanged, record the measured value, suspected cause and follow-up
+   owner below.
+2. Push approval → Windows CI: `.github/workflows/ci.yml` runs `BloodToys.exe --bench --no-gpu
+   --report bench-ci.txt` (informational, failure does not fail CI until task 18) and the desktop
+   probe; download artifact `bloodtoys-ci-informational` (`bench-ci.txt`, `probe.json`,
+   `probe-*.png`) and record which rows were `skipped (ci)`.
+3. Desktop probe locally on Windows: `pwsh -File src/perf/ci-desktop-probe.ps1 -Exe .\BloodToys.exe
+   -OutDir . -HiddenSeconds 60` (writes the same `probe.json` and screenshots; informational, never
+   replaces the manual desktop check).
+4. P13: run the PowerToys Run comparison procedure below on the same machine and fill the P13 row.
+
+## PowerToys Run comparison procedure (P13)
+
+Run on the same Windows machine, same power plan, same display scaling and same background apps;
+measure one tool at a time with the same activation shortcut (free Alt+Space, or change our hotkey
+in a future config task and record it).
+
+1. **Record the machine** in the reference block, including `PowerToys` version.
+2. **Hotkey → visible at 60 fps:** start a 60 fps screen recording (Xbox Game Bar `Win+G` or OBS,
+   60 fps, constant frame rate). With the app hidden, press Alt+Space 10–15 times with a clear
+   pause between presses; include a visible keystroke echo or external stopwatch if available.
+   Step frame-by-frame from the frame the key is pressed to the frame the panel is fully visible;
+   convert frames to ms (`frames / 60 × 1000`). Use the same procedure for `PowerLauncher.exe`
+   (PowerToys Run/Command Palette) and `BloodToys.exe`. Report p50 number of trials and the
+   BloodToys/PowerToys ratio (target ≥ 5× faster; P13 must beat PowerToys Run).
+3. **Hidden idle private working set after 60 s:** start each app hidden (panel closed), wait 60 s
+   without interacting, then run in PowerShell (twice, 5 s apart, to confirm the process is idle):
+
+   ```powershell
+   Get-CimInstance Win32_PerfRawData_PerfProc_Process |
+     Where-Object { $_.Name -in @('PowerLauncher', 'BloodToys') } |
+     Select-Object Name, IDProcess, WorkingSetPrivate, IOReadBytesSec, IOWriteBytesSec |
+     Format-Table -AutoSize
+   ```
+
+   Record `WorkingSetPrivate` for both (`WorkingSetPrivate` is the private working set in bytes;
+   convert to MB with 1 MiB = 1,048,576 B). Target ≤ ¼ of PowerToys Run's value; P13 requires
+   BloodToys to be smaller on this metric too. Record both raw values and the ratio in the table
+   above.
+
+## CI desktop probe (informational)
+
+`src/perf/ci-desktop-probe.ps1` runs on the Windows CI job after the build:
+
+- It checks for an interactive desktop (`UserInteractive`, `OpenInputDesktop`, screen metrics and
+  a test capture). If the runner has no usable desktop it writes `probe.json` with
+  `skipped: true`, prints `skipped (no desktop): <reason>` and passes.
+- With a desktop it starts `BloodToys.exe` hidden, sends Alt+Space with `SendInput`, captures
+  `probe-shown.png`, types `abc` with `SendInput` Unicode keystrokes, captures `probe-typed.png`,
+  sends Esc, captures `probe-hidden.png`, leaves the process hidden for 60 s, and records CPU ms,
+  private working set MB, handles and GDI objects in `probe.json`. It kills the process in
+  `finally`. The pictures and `probe.json` upload as artifact `bloodtoys-ci-informational`.
+- It is informational and never replaces the manual real-desktop check or the real-hardware
+  `--bench --gate` baseline.
+
+## Gaps and follow-ups
+
+| Gap / miss | Owner | How it closes |
+|---|---|---|
+| Windows real-hardware baseline table rows (P1–P3, P5–P13) are pending; no push approval / Windows PC in the agent environment | user + task 03 close | Push `main`, run `BloodToys.exe --bench --gate --report perf.txt`, fill the baseline table and Notes; verify CI artifacts |
+| P6 uses a placeholder fixture index (`placeholder: true`, excluded from gate) | task 08 (apps provider) | Replace the probe's fixture build with the real 5,000-app index loader; remove `placeholder: true` |
+| P7/P8 hidden idle wake source: `pkg/ui` 0.0.25 caps Windows poll waits at 2 s (A5a), ~30 wakes/min with no work | task 18 (if measured P7 > 50 ms or P8 write/growth) | Fix the wait source (longer blocking wait or upstream `pkg/ui` fix) before considering any budget change; never edit the gate |
+| P9 trim-on-hide: the harness calls `EmptyWorkingSet` as the R3 trim-on-hide stand-in; product trim wiring is later | task 13 / task 18 | Wire trim-on-hide into the real hide path (R3); then the same P9 measurement reflects the product |
+| P10/P11 memory depends on `pkg/ui` + GPU/DirectWrite footprint | task 13 / task 18 | Measure on real Windows; reduce per-show allocations/caches in task 18 if over gate |
+| P12 exe size depends on link/runtime growth | task 18 / task 19 | Measure on CI artifact; trim unused code/runtime if over gate |
+| P13 PowerToys Run comparison not measured | user (manual) | Run the recipe above on the same machine and fill P13 |
+| CI desktop session availability unknown (hosted runner may have no desktop) | CI run after push | First Windows run reports `skipped (no desktop)` or probe numbers; record result |
+| Real-hardware rows P1/P2/P3/P10/P11 skipped on CI | by design (task 03 / task 18) | Only real Windows hardware fills those; CI keeps informational rows |
+
 
 ## Launcher core (task 06)
 
@@ -90,13 +307,12 @@ samples; even the noisiest development p99 is under 4 ms against the 33 ms gate.
 
 ### Pending / Windows
 
-The `BloodToys.exe --bench` P4 row and the Windows run belong to task 03's `src/perf` harness,
-which does not exist yet because task 03 depends on task 02 (blocked on user push approval + the
-real Windows desktop check). When task 03 lands, its P4 row should call this real pipeline
-(`launch_fixture_candidates(5000)` → `prepared_batch_new(...)` once, then `prepared_batch_query`
-per keystroke) instead of the placeholder filter; the fixture and pipeline are package-private in
-`namespace bloodtoys`, like the rest of this pure core. Until then no Windows in-process number is
-claimed here.
+Task 03's `src/perf` harness now calls this real pipeline (`launch_fixture_candidates(5000)` →
+`prepared_batch_new(...)` once, then `prepared_batch_query` per synthetic keystroke) as its P4
+row; the fixture and pipeline are package-private in `namespace bloodtoys`, like the rest of this
+pure core. The local macOS P4 number is in the task 03 baseline table above; the Windows
+`--bench --gate` run is pending push approval and a real Windows desktop (exact commands in
+task 03's section).
 
 ## Calculator provider (task 07)
 

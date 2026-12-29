@@ -1,0 +1,571 @@
+namespace bloodtoys
+
+/// P1/P2 cycle outcome: latencies in nanoseconds and P3 violation count.
+pub struct ShowCyclesOutcome {
+    pub latencies_ns: Vec<u64> = []
+    pub violations: u64 = 0u64
+    pub cycles: u64 = 0u64
+    pub error: str = ""
+}
+
+/// P7/P8/P9 hidden-idle outcome.
+pub struct HiddenIdleOutcome {
+    pub ok: bool = false
+    pub cpu_ns: u64 = 0u64
+    pub disk_bytes: u64 = 0u64
+    pub working_set_growth_bytes: u64 = 0u64
+    pub private_growth_bytes: u64 = 0u64
+    pub private_after_trim_bytes: u64 = 0u64
+    pub error: str = ""
+}
+
+/// P10 visible-idle outcome.
+pub struct VisibleIdleOutcome {
+    pub ok: bool = false
+    pub private_avg_bytes: u64 = 0u64
+    pub error: str = ""
+}
+
+/// P11 show/type/hide growth outcome.
+pub struct CycleGrowthOutcome {
+    pub ok: bool = false,
+    pub growth_bytes: u64 = 0u64,
+    pub error: str = ""
+}
+
+fn panel_turn(
+    mut runner: ui.app.Runner<PanelWin, PanelMsg>,
+    mut state: PanelAppState,
+    arrival: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { ui.WindowHost, WinMonitors, std.sys.Env, std.sys.Fs } {
+    runner.next(mut state, shell_app, draw_app, { mut s, move msg, mut cmds => update_panel(mut s, move msg, mut cmds, arrival) })
+}
+
+fn panel_send(
+    mut runner: ui.app.Runner<PanelWin, PanelMsg>,
+    mut state: PanelAppState,
+    arrival: std.sync.Shared<std.sync.Atomic<u64>>,
+    move msg: PanelMsg,
+) -> bool needs { ui.WindowHost, WinMonitors, std.sys.Env, std.sys.Fs } {
+    runner.send(mut state, PanelWin {}, move msg, { mut s, move m, mut cmds => update_panel(mut s, move m, mut cmds, arrival) })
+}
+
+/// Opens the hidden Runner window, paints the pre-warm frame, and returns its host handle (0 on
+/// failure). Sets the placement origin on `state` exactly like the app start path.
+fn panel_prewarm(
+    mut runner: ui.app.Runner<PanelWin, PanelMsg>,
+    mut state: PanelAppState,
+    arrival: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> u64 needs { ui.WindowHost, WinMonitors, std.sys.Env, std.sys.Fs } {
+    let alive = panel_turn(mut runner, mut state, arrival)
+    let host = runner.window_handle(PanelWin {})
+    if !alive || !runner.is_open(PanelWin {}) || host == 0u64 {
+        return 0u64
+    }
+    state.host = host
+    let origin = panel_screen_origin(host)
+    state.origin_x = origin.x
+    state.origin_y = origin.y
+    host
+}
+
+fn panel_event(host: u64, arrival: std.sync.Shared<std.sync.Atomic<u64>>) needs { UiInbox } {
+    arrival.with { a => a.store(std.perf.now_ns(), .Release) }
+    let _ = UiInbox.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0u64, HOTKEY_ID.to_i64(), 0i64)
+}
+
+/// Reads the live Runner window's committed scene without disturbing it: the first presented
+/// frame must have the query field focused and the three default rows laid out with their titles.
+fn panel_scene_usable(mut runner: ui.app.Runner<PanelWin, PanelMsg>) -> bool {
+    let ix_opt = runner.find_slot(PanelWin {})
+    let .Some(ix) = ix_opt else {
+        return false
+    }
+    let leased = runner.take_slot(ix)
+    let ok = false
+    if move leased is .Some(lw) {
+        defer runner.restore_slot(ix, move lw)
+        let scene = lw.session.scene
+        let focus_ok = ui.Scene.focused(scene) == query_id()
+        let rows = ui.key("panel").child("rows")
+        let titles_ok = scene.a11y.speak(rows.child("row-firefox").child("text").child("title")) == "Firefox, text"
+            && scene.a11y.speak(rows.child("row-explorer").child("text").child("title")) == "File Explorer, text"
+            && scene.a11y.speak(rows.child("row-calculator").child("text").child("title")) == "Calculator, text"
+        let rects_ok = scene.rect_of(query_id()) is .Some(_)
+            && scene.rect_of(rows.child("row-firefox")) is .Some(_)
+            && scene.rect_of(rows.child("row-explorer")) is .Some(_)
+            && scene.rect_of(rows.child("row-calculator")) is .Some(_)
+        ok = focus_ok && titles_ok && rects_ok
+    }
+    ok
+}
+
+/// Simulates the hotkey listener thread: waits for a cycle token, stamps the arrival time, and
+/// posts the same `EV_HOTKEY` inbox event `run_hotkey_listener` posts at `WM_HOTKEY`.
+fn bench_hotkey_sender(
+    host: u64,
+    go: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    arrival: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { UiInbox, std.tasks.Tasks } {
+    let g = go.share()
+    let sp = stop.share()
+    let ar = arrival.share()
+    let last: u64 = 0u64
+    loop {
+        if (sp.with { a => a.load(.Acquire) }) {
+            break
+        }
+        let want = g.with { a => a.load(.Acquire) }
+        if want != last {
+            let slept = try {
+                std.tasks.sleep(std.time.millis(1))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+            if slept && !(sp.with { a => a.load(.Acquire) }) {
+                ar.with { a => a.store(std.perf.now_ns(), .Release) }
+                let _ = UiInbox.post_event(host, ui.engine.EV_HOTKEY.to_u64(), 0u64, HOTKEY_ID.to_i64(), 0i64)
+            }
+            last = want
+        } else {
+            let _ = try {
+                std.tasks.sleep(std.time.millis(1))?
+                true
+            } catch {
+                std.tasks.Cancelled { .. } => false,
+            }
+        }
+    }
+    g.release_atomic()
+    sp.release_atomic()
+    ar.release_atomic()
+}
+
+fn perf_spawn_child(cmd: std.sys.Command) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let spawned: Option<std.sys.IoChild> = try {
+        Option.Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    spawned
+}
+
+/// Spawns the scripted startup burst helpers: CPU burners across `NUMBER_OF_PROCESSORS`
+/// (capped 8), two disk writers in `burst_dir`, and one process spawner. The returned linear
+/// vector is aborted and reaped by `perf_abort_burst` when P2 ends.
+fn perf_spawn_burst(exe: str, burst_dir: str) -> Vec<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
+    let children: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    let cpus: u64 = 4u64
+    match std.sys.Env.var("NUMBER_OF_PROCESSORS") {
+        .Some(v) => {
+            let parsed: Option<u64> = try {
+                Option.Some(std.text.parse_u64(v)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            match parsed {
+                .Some(n) => if n >= 1u64 { cpus = std.num.min(n, 8u64) },
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    let i: u64 = 0u64
+    while i < cpus {
+        let cmd = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--bench-burn")
+        match perf_spawn_child(cmd) {
+            .Some(c) => children.push_linear(move c),
+            .None => (),
+        }
+        i += 1u64
+    }
+    let w: u64 = 0u64
+    while w < 2u64 {
+        let cmd = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--bench-disk")
+        std.sys.arg(mut cmd, burst_dir)
+        let worker_s = std.text.with_capacity(4)
+        std.text.push_u64(mut worker_s, w)
+        std.sys.arg(mut cmd, worker_s)
+        match perf_spawn_child(cmd) {
+            .Some(c) => children.push_linear(move c),
+            .None => (),
+        }
+        w += 1u64
+    }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "--bench-spawn")
+    match perf_spawn_child(cmd) {
+        .Some(c) => children.push_linear(move c),
+        .None => (),
+    }
+    children
+}
+
+fn perf_abort_burst(move children: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    children.drain_with { move c => c.abort() }
+}
+
+/// Runs `cycles` warm show cycles through the real `EV_HOTKEY` inbox event and the app's
+/// `show-frame` FrameMarker timer, hiding with `PanelMsg.Close` between cycles. With `burst`
+/// the scripted startup burst runs concurrently and is torn down before returning.
+pub fn perf_measure_show_cycles(
+    cycles: u64,
+    burst: bool,
+    burst_dir: str,
+) -> ShowCyclesOutcome needs {
+    ui.WindowHost, WinMonitors, UiInbox, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+} {
+    let out = ShowCyclesOutcome {}
+    let exe: Option<str> = if burst {
+        try {
+            Option.Some(std.sys.Process.self_path()?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let burst_children: Vec<std.sys.IoChild> = if burst {
+        match exe {
+            .Some(path) => perf_spawn_burst(path, burst_dir),
+            .None => Vec.new_linear<std.sys.IoChild>(),
+        }
+    } else {
+        Vec.new_linear<std.sys.IoChild>()
+    }
+    if burst {
+        let burst_ok = burst_children.len_linear() > 0u64
+        if !burst_ok {
+            out.error = "startup burst helpers could not be started"
+            perf_abort_burst(move burst_children)
+            return out
+        }
+        let _ = try {
+            std.tasks.sleep(std.time.millis(250))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+    }
+    let runner = ui.app.Runner.open<PanelWin, PanelMsg>()
+    defer runner.close()
+    let state = PanelAppState { config: PanelRunConfig { start_visible: false, use_hotkey: false, exit_on_hide: false } }
+    let arrival = std.sync.Shared.new_atomic<u64>(0u64)
+    let host = panel_prewarm(mut runner, mut state, arrival)
+    if host == 0u64 {
+        out.error = "panel window failed to open"
+        arrival.release_atomic()
+        perf_abort_burst(move burst_children)
+        return out
+    }
+    let go = std.sync.Shared.new_atomic<u64>(0u64)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    scope(max_concurrency = 2) {
+        let sender = fork { bench_hotkey_sender(host, go, stop, arrival) }
+        let i: u64 = 0u64
+        while i < cycles && out.error == "" {
+            let before = state.trace.shows
+            go.with { a => a.store(i + 1u64, .Release) }
+            // This turn blocks in the UI poll until the sender thread posts EV_HOTKEY.
+            let alive = panel_turn(mut runner, mut state, arrival)
+            if !alive {
+                out.error = "panel loop exited during show"
+                break
+            }
+            let guard: u64 = 0u64
+            while state.trace.shows == before && guard < 64u64 {
+                runner.wake_now()
+                let alive2 = panel_turn(mut runner, mut state, arrival)
+                if !alive2 {
+                    out.error = "panel loop exited while presenting"
+                    break
+                }
+                guard += 1u64
+            }
+            if out.error != "" {
+                break
+            }
+            if state.trace.shows == before {
+                out.error = "show cycle timed out waiting for first frame"
+                break
+            }
+            let lat = state.trace.latency_ns()
+            if lat == 0u64 {
+                out.error = "show trace latency missing"
+                break
+            }
+            out.latencies_ns.push(lat)
+            out.cycles += 1u64
+            let scene_ok = panel_scene_usable(mut runner)
+            if !perf_first_frame_usable(state.panel.is_shown(), state.panel.query.is_empty(), scene_ok) {
+                out.violations += 1u64
+            }
+            let _ = panel_send(mut runner, mut state, arrival, PanelMsg.Close)
+            runner.wake_now()
+            let _ = panel_turn(mut runner, mut state, arrival)
+            runner.wake_now()
+            let _ = panel_turn(mut runner, mut state, arrival)
+            i += 1u64
+        }
+        stop.with { a => a.store(true, .Release) }
+        let _ = sender.join_ok()
+    }
+    go.release_atomic()
+    stop.release_atomic()
+    arrival.release_atomic()
+    perf_abort_burst(move burst_children)
+    out
+}
+
+/// Hides the panel, trims the working set (trim-on-hide stand-in), settles, then measures the
+/// process counters while the real hidden Runner loop idles for `measure_ms`.
+pub fn perf_measure_hidden_idle(settle_ms: u64, measure_ms: u64) -> HiddenIdleOutcome needs {
+    ui.WindowHost, WinMonitors, UiInbox, std.sys.Env, std.sys.Fs, PerfCounters
+} {
+    let out = HiddenIdleOutcome {}
+    let runner = ui.app.Runner.open<PanelWin, PanelMsg>()
+    defer runner.close()
+    let state = PanelAppState { config: PanelRunConfig { start_visible: false, use_hotkey: false, exit_on_hide: false } }
+    let arrival = std.sync.Shared.new_atomic<u64>(0u64)
+    let host = panel_prewarm(mut runner, mut state, arrival)
+    if host == 0u64 {
+        out.error = "panel window failed to open"
+        arrival.release_atomic()
+        return out
+    }
+    PerfCounters.trim_working_set()
+    let settle_ns = settle_ms * 1_000_000u64
+    let measure_ns = measure_ms * 1_000_000u64
+    let t_settle = std.perf.now_ns()
+    while std.perf.now_ns().saturating_sub(t_settle) < settle_ns {
+        let alive = panel_turn(mut runner, mut state, arrival)
+        if !alive {
+            out.error = "panel loop exited during hidden settle"
+            arrival.release_atomic()
+            return out
+        }
+    }
+    let before = PerfCounters.sample()
+    if !before.ok {
+        out.error = "process counters unavailable before hidden measurement"
+        arrival.release_atomic()
+        return out
+    }
+    let t0 = std.perf.now_ns()
+    while std.perf.now_ns().saturating_sub(t0) < measure_ns {
+        let alive = panel_turn(mut runner, mut state, arrival)
+        if !alive {
+            out.error = "panel loop exited during hidden measurement"
+            arrival.release_atomic()
+            return out
+        }
+    }
+    let after = PerfCounters.sample()
+    if !after.ok {
+        out.error = "process counters unavailable after hidden measurement"
+        arrival.release_atomic()
+        return out
+    }
+    let d = process_delta(before, after)
+    out.cpu_ns = d.cpu_ns
+    out.disk_bytes = d.disk_write_bytes
+    out.working_set_growth_bytes = d.working_set_bytes
+    out.private_growth_bytes = d.private_bytes
+    out.private_after_trim_bytes = PerfCounters.sample().private_bytes
+    out.ok = true
+    arrival.release_atomic()
+    out
+}
+
+fn perf_memory_sampler(
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    sum: std.sync.Shared<std.sync.Atomic<u64>>,
+    count: std.sync.Shared<std.sync.Atomic<u64>>,
+    bad: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { PerfCounters, std.tasks.Tasks } {
+    let sp = stop.share()
+    let su = sum.share()
+    let co = count.share()
+    let ba = bad.share()
+    while !(sp.with { a => a.load(.Acquire) }) {
+        let s = PerfCounters.sample()
+        if !s.ok {
+            ba.with { a => a.fetch_add(1u64, .Relaxed) }
+        }
+        su.with { a => a.fetch_add(s.private_bytes, .Relaxed) }
+        co.with { a => a.fetch_add(1u64, .Relaxed) }
+        let _ = try {
+            std.tasks.sleep(std.time.millis(250))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+    }
+    sp.release_atomic()
+    su.release_atomic()
+    co.release_atomic()
+    ba.release_atomic()
+}
+
+/// Shows the panel through the real hotkey event, settles, and averages the process private
+/// working set over `measure_ms` while the UI loop idles.
+pub fn perf_measure_visible_idle(settle_ms: u64, measure_ms: u64) -> VisibleIdleOutcome needs {
+    ui.WindowHost, WinMonitors, UiInbox, std.sys.Env, std.sys.Fs, PerfCounters, std.tasks.Tasks
+} {
+    let out = VisibleIdleOutcome {}
+    let runner = ui.app.Runner.open<PanelWin, PanelMsg>()
+    defer runner.close()
+    let state = PanelAppState { config: PanelRunConfig { start_visible: false, use_hotkey: false, exit_on_hide: false } }
+    let arrival = std.sync.Shared.new_atomic<u64>(0u64)
+    let host = panel_prewarm(mut runner, mut state, arrival)
+    if host == 0u64 {
+        out.error = "panel window failed to open"
+        arrival.release_atomic()
+        return out
+    }
+    let before_shows = state.trace.shows
+    panel_event(host, arrival)
+    let guard: u64 = 0u64
+    while state.trace.shows == before_shows && guard < 64u64 {
+        runner.wake_now()
+        let alive = panel_turn(mut runner, mut state, arrival)
+        if !alive {
+            out.error = "panel loop exited during show"
+            arrival.release_atomic()
+            return out
+        }
+        guard += 1u64
+    }
+    if state.trace.shows == before_shows {
+        out.error = "show timed out before visible idle measurement"
+        arrival.release_atomic()
+        return out
+    }
+    let settle_ns = settle_ms * 1_000_000u64
+    let measure_ns = measure_ms * 1_000_000u64
+    let t_settle = std.perf.now_ns()
+    while std.perf.now_ns().saturating_sub(t_settle) < settle_ns {
+        let alive = panel_turn(mut runner, mut state, arrival)
+        if !alive {
+            out.error = "panel loop exited during visible settle"
+            arrival.release_atomic()
+            return out
+        }
+    }
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let sum = std.sync.Shared.new_atomic<u64>(0u64)
+    let count = std.sync.Shared.new_atomic<u64>(0u64)
+    let bad = std.sync.Shared.new_atomic<u64>(0u64)
+    scope(max_concurrency = 2) {
+        let sampler = fork { perf_memory_sampler(stop, sum, count, bad) }
+        let t0 = std.perf.now_ns()
+        while std.perf.now_ns().saturating_sub(t0) < measure_ns {
+            let alive = panel_turn(mut runner, mut state, arrival)
+            if !alive {
+                out.error = "panel loop exited during visible measurement"
+                break
+            }
+        }
+        stop.with { a => a.store(true, .Release) }
+        let _ = sampler.join_ok()
+    }
+    let total = sum.with { a => a.load(.Acquire) }
+    let n = count.with { a => a.load(.Acquire) }
+    let bad_n = bad.with { a => a.load(.Acquire) }
+    out.private_avg_bytes = if n > 0u64 { total / n } else { 0u64 }
+    if bad_n > 0u64 && out.error == "" {
+        out.error = "process counters unavailable during visible measurement"
+    }
+    out.ok = out.error == "" && out.private_avg_bytes > 0u64
+    if !out.ok && out.error == "" {
+        out.error = "no memory samples collected"
+    }
+    stop.release_atomic()
+    sum.release_atomic()
+    count.release_atomic()
+    bad.release_atomic()
+    arrival.release_atomic()
+    out
+}
+
+/// Runs `cycles` x (show through EV_HOTKEY -> 8 synthetic QueryChanged keystrokes -> hide) and
+/// returns private-working-set growth before/after.
+pub fn perf_measure_cycle_growth(cycles: u64) -> CycleGrowthOutcome needs {
+    ui.WindowHost, WinMonitors, UiInbox, std.sys.Env, std.sys.Fs, PerfCounters
+} {
+    let out = CycleGrowthOutcome {}
+    let runner = ui.app.Runner.open<PanelWin, PanelMsg>()
+    defer runner.close()
+    let state = PanelAppState { config: PanelRunConfig { start_visible: false, use_hotkey: false, exit_on_hide: false } }
+    let arrival = std.sync.Shared.new_atomic<u64>(0u64)
+    let host = panel_prewarm(mut runner, mut state, arrival)
+    if host == 0u64 {
+        out.error = "panel window failed to open"
+        arrival.release_atomic()
+        return out
+    }
+    let before_sample = PerfCounters.sample()
+    if !before_sample.ok {
+        out.error = "process counters unavailable before growth cycles"
+        arrival.release_atomic()
+        return out
+    }
+    let before_private = before_sample.private_bytes
+    let i: u64 = 0u64
+    while i < cycles && out.error == "" {
+        let before_shows = state.trace.shows
+        panel_event(host, arrival)
+        let guard: u64 = 0u64
+        while state.trace.shows == before_shows && guard < 32u64 {
+            runner.wake_now()
+            let alive = panel_turn(mut runner, mut state, arrival)
+            if !alive {
+                out.error = "panel loop exited during growth cycle show"
+                break
+            }
+            guard += 1u64
+        }
+        if out.error != "" {
+            break
+        }
+        if state.trace.shows == before_shows {
+            out.error = "growth cycle show timed out"
+            break
+        }
+        let k: u64 = 0u64
+        while k < PERF_KEYSTROKE_COUNT {
+            let _ = panel_send(mut runner, mut state, arrival, PanelMsg.QueryChanged(perf_query_key(k).clone()))
+            runner.wake_now()
+            let alive = panel_turn(mut runner, mut state, arrival)
+            if !alive {
+                out.error = "panel loop exited during synthetic keystroke"
+                break
+            }
+            k += 1u64
+        }
+        if out.error != "" {
+            break
+        }
+        let _ = panel_send(mut runner, mut state, arrival, PanelMsg.Close)
+        runner.wake_now()
+        let _ = panel_turn(mut runner, mut state, arrival)
+        runner.wake_now()
+        let _ = panel_turn(mut runner, mut state, arrival)
+        i += 1u64
+    }
+    let after_sample = PerfCounters.sample()
+    if !after_sample.ok && out.error == "" {
+        out.error = "process counters unavailable after growth cycles"
+    }
+    if out.error == "" {
+        out.growth_bytes = after_sample.private_bytes.saturating_sub(before_private)
+        out.ok = true
+    }
+    arrival.release_atomic()
+    out
+}

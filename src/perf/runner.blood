@@ -1,0 +1,440 @@
+namespace bloodtoys
+
+fn bench_burn_loop() {
+    let x: u64 = 1u64
+    loop {
+        x = x.wrapping_mul(1_664_525u64).wrapping_add(1_013_904_223u64)
+        if (x & 0xffffu64) == 0u64 {
+            let _keep = x.black_box()
+        }
+        if std.perf.now_ns() == 0u64 {
+            break
+        }
+    }
+}
+
+fn bench_disk_loop(dir: str, worker: u64) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let name = std.text.with_capacity(24)
+    name.push("burst-")
+    std.text.push_u64(mut name, worker)
+    name.push(".bin")
+    let path = std.path.join(dir, name)
+    loop {
+        let payload = std.Vec.filled<u8>(65_536u64, 7u8)
+        let _ = try {
+            std.sys.Fs.write(path, payload)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if std.perf.now_ns() == 0u64 {
+            break
+        }
+    }
+}
+
+fn bench_spawn_loop() needs { std.sys.Process } {
+    loop {
+        let cmd = std.sys.command("cmd.exe")
+        std.sys.arg(mut cmd, "/d")
+        std.sys.arg(mut cmd, "/c")
+        std.sys.arg(mut cmd, "exit")
+        std.sys.arg(mut cmd, "0")
+        let _ = try {
+            let _ = std.sys.Process.run(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        if std.perf.now_ns() == 0u64 {
+            break
+        }
+    }
+}
+
+fn bench_skipped_unavailable(id: str, reason: str, env: BenchEnvironment) -> MetricRow {
+    let src = if env.ci { "ci-runner" } else { "unavailable" }
+    perf_skipped_row(id, reason, id == "P6", src)
+}
+
+fn bench_ci_reason(reason: str) -> str {
+    if reason == "" { "skipped (ci)" } else { "skipped (ci): $reason" }
+}
+
+fn bench_skip_source(env: BenchEnvironment, error: str, no_gpu: bool) -> str {
+    if env.ci {
+        bench_ci_reason(error)
+    } else if no_gpu {
+        if error == "" { "skipped (no desktop/GPU)" } else { "skipped (no desktop/GPU): $error" }
+    } else {
+        if error == "" { "skipped (environment error)" } else { "skipped (environment error): $error" }
+    }
+}
+
+/// Entry point for every `--bench*` invocation (called from `main`).
+pub fn run_bench_cli(args: [str], entry_ns: u64) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    ui.WindowHost, WinMonitors, WinHotkey, UiInbox, PerfCounters, WinPerf
+} {
+    let opts = match parse_bench_args(args) {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(bench_parse_error_text(e))
+            std.sys.Stdio.eprintln(bench_usage_line())
+            return 2u8
+        }
+    }
+    match opts.mode {
+        .Probe => return run_bench_probe(opts.helper_path, entry_ns),
+        .Burn => {
+            bench_burn_loop()
+            return 0u8
+        }
+        .Disk => {
+            bench_disk_loop(opts.helper_path, opts.helper_worker)
+            return 0u8
+        }
+        .Spawn => {
+            bench_spawn_loop()
+            return 0u8
+        }
+        .Normal => (),
+    }
+    let windows = std.os.target() is .Windows
+    let gh = std.sys.Env.var("GITHUB_ACTIONS")
+    let ci_env = std.sys.Env.var("CI")
+    let env = bench_environment(windows, bench_ci_flag(gh, ci_env), opts.no_gpu, opts.quick)
+    let base_dir = std.sys.temp_dir()
+    let tag = std.perf.now_ns()
+    let bench_dir = std.path.join(base_dir, "bloodtoys-bench-$tag")
+    let made_dir = try {
+        std.sys.Fs.make_dir_all(bench_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made_dir {
+        std.sys.Stdio.eprintln("error: cannot create bench temp directory: $bench_dir")
+        return 2u8
+    }
+    if windows {
+        perf_prepare_bench_env(bench_dir, opts.no_gpu)
+    }
+
+    let rounds = bench_p4_rounds(env)
+    let source_p4 = if windows { if env.ci { "ci-runner" } else { "real-hardware" } } else { "local-host" }
+
+    if !windows {
+        let dist = perf_measure_p4(rounds)
+        let p4row = perf_p4_row(dist, source_p4, "real 5,000-entry pipeline; ${perf_keystroke_count()} keystrokes/round")
+        let rows: Vec<MetricRow> = []
+        let ids: [str] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10", "P11", "P12"]
+        for id in ids {
+            if id == "P4" {
+                rows.push(p4row.clone())
+            } else {
+                rows.push(perf_skipped_not_windows(id, id == "P6"))
+            }
+        }
+        rows.push(perf_skipped_manual())
+        return bench_emit(rows.view_of(), env, opts, bench_dir, false, "")
+    }
+
+    let env_error = false
+    let env_reason = ""
+
+    // P4: pure in-process query -> rank path over 5,000 apps.
+    let p4_dist = perf_measure_p4(rounds)
+    let p4row = perf_p4_row(p4_dist, source_p4, "real 5,000-entry pipeline; ${perf_keystroke_count()} keystrokes/round")
+
+    // P12: exe size on disk.
+    let exe_opt: Option<str> = try {
+        Option.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let exe_path = exe_opt ?? ""
+    let exe_bytes: u64 = if exe_path.len() > 0u64 {
+        try {
+            std.sys.Fs.stat(exe_path)?
+            .len
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+    } else {
+        0u64
+    }
+
+    // P5/P6: fresh probe processes.
+    let probes = perf_run_probes(exe_path, bench_dir, PERF_P5_STARTS)
+    let ci_real_skip = bench_ci_skips_real_hardware_rows(env)
+
+    // Panel measurements.
+    let p1 = ShowCyclesOutcome {}
+    let p2 = ShowCyclesOutcome {}
+    let hidden = HiddenIdleOutcome {}
+    let visible = VisibleIdleOutcome {}
+    let growth = CycleGrowthOutcome {}
+
+    if !ci_real_skip {
+        let cycles = bench_p1_cycles(env)
+        let burst_dir = std.path.join(bench_dir, "burst")
+        p1 = perf_measure_show_cycles(cycles, false, burst_dir)
+        p2 = perf_measure_show_cycles(cycles, true, burst_dir)
+        let _ = try {
+            std.sys.Fs.remove_tree(burst_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let settle_ms = bench_hidden_settle_ms(env)
+    let hidden_measure_ms = bench_hidden_measure_ms(env)
+    hidden = perf_measure_hidden_idle(settle_ms, hidden_measure_ms)
+    if !ci_real_skip {
+        visible = perf_measure_visible_idle(bench_visible_settle_ms(env), bench_visible_measure_ms(env))
+        growth = perf_measure_cycle_growth(bench_p11_cycles(env))
+    }
+
+    // Track each stage's error separately so a P2-only failure still reports P1/P3/P10/P11.
+    let p1_err = p1.error.clone()
+    let p2_err = p2.error.clone()
+    let hidden_err = hidden.error.clone()
+    let visible_err = visible.error.clone()
+    let growth_err = growth.error.clone()
+    let probes_window_failed = probes.window_failed > 0u64
+    let any_stage_error = p1_err != "" || p2_err != "" || hidden_err != "" || visible_err != "" || growth_err != "" || probes_window_failed
+    if any_stage_error && !env.ci {
+        env_error = true
+        if env_reason == "" {
+            if p1_err != "" {
+                env_reason = p1_err.clone()
+            } else if p2_err != "" {
+                env_reason = p2_err.clone()
+            } else if hidden_err != "" {
+                env_reason = hidden_err.clone()
+            } else if visible_err != "" {
+                env_reason = visible_err.clone()
+            } else if growth_err != "" {
+                env_reason = growth_err.clone()
+            } else {
+                env_reason = probes.error.clone()
+            }
+        }
+    }
+    let source_win = if env.ci { "ci-runner" } else { "real-hardware" }
+    let p1_skip_reason = bench_skip_source(env, p1_err, opts.no_gpu)
+    let p2_skip_reason = bench_skip_source(env, p2_err, opts.no_gpu)
+    let hidden_skip_reason = bench_skip_source(env, hidden_err, opts.no_gpu)
+    let visible_skip_reason = if env.ci { bench_ci_reason("real-hardware row; CI runner has no real GPU") } else { bench_skip_source(env, visible_err, opts.no_gpu) }
+    let growth_skip_reason = bench_skip_source(env, growth_err, opts.no_gpu)
+    let probe_skip_reason = bench_skip_source(env, probes.error, opts.no_gpu)
+
+    let rows: Vec<MetricRow> = []
+
+    // P1
+    if ci_real_skip {
+        rows.push(perf_skipped_ci("P1", visible_skip_reason))
+    } else if p1_err != "" {
+        rows.push(bench_skipped_unavailable("P1", p1_skip_reason, env))
+    } else {
+        let d = perf_distribution_ns(mut p1.latencies_ns.clone())
+        let p95_ms = perf_ms_f64(d.p95_ns)
+        rows.push(perf_ms_row(
+            "P1", perf_row_title("P1"), d.samples, d.p50_ns, d.p95_ns, d.p99_ns, d.p95_ns,
+            perf_row_target("P1"), perf_row_gate("P1"), perf_p1_gate_ok(p95_ms),
+            false, source_win, "real hotkey event -> first frame; ${p1.cycles} warm cycles",
+        ))
+    }
+
+    // P2
+    if ci_real_skip {
+        rows.push(perf_skipped_ci("P2", visible_skip_reason))
+    } else if p2_err != "" {
+        rows.push(bench_skipped_unavailable("P2", p2_skip_reason, env))
+    } else {
+        let d = perf_distribution_ns(mut p2.latencies_ns.clone())
+        let p95_ms = perf_ms_f64(d.p95_ns)
+        rows.push(perf_ms_row(
+            "P2", perf_row_title("P2"), d.samples, d.p50_ns, d.p95_ns, d.p99_ns, d.p95_ns,
+            perf_row_target("P2"), perf_row_gate("P2"), perf_p2_gate_ok(p95_ms),
+            false, source_win, "scripted startup burst: CPU burners + 2 disk writers + process spawner",
+        ))
+    }
+
+    // P3
+    if ci_real_skip {
+        rows.push(perf_skipped_ci("P3", visible_skip_reason))
+    } else if p1_err != "" {
+        rows.push(bench_skipped_unavailable("P3", p1_skip_reason, env))
+    } else {
+        rows.push(perf_count_row(
+            "P3", perf_row_title("P3"), "violations", p1.cycles, p1.violations,
+            perf_row_target("P3"), perf_row_gate("P3"), perf_p3_gate_ok(p1.violations),
+            false, source_win, "${p1.cycles} first frames checked (scene focus + default rows)",
+        ))
+    }
+
+    // P4
+    rows.push(p4row)
+
+    // P5/P6
+    if probes.window_failed > 0u64 {
+        rows.push(bench_skipped_unavailable("P5", probe_skip_reason, env))
+        rows.push(bench_skipped_unavailable("P6", probe_skip_reason, env))
+    } else {
+        let warmed = probes.warmed_ns.clone()
+        let index_vals = probes.index_ns.clone()
+        let d5 = perf_distribution_ns(mut warmed)
+        let d6 = perf_distribution_ns(mut index_vals)
+        let p50_5_ms = perf_ms_f64(d5.p50_ns)
+        let p50_6_ms = perf_ms_f64(d6.p50_ns)
+        let hotkey_ok = probes.hotkey_failed == 0u64
+        let p5_ok = probes.failed == 0u64 && hotkey_ok && d5.samples == PERF_P5_STARTS && perf_p5_gate_ok(p50_5_ms)
+        let p5_detail = if !hotkey_ok {
+            "hotkey registration failed in probe"
+        } else if probes.failed > 0u64 {
+            if probes.error != "" { probes.error.clone() } else { "probe failed" }
+        } else {
+            "${d5.samples} fresh process starts"
+        }
+        rows.push(perf_ms_row(
+            "P5", perf_row_title("P5"), d5.samples, d5.p50_ns, d5.p95_ns, d5.p99_ns, d5.p50_ns,
+            perf_row_target("P5"), perf_row_gate("P5"), p5_ok, false, source_win, p5_detail,
+        ))
+        let p6_ok = probes.failed == 0u64 && hotkey_ok && d6.samples == PERF_P5_STARTS && perf_p6_gate_ok(p50_6_ms)
+        rows.push(perf_ms_row(
+            "P6", perf_row_title("P6"), d6.samples, d6.p50_ns, d6.p95_ns, d6.p99_ns, d6.p50_ns,
+            perf_row_target("P6"), perf_row_gate("P6"), p6_ok, true, source_win,
+            if probes.failed > 0u64 { probes.error.clone() } else { "placeholder fixture index until task 08" },
+        ))
+    }
+
+    // P7
+    if hidden_err != "" {
+        rows.push(bench_skipped_unavailable("P7", hidden_skip_reason, env))
+    } else {
+        let cpu_ms = perf_ms_f64(hidden.cpu_ns)
+        rows.push(perf_ms_value_row(
+            "P7", perf_row_title("P7"), hidden.cpu_ns,
+            perf_row_target("P7"), perf_row_gate("P7"), perf_p7_gate_ok(cpu_ms),
+            source_win, "settle=${settle_ms} ms; measured=${hidden_measure_ms} ms hidden",
+        ))
+    }
+
+    // P8
+    if hidden_err != "" {
+        rows.push(bench_skipped_unavailable("P8", hidden_skip_reason, env))
+    } else {
+        let mem_growth = std.num.max(hidden.working_set_growth_bytes, hidden.private_growth_bytes)
+        rows.push(perf_count_row(
+            "P8", perf_row_title("P8"), "B", 1u64, hidden.disk_bytes,
+            perf_row_target("P8"), perf_row_gate("P8"), perf_p8_gate_ok(hidden.disk_bytes, mem_growth),
+            false, source_win, "disk=${hidden.disk_bytes} B, working set growth=${hidden.working_set_growth_bytes} B, private growth=${hidden.private_growth_bytes} B",
+        ))
+    }
+
+    // P9
+    if hidden_err != "" {
+        rows.push(bench_skipped_unavailable("P9", hidden_skip_reason, env))
+    } else {
+        rows.push(perf_mb_row(
+            "P9", perf_row_title("P9"), hidden.private_after_trim_bytes,
+            perf_row_target("P9"), perf_row_gate("P9"), perf_p9_gate_ok(hidden.private_after_trim_bytes),
+            source_win, "private=${hidden.private_after_trim_bytes} B after trim-on-hide",
+        ))
+    }
+
+    // P10
+    if ci_real_skip {
+        rows.push(perf_skipped_ci("P10", visible_skip_reason))
+    } else if visible_err != "" {
+        rows.push(bench_skipped_unavailable("P10", visible_skip_reason, env))
+    } else {
+        rows.push(perf_mb_row(
+            "P10", perf_row_title("P10"), visible.private_avg_bytes,
+            perf_row_target("P10"), perf_row_gate("P10"), perf_p10_gate_ok(visible.private_avg_bytes),
+            source_win, "private average=${visible.private_avg_bytes} B over ${bench_visible_measure_ms(env)} ms",
+        ))
+    }
+
+    // P11
+    if ci_real_skip {
+        rows.push(perf_skipped_ci("P11", visible_skip_reason))
+    } else if growth_err != "" {
+        rows.push(bench_skipped_unavailable("P11", growth_skip_reason, env))
+    } else {
+        rows.push(perf_mb_row(
+            "P11", perf_row_title("P11"), growth.growth_bytes,
+            perf_row_target("P11"), perf_row_gate("P11"), perf_p11_gate_ok(growth.growth_bytes),
+            source_win, "private growth=${growth.growth_bytes} B over ${bench_p11_cycles(env)} cycles",
+        ))
+    }
+
+    // P12
+    let p12_ok = exe_bytes > 0u64 && perf_p12_gate_ok(exe_bytes)
+    rows.push(perf_mb_row(
+        "P12", perf_row_title("P12"), exe_bytes,
+        perf_row_target("P12"), perf_row_gate("P12"), p12_ok,
+        source_win, if exe_bytes > 0u64 { "size=${exe_bytes} B on disk" } else { "could not stat running exe" },
+    ))
+
+    // P13
+    rows.push(perf_skipped_manual())
+
+    bench_emit(rows.view_of(), env, opts, bench_dir, env_error, env_reason)
+}
+
+fn bench_emit(rows: [MetricRow], env: BenchEnvironment, opts: BenchOptions, bench_dir: str, env_error: bool, env_reason: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let text = if opts.json { format_perf_json(rows) } else { format_perf_report(rows, env, opts.gate) }
+    let _ = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let default_name = if opts.json { "report.json" } else { "report.txt" }
+    let default_path = std.path.join(bench_dir, default_name)
+    let report_path = match opts.report {
+        .Some(p) => p.clone(),
+        .None => default_path.clone(),
+    }
+    let wrote = try {
+        std.sys.write_text(report_path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if wrote {
+        std.sys.Stdio.eprintln("bench report written: $report_path")
+    } else {
+        std.sys.Stdio.eprintln("error: cannot write report file: $report_path")
+    }
+    let failures = perf_gate_failures(rows)
+    if opts.gate && failures.len() > 0u64 {
+        std.sys.Stdio.eprintln("gate failed: ${perf_failing_ids_text(rows)}")
+    }
+    if env_error {
+        std.sys.Stdio.eprintln("error: environment cannot run the requested bench suite: $env_reason")
+    }
+    let explicit_report = opts.report is .Some(_)
+    if explicit_report {
+        let _ = try {
+            std.sys.Fs.remove_tree(bench_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if !wrote {
+        return 2u8
+    }
+    perf_exit_code(rows, opts.gate, env_error)
+}

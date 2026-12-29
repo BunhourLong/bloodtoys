@@ -1,0 +1,206 @@
+namespace bloodtoys
+
+/// Result written by the fresh `--bench-probe FILE` process (P5/P6).
+@derive(Eq, Show)
+pub struct ProbeResult {
+    pub window: str = "failed"
+    pub hotkey: str = "unsupported"
+    pub warmed_ns: u64 = 0u64
+    pub index_ns: u64 = 0u64
+    pub error: str = ""
+}
+
+pub fn format_probe_result(r: ProbeResult) -> str {
+    let out = std.text.with_capacity(128)
+    out.push("window=")
+    out.push(r.window)
+    out.push("\nhotkey=")
+    out.push(r.hotkey)
+    out.push("\nwarmed_ns=")
+    std.text.push_u64(mut out, r.warmed_ns)
+    out.push("\nindex_ns=")
+    std.text.push_u64(mut out, r.index_ns)
+    out.push("\nerror=")
+    out.push(r.error)
+    out.push("\n")
+    out
+}
+
+fn probe_line_value(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        let prefix = "$key="
+        if line.starts_with(prefix) && line.len() >= prefix.len() {
+            return .Some(line[prefix.len()..line.len()].clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_probe_result(text: str) -> Option<ProbeResult> {
+    let window = probe_line_value(text, "window") ?? ""
+    let hotkey = probe_line_value(text, "hotkey") ?? ""
+    if window == "" && hotkey == "" && !text.contains("warmed_ns=") {
+        return .None
+    }
+    let warmed_v = probe_line_value(text, "warmed_ns") ?? "0"
+    let index_v = probe_line_value(text, "index_ns") ?? "0"
+    let warmed: u64 = try {
+        std.text.parse_u64(warmed_v)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let index: u64 = try {
+        std.text.parse_u64(index_v)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let error = probe_line_value(text, "error") ?? ""
+    .Some(ProbeResult { window: window, hotkey: hotkey, warmed_ns: warmed, index_ns: index, error })
+}
+
+fn probe_write(path: str, r: ProbeResult) needs { std.sys.Fs } {
+    let text = format_probe_result(r)
+    let _ = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Consumer half of the bench: spawns `starts` fresh `BloodToys.exe --bench-probe FILE`
+/// processes sequentially, parses their reports, and removes the probe files.
+pub struct ProbeSuiteOutcome {
+    pub warmed_ns: Vec<u64> = []
+    pub index_ns: Vec<u64> = []
+    pub failed: u64 = 0u64
+    pub window_failed: u64 = 0u64
+    pub hotkey_failed: u64 = 0u64
+    pub error: str = ""
+}
+
+pub fn perf_run_probes(exe: str, tmp_dir: str, starts: u64) -> ProbeSuiteOutcome needs { std.sys.Process, std.sys.Fs } {
+    let out = ProbeSuiteOutcome {}
+    let i: u64 = 0u64
+    while i < starts {
+        let name = std.text.with_capacity(24)
+        name.push("probe-")
+        std.text.push_u64(mut name, i)
+        name.push(".txt")
+        let path = std.path.join(tmp_dir, name)
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let cmd = std.sys.command(exe)
+        std.sys.arg(mut cmd, "--bench-probe")
+        std.sys.arg(mut cmd, path)
+        std.sys.timeout(mut cmd, 30_000_000_000u64)
+        let ran = try {
+            let _ = std.sys.Process.run(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        let text = text_opt ?? ""
+        let parsed = parse_probe_result(text)
+        if parsed is .Some(r) {
+            if r.window != "ok" {
+                out.window_failed += 1u64
+                out.failed += 1u64
+                if out.error == "" {
+                    out.error = if r.error.len() > 0u64 { r.error.clone() } else { "probe window failed" }
+                }
+            } else {
+                if r.hotkey != "ok" {
+                    out.hotkey_failed += 1u64
+                    out.failed += 1u64
+                }
+                if r.warmed_ns > 0u64 { out.warmed_ns.push(r.warmed_ns) }
+                if r.index_ns > 0u64 { out.index_ns.push(r.index_ns) }
+            }
+        } else {
+            out.failed += 1u64
+            if out.error == "" {
+                out.error = if ran { "probe report missing or malformed" } else { "probe process failed" }
+            }
+        }
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Fresh probe process entry: open and pre-warm the hidden panel, register the real Alt+Space
+/// hotkey on its dedicated listener thread, record the warmed timestamp, then build the 5,000
+/// entry fixture (P6 placeholder until task 08) and record that timestamp too.
+pub fn run_bench_probe(path: str, entry_ns: u64) -> u8 needs {
+    ui.WindowHost, WinMonitors, WinHotkey, UiInbox, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+} {
+    let result = ProbeResult {}
+    if std.os.target() is .Windows {
+        let runner = ui.app.Runner.open<PanelWin, PanelMsg>()
+        let state = PanelAppState { config: PanelRunConfig { start_visible: false, use_hotkey: false, exit_on_hide: false } }
+        let arrival = std.sync.Shared.new_atomic<u64>(0u64)
+        let alive = panel_turn(mut runner, mut state, arrival)
+        let host = runner.window_handle(PanelWin {})
+        if !alive || !runner.is_open(PanelWin {}) || host == 0u64 {
+            result.window = "failed"
+            result.error = "panel window failed to open"
+        } else {
+            result.window = "ok"
+            state.host = host
+            let origin = panel_screen_origin(host)
+            state.origin_x = origin.x
+            state.origin_y = origin.y
+            let status = std.sync.Shared.new_atomic<u32>(0u32)
+            let tid = std.sync.Shared.new_atomic<u32>(0u32)
+            let stop = std.sync.Shared.new_atomic<bool>(false)
+            scope(max_concurrency = 2) {
+                let task = fork { run_hotkey_listener(host, status, tid, stop, arrival) }
+                let st = wait_hotkey_status(status)
+                if st is .Ok {
+                    result.hotkey = "ok"
+                } else if st is .Taken {
+                    result.hotkey = "taken"
+                } else {
+                    result.hotkey = "unsupported"
+                }
+                result.warmed_ns = std.perf.now_ns().saturating_sub(entry_ns)
+                // P6 placeholder: prepare the 5,000-entry fixture index until task 08 lands.
+                let batch = perf_fixture_batch()
+                let ctx = perf_p4_context(1_700_000_000u64)
+                let rows = prepared_batch_query(batch, "fire", ctx)
+                perf_results_checksum(rows).black_box()
+                result.index_ns = std.perf.now_ns().saturating_sub(entry_ns)
+                stop_hotkey_listener(tid, status, stop)
+                let _ = task.join_ok()
+            }
+            status.release_atomic()
+            tid.release_atomic()
+            stop.release_atomic()
+        }
+        arrival.release_atomic()
+        runner.close()
+    } else {
+        result.error = "probe is windows-only"
+    }
+    probe_write(path, result)
+    if result.window == "ok" && result.hotkey == "ok" { 0u8 } else { 4u8 }
+}
