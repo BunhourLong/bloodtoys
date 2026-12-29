@@ -64,9 +64,9 @@ shareable extern service WinRtSync {
     @target(os = "windows")
     fn HeapFree(h: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
     @target(os = "windows")
-    fn InterlockedIncrement(addr: u64) -> i32 = "InterlockedIncrement"
+    fn AcquireSRWLockExclusive(srw: u64) = "AcquireSRWLockExclusive"
     @target(os = "windows")
-    fn InterlockedDecrement(addr: u64) -> i32 = "InterlockedDecrement"
+    fn ReleaseSRWLockExclusive(srw: u64) = "ReleaseSRWLockExclusive"
     @target(os = "windows")
     fn WaitForSingleObject(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
     @target(os = "windows")
@@ -97,6 +97,15 @@ shareable extern service WinRtCbSymbols {
 /// IID are accepted so unknown COM interfaces never dispatch into wrong or OOB vtable slots.
 pub fn async_qi_allowed(riid: Guid, handler_iid: Guid) -> bool {
     riid == IID_IUNKNOWN || riid == IID_IAGILE_OBJECT || riid == handler_iid
+}
+
+priv fn cb_refcount_delta(this: u64, delta: i32) -> i32 needs { std.Unsafe, WinRtSync } {
+    WinRtSync.AcquireSRWLockExclusive(this + 40u64)
+    let p = std.ffi.MutPtr.from_raw<i32>(this + 8u64)
+    let next = p.read() + delta
+    p.write(next)
+    WinRtSync.ReleaseSRWLockExclusive(this + 40u64)
+    next
 }
 
 @target(os = "windows")
@@ -141,7 +150,7 @@ fn bt_async_qi(this: u64, riid: u64, out: u64) -> i32 {
                 std.ffi.MutPtr.from_raw<u64>(out).write(0u64)
                 return HRESULT_E_NOINTERFACE.to_i32()
             }
-            let _ = WinRtSync.InterlockedIncrement(this + 8u64)
+            let _ = cb_refcount_delta(this, 1i32)
             std.ffi.MutPtr.from_raw<u64>(out).write(this)
             0i32
         }
@@ -151,8 +160,10 @@ fn bt_async_qi(this: u64, riid: u64, out: u64) -> i32 {
 @target(os = "windows")
 @c_fn("bt_async_addref")
 fn bt_async_addref(this: u64) -> u32 {
-    provide { WinRtSync } {
-        WinRtSync.InterlockedIncrement(this + 8u64).to_u32()
+    provide { std.Unsafe } {
+        provide { WinRtSync } {
+            cb_refcount_delta(this, 1i32).to_u32()
+        }
     }
 }
 
@@ -161,7 +172,7 @@ fn bt_async_addref(this: u64) -> u32 {
 fn bt_async_release(this: u64) -> u32 {
     provide { std.Unsafe } {
         provide { WinRtSync } {
-            let remaining = WinRtSync.InterlockedDecrement(this + 8u64)
+            let remaining = cb_refcount_delta(this, -1i32)
             if remaining == 0i32 {
                 let event = std.ffi.Ptr.from_raw<u64>(this + 16u64).read()
                 if event != 0u64 {
@@ -328,12 +339,11 @@ priv fn live_hstring_to_str(raw: u64) -> Result<str, WinError> needs { WinRt, Me
     }
 }
 
-priv fn handler_addref(ptr: u64) -> i32 needs { WinRtSync } {
-    WinRtSync.InterlockedIncrement(ptr + 8u64)
-}
-
 priv fn handler_release(ptr: u64) -> i32 needs { WinRtSync, Memory } {
-    let remaining = WinRtSync.InterlockedDecrement(ptr + 8u64)
+    WinRtSync.AcquireSRWLockExclusive(ptr + 40u64)
+    let remaining = Memory.read_i32(ptr + 8u64) - 1i32
+    Memory.write_i32(ptr + 8u64, remaining)
+    WinRtSync.ReleaseSRWLockExclusive(ptr + 40u64)
     if remaining == 0i32 {
         let event = Memory.read_u64(ptr + 16u64)
         if event != 0u64 {
@@ -442,7 +452,8 @@ priv fn live_await_operation(raw: u64, handler_iid: Guid, timeout_ms: u64, shutd
         return .Err(last_error_from(WinErrorApi.GetLastError(), "CreateEventW"))
     }
     // 80-byte delegate block: [0..8] vtable ptr, [8..12] refcount, [16..24] event,
-    // [24..40] expected handler IID (16 bytes), [48..80] 4-slot vtable.
+    // [24..40] expected handler IID (16 bytes), [40..48] SRWLOCK (0 = SRWLOCK_INIT),
+    // [48..80] 4-slot vtable.
     let base = WinRtSync.HeapAlloc(WinRtSync.GetProcessHeap(), 8u32, 80u64)
     if base == 0u64 {
         let gle = WinErrorApi.GetLastError()
