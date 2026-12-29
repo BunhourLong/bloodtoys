@@ -137,3 +137,68 @@ Open `design/choose-suite.html`: it shows all five directions in one page. Same 
 Checked in headless Chrome from `file://`: the keyboard-only journey passes in all three (C 13, D 12, E 13 key presses), every button on 12 screens and states was clicked, 0 script errors, 0 network requests. Not checked: a screen reader, real Windows, Firefox and Safari.
 
 - **F · Combined** (`suite-f.html`, approved 2026-12-29): E is the settings window, D's rows live in the launcher, C's keyboard is the hotkey recorder in both. Changes to the approved launcher: a `:` prefix and chip for tools, tool results next to apps, `Ctrl+J` / `Ctrl+K` to move, and the panel grows to 548px while recording a hotkey. Build order: launcher rows, recorder, workbench window, then live panels tool by tool. The keyboard-only journey passes in the window (13 key presses) and in the launcher; every button on 16 screens and states was clicked with 0 errors.
+
+---
+
+# Window, mouse and keyboard tools — task 32 (waiting for user approval)
+
+The design gate for the window, mouse and keyboard tools (spec A12/A12a). Nothing under `src/` changed for it. Screens fit the approved **F, combined** shell (`suite-f.html`): tool pages use the 960×660 F window; preview/editor screens put preview left and controls right (1.18fr / 1fr for both zone editors, Add/Edit rule and Snippet editor; 1fr + 304–320px rail for the other preview screens), and list-centric screens (Workspaces, Remaps, Snippets library) use master-detail splits. Overlay scenes and the window switcher/focus scenes are shown in context on a 1040-wide desktop frame, and the shared overlay set from `suite-overlays.html` (toast, label, pill toolbar, selection, countdown, border) is reused with its exact tokens.
+
+## Open this first
+
+- **`design/review-windows.html`** — the one review page: links every prototype, shows every screen and state, explains the decision and lists open questions Q1–Q7 as A/B.
+- Interactive prototypes (self-contained, embedded fonts, no network):
+  - `design/prototypes/windows-zones-a.html` — Zone editor A · Canvas
+  - `design/prototypes/windows-zones-b.html` — Zone editor B · Precision
+  - `design/prototypes/windows-drag-overlay.html` — drag overlay states
+  - `design/prototypes/windows-window-tools.html` — Workspaces, Window switcher, Always on top · opacity · dimmer
+  - `design/prototypes/windows-mouse-tools.html` — Mouse helpers, Mouse jump, Hot corners
+  - `design/prototypes/windows-accent-guide.html` — Quick Accent picker, Shortcut guide, On-screen keys
+  - `design/prototypes/windows-keys-remap.html` — Remap list, Add rule, Edit rule, Key recorder/conflict
+  - `design/prototypes/windows-keys-beyond.html` — Tap or hold, Layers, Macro, Mouse buttons
+  - `design/prototypes/windows-snippets.html` — Snippet library, Snippet editor, `{input:Name}` form
+- Screenshots: 141 PNGs in `design/screens/windows-*.png` — every screen × every state in dark (95 states total), plus light and 200% text per screen. Prototypes also include the high-contrast toggle in the top bar.
+- Approvals: 24 new `waiting` rows in `design/approvals.md` (not approved; no Blood UI code written).
+
+## Zone editor — two directions, same job
+
+Both start with 2 zones on a 3440 × 1440 ultrawide and do the same 8 steps: add zone (3), select 2 + 3, merge (2), gap 24 px, key 1, undo, redo. Both have numeric width % and gap px entry, inline errors, empty state and key picker. Both use the F tool-page grid: preview left (1.18fr), controls right (1fr), one column at 200% text.
+
+- **A · Canvas** (`windows-zones-a.html`): monitor-first; layout tabs sit above the monitor on the left, Inspector on the right; click zones or drag divider handles, key picker opens after **Assign key…**. Tradeoff: direct spatial feel, one extra click for the key; inspector scrolls at 660 px when picker opens (picker scrolls into view).
+- **B · Precision** (`windows-zones-b.html`): preview on the left with clickable change history; controls on the right with zone rows width % + px, − / + gap stepper, visible keys 1–9. Tradeoff: no preview drag, longer form focus path, one fewer click for a key.
+
+### Journey timing and counts (headless Chrome 159, CDP input, includes automation round-trips)
+
+| Direction | Mode | 8-step journey | Input count | 3-run range | Result |
+| --- | --- | --- | --- | --- | --- |
+| A · Canvas | Mouse | add → select 2 → select 3 → merge → gap 24 → key 1 → undo → redo | 9 mouse actions + 3 typed keys (`2`,`4`,`Enter`) | 294–322 ms | 2 zones, gap 24, key 1; undo key null → redo key 1 |
+| A · Canvas | Keyboard only | `a 2 3 m g 2 4 Enter k 1 z y` | 12 key presses, 0 mouse | 276–279 ms | same final state; 0 console errors |
+| B · Precision | Mouse | same 8 steps | 8 mouse actions + 3 typed keys | 287–291 ms | same final state |
+| B · Precision | Keyboard only | same 12 keys | 12 key presses, 0 mouse | 277–284 ms | same final state; 0 console errors |
+
+Slow/awkward steps: triple-click selects the gap field for the mouse path; keyboard `G` focuses and selects it. A needs one extra click to open the key popover; B's key strip is one click. Timing includes CDP round-trips; every step answered well under 100 ms in this run.
+
+## One-direction screens
+
+- **Drag overlay** (`windows-drag-overlay.html`): idle zones, hovered zone with snap label, two zones joined at an edge (link bar + join label + pill), monitor with no layout (empty), layout-read error toast. Window is draggable and zones respond to hover/drag.
+- **Window tools** (`windows-window-tools.html`): Workspaces (list, capture progress 2/4, launch progress 2/4, empty, failed-app error), window switcher strip (default, many, empty, unavailable), focus tools (pinned border + ticks/pill, opacity 65%, dimmer, elevated error, no target).
+- **Mouse tools** (`windows-mouse-tools.html`): highlight/spotlight/crosshair plus off and secure-desktop error; mouse jump 3×2, 4×3, one-display empty and layout error; hot corners default/configured/empty/conflict.
+- **Screen helpers** (`windows-accent-guide.html`): Quick Accent picker at 3, 8 and 25 symbols plus no-variants and blocked-window states; shortcut guide with search, empty search and unavailable error; on-screen keys with pressed state, hidden and unavailable.
+- **Keyboard** (`windows-keys-remap.html`, `windows-keys-beyond.html`, `windows-snippets.html`): remap list/add/edit/recorder/conflict with drawn keyboard layers and free/used/Windows-owned/conflict states (empty drafts and recorder idle/unavailable states included); tap or hold, layers with on-screen mark, macro recorder/editor/playback, mouse buttons; snippet library, editor and `{input:Name}` form.
+
+## Checks (scripts in $TMPDIR, not committed)
+
+- `smoke.mjs`: 122 screen × state × theme/scale loads across 9 prototypes → 0 console errors, 0 external requests, 0 unlabeled buttons.
+- `interact.mjs`: 102 mouse/DOM checks across all 9 prototypes → 102/102 passed, 0 console errors.
+- `keyboard.mjs`: 34 keyboard-only checks → 34/34 passed, 0 console errors.
+- `verify_fixes.mjs`: 39 checks for the fresh-review fixes (new empty/error states, keyboard switches and zone activation, tap-or-hold/macro recording, empty Play disabled, in-context toasts, overlay token values, F column layout) → 39/39 passed, 0 console errors.
+- `journey.mjs`: zone journey × 3 repeats per direction/mode → all final states correct, 0 console errors.
+- `capture.mjs`: 141 PNGs written to `design/screens/windows-*.png`; review link checker: 0 missing local links, 0 external URLs in prototypes or review page.
+
+## Open questions (asked as A/B on the review page)
+
+Q1 Zone editor direction (A Canvas / B Precision) — the main choice. Q2–Q7 default to A if not mentioned: workspace capture step-by-step (A) vs checklist (B); drag overlay hover labels (A) vs permanent sizes (B); mouse jump monitor thumbnails (A) vs flat grid (B); snippet input dialog (A) vs inline fields (B); macro step list + editor (A) vs timeline strip (B); accent default 8 symbols (A) vs 3 (B).
+
+## Limits and status
+
+Sample data only; no screen reader or real Windows tested. The list of Windows-owned chords (`Tab`, `F4`, `S`, `D`) is a hand-written sample — tasks 16/25/45 must verify it against Microsoft documentation and Windows APIs before using it in code. F theme tokens and the approved shared overlay token values are reused unchanged (`--ov-border`, `--ov-plate`, `--ov-scrim`, `--ov-bg`; label colours alias the approved plate/text). Preview-only mock-scene variables local to these prototypes — `--desk-1`, `--desk-2`, `--desk-3`, `--desk-glow`, `--win-bg`, `--win-bar`, `--win-border` — are listed here for approval and are not production F tokens. **Status: waiting for user approval.** Task 32 is `needs user approval` in `PLAN.md`; 24 rows are `waiting` in `design/approvals.md`; the user gets `design/review-windows.html`. No Blood UI code was written.
