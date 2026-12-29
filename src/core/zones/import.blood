@@ -1,0 +1,1189 @@
+namespace bloodtoys
+
+priv const ZONES_MAX_IMPORT_RECORDS: u64 = 10_000
+priv const ZONES_MAX_IMPORT_ISSUES: u64 = 1_000
+
+// PowerToys FancyZones import: pure parsing of the five JSON files
+// (custom-layouts, applied-layouts, default-layouts, layout-hotkeys and
+// app-zone-history). Never touches PowerToys' files; each bad record is
+// skipped and reported while every valid record is kept.
+
+@derive(Eq, Show)
+priv struct ZonesImportedApplied {
+    pub layout_id: str
+    pub layout_type: ZonesLayoutType
+    pub zone_count: u64
+    pub show_spacing: bool
+    pub spacing: i64
+    pub sensitivity_radius: i64
+    pub monitor: ZonesMonitorIdentity
+    pub desktop: str
+}
+
+@derive(Eq, Show)
+priv struct ZonesImportedDefault {
+    pub orientation: ZonesOrientation
+    pub layout_id: Option<str>
+    pub layout_type: ZonesLayoutType
+    pub zone_count: u64
+    pub show_spacing: bool
+    pub spacing: i64
+    pub sensitivity_radius: i64
+}
+
+@derive(Eq, Show)
+priv struct ZonesImportIssue {
+    pub file: str
+    pub record: u64
+    pub message: str
+}
+
+@derive(Eq, Show)
+priv struct ZonesImportReport {
+    pub files_read: u64
+    pub files_failed: u64
+    pub records_kept: u64
+    pub records_skipped: u64
+    pub issues: Vec<ZonesImportIssue>
+}
+
+@derive(Eq, Show)
+priv struct ZonesPowertoyImport {
+    pub layouts: Vec<ZonesLayout>
+    pub applied: Vec<ZonesImportedApplied>
+    pub defaults: Vec<ZonesImportedDefault>
+    pub hotkeys: Vec<ZonesHotkey>
+    pub app_history: ZonesAppHistory
+    pub report: ZonesImportReport
+}
+
+@derive(Eq, Show)
+priv struct ZonesPowertoyFiles {
+    pub custom_layouts: Option<str>
+    pub applied_layouts: Option<str>
+    pub default_layouts: Option<str>
+    pub layout_hotkeys: Option<str>
+    pub app_zone_history: Option<str>
+}
+
+priv struct ZonesImportAccum {
+    pub layouts: Vec<ZonesLayout>
+    pub applied: Vec<ZonesImportedApplied>
+    pub defaults: Vec<ZonesImportedDefault>
+    pub hotkeys: Vec<ZonesHotkey>
+    pub history: ZonesAppHistory
+    pub report: ZonesImportReport
+}
+
+priv struct ZonesPtHistoryItem {
+    pub monitor: ZonesMonitorIdentity
+    pub desktop: str
+    pub layout_id: str
+    pub zones: Vec<u64>
+}
+
+priv fn zones_import_accum_new() -> ZonesImportAccum {
+    ZonesImportAccum {
+        layouts: Vec.new<ZonesLayout>(),
+        applied: Vec.new<ZonesImportedApplied>(),
+        defaults: Vec.new<ZonesImportedDefault>(),
+        hotkeys: Vec.new<ZonesHotkey>(),
+        history: zones_app_history_new(),
+        report: ZonesImportReport {
+            files_read: 0,
+            files_failed: 0,
+            records_kept: 0,
+            records_skipped: 0,
+            issues: Vec.new<ZonesImportIssue>(),
+        },
+    }
+}
+
+priv fn zones_import_issue(mut acc: ZonesImportAccum, file: str, record: u64, message: str) {
+    if acc.report.issues.len() >= ZONES_MAX_IMPORT_ISSUES {
+        return
+    }
+    acc.report.issues.push(ZonesImportIssue {
+        file: file.clone(),
+        record,
+        message: message.clone(),
+    })
+}
+
+// --- zero-copy JSON helpers (std.json.Cursor) -------------------------------
+
+/// Validates the whole document and returns a cursor at its root. Returns None
+/// for malformed JSON or trailing junk.
+priv fn zones_json_root_cursor(bytes: [u8]) -> Option<std.json.Cursor> {
+    let out: Option<Option<std.json.Cursor>> = try {
+        let head = std.json.Cursor.new(bytes)
+        let walk = head
+        walk.skip_value()?
+        if walk.at_end() { .Some(.Some(head)) } else { .Some(.None) }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match out {
+        .Some(.Some(c)) => .Some(c),
+        _ => .None,
+    }
+}
+
+priv fn zones_json_array_field(root: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let out: Option<Option<std.json.Cursor>> = try {
+        if root.kind()? is .Object {
+            match root.get_field(key)? {
+                .Some(arr) => if arr.kind()? is .Array { .Some(.Some(arr)) } else { .Some(.None) },
+                .None => .Some(.None),
+            }
+        } else {
+            .Some(.None)
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match out {
+        .Some(.Some(c)) => .Some(c),
+        _ => .None,
+    }
+}
+
+priv fn zones_json_number_i64(c: std.json.Cursor) -> Option<i64> {
+    let as_int: Option<i64> = try {
+        .Some(c.as_i64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match as_int {
+        .Some(v) => .Some(v),
+        .None => {
+            let as_flt: Option<f64> = try {
+                .Some(c.as_f64()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match as_flt {
+                .Some(v) => {
+                    if v < -9_000_000_000_000_000.0 || v > 9_000_000_000_000_000.0 {
+                        .None
+                    } else {
+                        let i = v.to_i64()
+                        if i.to_f64() == v { .Some(i) } else { .None }
+                    }
+                }
+                .None => .None,
+            }
+        }
+    }
+}
+
+priv fn zones_json_field_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match c.get_field(key)? {
+        .Some(v) => .Some(v.as_str()?),
+        .None => .None,
+    }
+}
+
+priv fn zones_json_field_i64(c: std.json.Cursor, key: str) -> Option<i64> fails { std.json.Bad } {
+    match c.get_field(key)? {
+        .Some(v) => zones_json_number_i64(v),
+        .None => .None,
+    }
+}
+
+priv fn zones_json_field_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    match zones_json_field_i64(c, key)? {
+        .Some(v) => if v >= 0 { .Some(v.to_u64()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn zones_json_field_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    c.opt_bool(key)?
+}
+
+priv fn zones_json_u64_array(c: std.json.Cursor, max_len: u64) -> Option<Vec<u64>> fails { std.json.Bad } {
+    if !(c.kind()? is .Array) {
+        return .None
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(8)
+    let it = c
+    while true {
+        match it.next_elem()? {
+            .Some(e) => {
+                if out.len() >= max_len {
+                    return .None
+                }
+                match zones_json_number_i64(e) {
+                    .Some(v) => if v >= 0 {
+                        out.push(v.to_u64())
+                    } else {
+                        return .None
+                    },
+                    .None => return .None,
+                }
+            }
+            .None => break,
+        }
+    }
+    .Some(out)
+}
+
+priv fn zones_json_u64_matrix(c: std.json.Cursor, max_rows: u64, max_cols: u64) -> Option<Vec<Vec<u64>>> fails { std.json.Bad } {
+    if !(c.kind()? is .Array) {
+        return .None
+    }
+    let out: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(8)
+    let it = c
+    while true {
+        match it.next_elem()? {
+            .Some(row) => {
+                if out.len() >= max_rows {
+                    return .None
+                }
+                match zones_json_u64_array(row, max_cols)? {
+                    .Some(v) => out.push(v),
+                    .None => return .None,
+                }
+            }
+            .None => break,
+        }
+    }
+    .Some(out)
+}
+
+// --- monitor / device helpers ------------------------------------------------
+
+/// Extracts the hardware model token from a Windows display device path such
+/// as `\\?\DISPLAY#DEL40A5#5&...#{guid}`; returns "" when the path has no
+/// DISPLAY# segment.
+priv fn zones_monitor_model_from_device_id(id: str) -> str {
+    let start_opt: Option<u64> = try {
+        .Some(std.text.find(id, "DISPLAY#")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match start_opt {
+        .None => "",
+        .Some(start) => {
+            let seg_start = start + 8
+            let end_opt: Option<u64> = try {
+                .Some(std.text.find_from(id, "#", seg_start)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            match end_opt {
+                .Some(end) => {
+                    if end > seg_start && end - seg_start <= ZONES_MAX_MONITOR_FIELD_BYTES {
+                        let seg = id[seg_start..end].clone()
+                        if zones_text_clean(seg) {
+                            return seg
+                        }
+                    }
+                    ""
+                }
+                .None => "",
+            }
+        }
+    }
+}
+
+priv fn zones_json_parse_device(c: std.json.Cursor) -> Option<(ZonesMonitorIdentity, str)> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) {
+        return .None
+    }
+    let monitor = match zones_json_field_str(c, "monitor")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let instance = match c.opt_str("monitor-instance")? {
+        .Some(v) => v,
+        .None => "",
+    }
+    let serial = match c.opt_str("serial-number")? {
+        .Some(v) => v,
+        .None => "",
+    }
+    let number = match zones_json_field_i64(c, "monitor-number")? {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let desktop = match zones_json_field_str(c, "virtual-desktop")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !zones_uuid_valid(desktop) {
+        return .None
+    }
+    let model = zones_monitor_model_from_device_id(monitor)
+    let ident = ZonesMonitorIdentity {
+        model,
+        serial,
+        device_id: monitor,
+        instance_id: instance,
+        number,
+    }
+    if !zones_monitor_identity_valid(ident) {
+        return .None
+    }
+    .Some((ident, desktop))
+}
+
+// --- custom-layouts.json -----------------------------------------------------
+
+priv fn zones_json_parse_custom_layout(elem: std.json.Cursor) -> Option<ZonesLayout> fails { std.json.Bad } {
+    if !(elem.kind()? is .Object) {
+        return .None
+    }
+    let uuid = match zones_json_field_str(elem, "uuid")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !zones_uuid_valid(uuid) {
+        return .None
+    }
+    let name = match zones_json_field_str(elem, "name")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !zones_text_clean(name) || name.len() > ZONES_MAX_NAME_BYTES {
+        return .None
+    }
+    let typ = match zones_json_field_str(elem, "type")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let info = match elem.get_field("info")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !(info.kind()? is .Object) {
+        return .None
+    }
+    let sens = match zones_json_field_i64(info, "sensitivity-radius")? {
+        .Some(v) => v,
+        .None => ZONES_DEFAULT_SENSITIVITY_RADIUS,
+    }
+    if typ == "grid" {
+        let rows_num = match zones_json_field_u64(info, "rows")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let cols_num = match zones_json_field_u64(info, "columns")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let rows_c = match info.get_field("rows-percentage")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let rows_p = match zones_json_u64_array(rows_c, ZONES_MAX_GRID_DIM)? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let cols_c = match info.get_field("columns-percentage")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let cols_p = match zones_json_u64_array(cols_c, ZONES_MAX_GRID_DIM)? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let cells_c = match info.get_field("cell-child-map")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let cells = match zones_json_u64_matrix(cells_c, ZONES_MAX_GRID_DIM, ZONES_MAX_GRID_DIM)? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if rows_num != rows_p.len() || cols_num != cols_p.len() {
+            return .None
+        }
+        let show_spacing = match zones_json_field_bool(info, "show-spacing")? {
+            .Some(v) => v,
+            .None => true,
+        }
+        let spacing = match zones_json_field_i64(info, "spacing")? {
+            .Some(v) => v,
+            .None => ZONES_DEFAULT_SPACING,
+        }
+        .Some(ZonesLayout {
+            id: uuid,
+            name,
+            model: .Grid { grid: ZonesGrid { rows: rows_p, columns: cols_p, cells } },
+            show_spacing,
+            spacing,
+            sensitivity_radius: sens,
+        })
+    } else if typ == "canvas" {
+        let ref_w = match zones_json_field_i64(info, "ref-width")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let ref_h = match zones_json_field_i64(info, "ref-height")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let zones_c = match info.get_field("zones")? {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if !(zones_c.kind()? is .Array) {
+            return .None
+        }
+        let zones: Vec<ZonesCanvasZone> = Vec.with_capacity<ZonesCanvasZone>(4)
+        let it = zones_c
+        while true {
+            match it.next_elem()? {
+                .Some(zc) => {
+                    if zones.len() >= ZONES_MAX_ZONES {
+                        return .None
+                    }
+                    if !(zc.kind()? is .Object) {
+                        return .None
+                    }
+                    let x = match zones_json_field_i64(zc, "X")? {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    let y = match zones_json_field_i64(zc, "Y")? {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    let width = match zones_json_field_i64(zc, "width")? {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    let height = match zones_json_field_i64(zc, "height")? {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    zones.push(ZonesCanvasZone { x, y, width, height })
+                }
+                .None => break,
+            }
+        }
+        .Some(ZonesLayout {
+            id: uuid,
+            name,
+            model: .Canvas { canvas: ZonesCanvas { ref_width: ref_w, ref_height: ref_h, zones } },
+            show_spacing: true,
+            spacing: ZONES_DEFAULT_SPACING,
+            sensitivity_radius: sens,
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn zones_import_failed(mut acc: ZonesImportAccum, file: str, message: str) {
+    acc.report.files_failed += 1
+    zones_import_issue(mut acc, file, 0, message)
+}
+
+priv fn zones_import_custom_layouts(json: str, mut acc: ZonesImportAccum) {
+    let file = "custom-layouts.json"
+    if json.len() > ZONES_MAX_FILE_BYTES {
+        zones_import_failed(mut acc, file, "file too large")
+        return
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = match zones_json_root_cursor(bytes.view_of()) {
+        .Some(r) => r,
+        .None => {
+            zones_import_failed(mut acc, file, "invalid JSON")
+            return
+        }
+    }
+    let arr = match zones_json_array_field(root, "custom-layouts") {
+        .Some(a) => a,
+        .None => {
+            zones_import_failed(mut acc, file, "missing custom-layouts array")
+            return
+        }
+    }
+    acc.report.files_read += 1
+    let it = arr
+    let rec: u64 = 0
+    let stop = false
+    while !stop {
+        let step: Option<Option<std.json.Cursor>> = try {
+            match it.next_elem()? {
+                .Some(e) => .Some(.Some(e)),
+                .None => .Some(.None),
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match step {
+            .None => stop = true,
+            .Some(.None) => stop = true,
+            .Some(.Some(elem)) => {
+                rec += 1
+                if rec > ZONES_MAX_IMPORT_RECORDS {
+                    zones_import_issue(mut acc, file, 0, "too many records")
+                    return
+                }
+                let parsed: Option<ZonesLayout> = try {
+                    zones_json_parse_custom_layout(elem)?
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match parsed {
+                    .Some(layout) => match zones_layout_error(layout) {
+                        .None => {
+                            acc.layouts.push(layout)
+                            acc.report.records_kept += 1
+                        }
+                        .Some(reason) => {
+                            acc.report.records_skipped += 1
+                            zones_import_issue(mut acc, file, rec, reason)
+                        }
+                    },
+                    .None => {
+                        acc.report.records_skipped += 1
+                        zones_import_issue(mut acc, file, rec, "invalid custom layout record")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- applied-layouts.json ----------------------------------------------------
+
+priv fn zones_import_layout_settings_valid(layout_type: ZonesLayoutType, zone_count: u64, spacing: i64, sens: i64) -> bool {
+    if spacing < ZONES_MIN_GAP || spacing > ZONES_MAX_GAP {
+        return false
+    }
+    if sens < 0 || sens > ZONES_MAX_GAP {
+        return false
+    }
+    if zone_count > ZONES_MAX_ZONES {
+        return false
+    }
+    if layout_type is .Blank {
+        true
+    } else {
+        zone_count >= ZONES_MIN_ZONES
+    }
+}
+
+priv fn zones_json_parse_applied(elem: std.json.Cursor) -> Option<ZonesImportedApplied> fails { std.json.Bad } {
+    if !(elem.kind()? is .Object) {
+        return .None
+    }
+    let device_c = match elem.get_field("device")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let dev = match zones_json_parse_device(device_c)? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let (monitor, desktop) = dev
+    let layout_c = match elem.get_field("applied-layout")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !(layout_c.kind()? is .Object) {
+        return .None
+    }
+    let uuid = match zones_json_field_str(layout_c, "uuid")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !zones_uuid_valid(uuid) {
+        return .None
+    }
+    let typ_s = match zones_json_field_str(layout_c, "type")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let layout_type = match zones_layout_type_from_str(typ_s) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let show_spacing = match zones_json_field_bool(layout_c, "show-spacing")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let spacing = match zones_json_field_i64(layout_c, "spacing")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let zone_count = match zones_json_field_u64(layout_c, "zone-count")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sens = match zones_json_field_i64(layout_c, "sensitivity-radius")? {
+        .Some(v) => v,
+        .None => ZONES_DEFAULT_SENSITIVITY_RADIUS,
+    }
+    if !zones_import_layout_settings_valid(layout_type, zone_count, spacing, sens) {
+        return .None
+    }
+    .Some(ZonesImportedApplied {
+        layout_id: uuid,
+        layout_type,
+        zone_count,
+        show_spacing,
+        spacing,
+        sensitivity_radius: sens,
+        monitor,
+        desktop,
+    })
+}
+
+priv fn zones_import_applied_layouts(json: str, mut acc: ZonesImportAccum) {
+    let file = "applied-layouts.json"
+    if json.len() > ZONES_MAX_FILE_BYTES {
+        zones_import_failed(mut acc, file, "file too large")
+        return
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = match zones_json_root_cursor(bytes.view_of()) {
+        .Some(r) => r,
+        .None => {
+            zones_import_failed(mut acc, file, "invalid JSON")
+            return
+        }
+    }
+    let arr = match zones_json_array_field(root, "applied-layouts") {
+        .Some(a) => a,
+        .None => {
+            zones_import_failed(mut acc, file, "missing applied-layouts array")
+            return
+        }
+    }
+    acc.report.files_read += 1
+    let it = arr
+    let rec: u64 = 0
+    let stop = false
+    while !stop {
+        let step: Option<Option<std.json.Cursor>> = try {
+            match it.next_elem()? {
+                .Some(e) => .Some(.Some(e)),
+                .None => .Some(.None),
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match step {
+            .None => stop = true,
+            .Some(.None) => stop = true,
+            .Some(.Some(elem)) => {
+                rec += 1
+                if rec > ZONES_MAX_IMPORT_RECORDS {
+                    zones_import_issue(mut acc, file, 0, "too many records")
+                    return
+                }
+                let parsed: Option<ZonesImportedApplied> = try {
+                    zones_json_parse_applied(elem)?
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match parsed {
+                    .Some(v) => {
+                        acc.applied.push(v)
+                        acc.report.records_kept += 1
+                    }
+                    .None => {
+                        acc.report.records_skipped += 1
+                        zones_import_issue(mut acc, file, rec, "invalid applied-layout record")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- default-layouts.json ----------------------------------------------------
+
+priv fn zones_json_parse_default(elem: std.json.Cursor) -> Option<ZonesImportedDefault> fails { std.json.Bad } {
+    if !(elem.kind()? is .Object) {
+        return .None
+    }
+    let cfg = match zones_json_field_str(elem, "monitor-configuration")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let orientation: ZonesOrientation = if cfg == "horizontal" {
+        .Landscape
+    } else if cfg == "vertical" {
+        .Portrait
+    } else {
+        return .None
+    }
+    let layout_c = match elem.get_field("layout")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !(layout_c.kind()? is .Object) {
+        return .None
+    }
+    let layout_id: Option<str> = match layout_c.opt_str("uuid")? {
+        .Some(s) => if s.len() == 0 {
+            .None
+        } else if zones_uuid_valid(s) {
+            .Some(s)
+        } else {
+            return .None
+        },
+        .None => .None,
+    }
+    let typ_s = match zones_json_field_str(layout_c, "type")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let layout_type = match zones_layout_type_from_str(typ_s) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let show_spacing = match zones_json_field_bool(layout_c, "show-spacing")? {
+        .Some(v) => v,
+        .None => true,
+    }
+    let spacing = match zones_json_field_i64(layout_c, "spacing")? {
+        .Some(v) => v,
+        .None => ZONES_DEFAULT_SPACING,
+    }
+    let zone_count = match zones_json_field_u64(layout_c, "zone-count")? {
+        .Some(v) => v,
+        .None => ZONES_DEFAULT_ZONE_COUNT,
+    }
+    let sens = match zones_json_field_i64(layout_c, "sensitivity-radius")? {
+        .Some(v) => v,
+        .None => ZONES_DEFAULT_SENSITIVITY_RADIUS,
+    }
+    if !zones_import_layout_settings_valid(layout_type, zone_count, spacing, sens) {
+        return .None
+    }
+    .Some(ZonesImportedDefault {
+        orientation,
+        layout_id,
+        layout_type,
+        zone_count,
+        show_spacing,
+        spacing,
+        sensitivity_radius: sens,
+    })
+}
+
+priv fn zones_import_default_layouts(json: str, mut acc: ZonesImportAccum) {
+    let file = "default-layouts.json"
+    if json.len() > ZONES_MAX_FILE_BYTES {
+        zones_import_failed(mut acc, file, "file too large")
+        return
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = match zones_json_root_cursor(bytes.view_of()) {
+        .Some(r) => r,
+        .None => {
+            zones_import_failed(mut acc, file, "invalid JSON")
+            return
+        }
+    }
+    let arr = match zones_json_array_field(root, "default-layouts") {
+        .Some(a) => a,
+        .None => {
+            zones_import_failed(mut acc, file, "missing default-layouts array")
+            return
+        }
+    }
+    acc.report.files_read += 1
+    let it = arr
+    let rec: u64 = 0
+    let stop = false
+    while !stop {
+        let step: Option<Option<std.json.Cursor>> = try {
+            match it.next_elem()? {
+                .Some(e) => .Some(.Some(e)),
+                .None => .Some(.None),
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match step {
+            .None => stop = true,
+            .Some(.None) => stop = true,
+            .Some(.Some(elem)) => {
+                rec += 1
+                if rec > ZONES_MAX_IMPORT_RECORDS {
+                    zones_import_issue(mut acc, file, 0, "too many records")
+                    return
+                }
+                let parsed: Option<ZonesImportedDefault> = try {
+                    zones_json_parse_default(elem)?
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match parsed {
+                    .Some(v) => {
+                        acc.defaults.push(v)
+                        acc.report.records_kept += 1
+                    }
+                    .None => {
+                        acc.report.records_skipped += 1
+                        zones_import_issue(mut acc, file, rec, "invalid default-layout record")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- layout-hotkeys.json -----------------------------------------------------
+
+priv fn zones_json_parse_hotkey(elem: std.json.Cursor) -> Option<ZonesHotkey> fails { std.json.Bad } {
+    if !(elem.kind()? is .Object) {
+        return .None
+    }
+    let layout_id = match zones_json_field_str(elem, "layout-id")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !zones_uuid_valid(layout_id) {
+        return .None
+    }
+    let key = match zones_json_field_u64(elem, "key")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if key > 9 {
+        return .None
+    }
+    .Some(ZonesHotkey { layout_id, key })
+}
+
+priv fn zones_import_layout_hotkeys(json: str, mut acc: ZonesImportAccum) {
+    let file = "layout-hotkeys.json"
+    if json.len() > ZONES_MAX_FILE_BYTES {
+        zones_import_failed(mut acc, file, "file too large")
+        return
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = match zones_json_root_cursor(bytes.view_of()) {
+        .Some(r) => r,
+        .None => {
+            zones_import_failed(mut acc, file, "invalid JSON")
+            return
+        }
+    }
+    let arr = match zones_json_array_field(root, "layout-hotkeys") {
+        .Some(a) => a,
+        .None => {
+            zones_import_failed(mut acc, file, "missing layout-hotkeys array")
+            return
+        }
+    }
+    acc.report.files_read += 1
+    let it = arr
+    let rec: u64 = 0
+    let stop = false
+    while !stop {
+        let step: Option<Option<std.json.Cursor>> = try {
+            match it.next_elem()? {
+                .Some(e) => .Some(.Some(e)),
+                .None => .Some(.None),
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match step {
+            .None => stop = true,
+            .Some(.None) => stop = true,
+            .Some(.Some(elem)) => {
+                rec += 1
+                if rec > ZONES_MAX_IMPORT_RECORDS {
+                    zones_import_issue(mut acc, file, 0, "too many records")
+                    return
+                }
+                let parsed: Option<ZonesHotkey> = try {
+                    zones_json_parse_hotkey(elem)?
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match parsed {
+                    .Some(v) => {
+                        acc.hotkeys.push(v)
+                        acc.report.records_kept += 1
+                    }
+                    .None => {
+                        acc.report.records_skipped += 1
+                        zones_import_issue(mut acc, file, rec, "invalid layout-hotkey record")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- app-zone-history.json ---------------------------------------------------
+
+priv fn zones_json_parse_history_item(c: std.json.Cursor) -> Option<ZonesPtHistoryItem> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) {
+        return .None
+    }
+    let device_c = match c.get_field("device")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let dev = match zones_json_parse_device(device_c)? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let (monitor, desktop) = dev
+    let layout_id = match zones_json_field_str(c, "zoneset-uuid")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !zones_uuid_valid(layout_id) {
+        return .None
+    }
+    let zc = match c.get_field("zone-index-set")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let zones: Vec<u64> = Vec.with_capacity<u64>(4)
+    if zc.kind()? is .Array {
+        let it = zc
+        while true {
+            match it.next_elem()? {
+                .Some(e) => {
+                    if zones.len() >= ZONES_MAX_ZONES {
+                        return .None
+                    }
+                    match zones_json_number_i64(e) {
+                        .Some(v) => if v >= 0 && v < ZONES_MAX_ZONES.to_i64() {
+                            zones.push(v.to_u64())
+                        } else {
+                            return .None
+                        },
+                        .None => return .None,
+                    }
+                }
+                .None => break,
+            }
+        }
+    } else {
+        match zones_json_number_i64(zc) {
+            .Some(v) => if v >= 0 && v < ZONES_MAX_ZONES.to_i64() {
+                zones.push(v.to_u64())
+            } else {
+                return .None
+            },
+            .None => return .None,
+        }
+    }
+    if zones.len() == 0 {
+        return .None
+    }
+    .Some(ZonesPtHistoryItem { monitor, desktop, layout_id, zones })
+}
+
+priv fn zones_import_app_history_record(elem: std.json.Cursor, rec: u64, mut acc: ZonesImportAccum) {
+    let file = "app-zone-history.json"
+    let app_opt: Option<str> = try {
+        zones_json_field_str(elem, "app-path")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let app = match app_opt {
+        .Some(v) => v,
+        .None => {
+            acc.report.records_skipped += 1
+            zones_import_issue(mut acc, file, rec, "invalid app-path")
+            return
+        }
+    }
+    if !zones_text_bounded(app, ZONES_MAX_APP_BYTES) {
+        acc.report.records_skipped += 1
+        zones_import_issue(mut acc, file, rec, "invalid app-path")
+        return
+    }
+    let history_lookup: Option<Option<std.json.Cursor>> = try {
+        .Some(elem.get_field("history")?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match history_lookup {
+        .None => {
+            acc.report.records_skipped += 1
+            zones_import_issue(mut acc, file, rec, "malformed app history record")
+        }
+        .Some(.None) => {
+            // Old format: the top-level object itself is one history item.
+            let item: Option<ZonesPtHistoryItem> = try {
+                zones_json_parse_history_item(elem)?
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match item {
+                .Some(v) => {
+                    if zones_app_history_record(mut acc.history, app, .Normal, v.monitor, v.desktop, v.layout_id, v.zones.view_of()) {
+                        acc.report.records_kept += 1
+                    } else {
+                        acc.report.records_skipped += 1
+                        zones_import_issue(mut acc, file, rec, "invalid history record")
+                    }
+                }
+                .None => {
+                    acc.report.records_skipped += 1
+                    zones_import_issue(mut acc, file, rec, "invalid history record")
+                }
+            }
+        }
+        .Some(.Some(hc)) => {
+            let hk: Option<std.json.Kind> = try {
+                .Some(hc.kind()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match hk {
+                .Some(kind) => if kind is .Array {
+                    let it = hc
+                    let item_idx: u64 = 0
+                    let valid_items: u64 = 0
+                    let stop = false
+                    while !stop {
+                        let step: Option<Option<std.json.Cursor>> = try {
+                            match it.next_elem()? {
+                                .Some(e) => .Some(.Some(e)),
+                                .None => .Some(.None),
+                            }
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        match step {
+                            .None => {
+                                acc.report.records_skipped += 1
+                                zones_import_issue(mut acc, file, rec, "malformed history array")
+                                return
+                            }
+                            .Some(.None) => stop = true,
+                            .Some(.Some(item_elem)) => {
+                                item_idx += 1
+                                let item: Option<ZonesPtHistoryItem> = try {
+                                    zones_json_parse_history_item(item_elem)?
+                                } catch {
+                                    std.json.Bad { .. } => .None,
+                                }
+                                match item {
+                                    .Some(v) => {
+                                        if zones_app_history_record(mut acc.history, app, .Normal, v.monitor, v.desktop, v.layout_id, v.zones.view_of()) {
+                                            valid_items += 1
+                                        } else {
+                                            zones_import_issue(mut acc, file, rec, "invalid history item")
+                                        }
+                                    }
+                                    .None => zones_import_issue(mut acc, file, rec, "invalid history item"),
+                                }
+                            }
+                        }
+                    }
+                    if valid_items > 0 {
+                        acc.report.records_kept += 1
+                    } else {
+                        acc.report.records_skipped += 1
+                        zones_import_issue(mut acc, file, rec, "app has no valid history items")
+                    }
+                } else {
+                    acc.report.records_skipped += 1
+                    zones_import_issue(mut acc, file, rec, "history field is not an array")
+                },
+                .None => {
+                    acc.report.records_skipped += 1
+                    zones_import_issue(mut acc, file, rec, "malformed app history record")
+                }
+            }
+        }
+    }
+}
+
+priv fn zones_import_app_zone_history(json: str, mut acc: ZonesImportAccum) {
+    let file = "app-zone-history.json"
+    if json.len() > ZONES_MAX_FILE_BYTES {
+        zones_import_failed(mut acc, file, "file too large")
+        return
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = match zones_json_root_cursor(bytes.view_of()) {
+        .Some(r) => r,
+        .None => {
+            zones_import_failed(mut acc, file, "invalid JSON")
+            return
+        }
+    }
+    let arr = match zones_json_array_field(root, "app-zone-history") {
+        .Some(a) => a,
+        .None => {
+            zones_import_failed(mut acc, file, "missing app-zone-history array")
+            return
+        }
+    }
+    acc.report.files_read += 1
+    let it = arr
+    let rec: u64 = 0
+    let stop = false
+    while !stop {
+        let step: Option<Option<std.json.Cursor>> = try {
+            match it.next_elem()? {
+                .Some(e) => .Some(.Some(e)),
+                .None => .Some(.None),
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match step {
+            .None => stop = true,
+            .Some(.None) => stop = true,
+            .Some(.Some(elem)) => {
+                rec += 1
+                if rec > ZONES_MAX_IMPORT_RECORDS {
+                    zones_import_issue(mut acc, file, 0, "too many records")
+                    return
+                }
+                zones_import_app_history_record(elem, rec, mut acc)
+            }
+        }
+    }
+}
+
+// --- Entry point -------------------------------------------------------------
+
+/// Imports every provided PowerToys file independently. A missing file is
+/// skipped silently; a malformed file or record is reported and the rest of the
+/// data is kept. Pure: inputs are never modified and no files are written.
+priv fn zones_powertoys_import(files: ZonesPowertoyFiles) -> ZonesPowertoyImport {
+    let acc = zones_import_accum_new()
+    match files.custom_layouts {
+        .Some(j) => zones_import_custom_layouts(j, mut acc),
+        .None => (),
+    }
+    match files.applied_layouts {
+        .Some(j) => zones_import_applied_layouts(j, mut acc),
+        .None => (),
+    }
+    match files.default_layouts {
+        .Some(j) => zones_import_default_layouts(j, mut acc),
+        .None => (),
+    }
+    match files.layout_hotkeys {
+        .Some(j) => zones_import_layout_hotkeys(j, mut acc),
+        .None => (),
+    }
+    match files.app_zone_history {
+        .Some(j) => zones_import_app_zone_history(j, mut acc),
+        .None => (),
+    }
+    ZonesPowertoyImport {
+        layouts: acc.layouts,
+        applied: acc.applied,
+        defaults: acc.defaults,
+        hotkeys: acc.hotkeys,
+        app_history: acc.history,
+        report: acc.report,
+    }
+}

@@ -1,0 +1,586 @@
+namespace bloodtoys
+
+// Store tests: layouts.toml codec, path selection, atomic file save with .bak,
+// corrupt recovery and random layout round-trips.
+
+fn zs_sample_monitor() -> ZonesMonitorIdentity {
+    ZonesMonitorIdentity {
+        model: "DEL40A5",
+        serial: "SN123",
+        device_id: "\\\\?\\DISPLAY#DEL40A5#5&1a2b",
+        instance_id: "5&1a2b",
+        number: 1,
+    }
+}
+
+fn zs_sample_store() -> ZonesStore {
+    let store = zones_store_new()
+    let g = zl_grid_layout()
+    g.id = "layout-grid"
+    g.name = "Two columns"
+    assert zones_store_add_layout(mut store, g)
+    let c = zl_canvas_layout()
+    c.id = "layout-canvas"
+    c.name = "Canvas pair"
+    assert zones_store_add_layout(mut store, c)
+    assert zones_monitor_defaults_set(mut store.defaults, .Landscape, "layout-grid")
+    assert zones_monitor_defaults_set(mut store.defaults, .Portrait, "layout-canvas")
+    assert zones_assignment_set(
+        mut store.assignments,
+        "layout-grid",
+        zs_sample_monitor(),
+        "desktop-1",
+        .Some(ZoneRect { x: 0, y: 0, width: 1920, height: 1040 }),
+    )
+    assert zones_assignment_set(
+        mut store.assignments,
+        "layout-canvas",
+        zs_sample_monitor(),
+        "desktop-2",
+        .None,
+    )
+    store.hotkeys.push(ZonesHotkey { layout_id: "layout-grid", key: 1 })
+    store.hotkeys.push(ZonesHotkey { layout_id: "layout-canvas", key: 9 })
+    assert zones_app_history_record(
+        mut store.app_history,
+        "C:/Apps/editor.exe",
+        .Normal,
+        zs_sample_monitor(),
+        "desktop-1",
+        "layout-grid",
+        [0u64, 1u64],
+    )
+    assert zones_app_history_record(
+        mut store.app_history,
+        "C:/Apps/tool.exe",
+        .Tool,
+        zs_sample_monitor(),
+        "desktop-2",
+        "layout-canvas",
+        [1u64],
+    )
+    store
+}
+
+fn zs_store_with_layout(layout: ZonesLayout) -> ZonesStore {
+    let store = zones_store_new()
+    assert zones_store_add_layout(mut store, layout)
+    assert zones_monitor_defaults_set(mut store.defaults, .Landscape, layout.id)
+    store
+}
+
+fn zs_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+fn zs_write_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+test "zones store serialize and parse round-trip all sections" {
+    let store = zs_sample_store()
+    assert zones_store_validate(store).is_none()
+    let text = zones_store_serialize(store)
+    assert text.starts_with("version = 1")
+    assert text.contains("[[layouts]]")
+    assert text.contains("[[assignments]]")
+    assert text.contains("[[hotkeys]]")
+    assert text.contains("[[app_history]]")
+    assert text.contains("[defaults]")
+    let parsed = zones_store_parse(text)
+    assert parsed.errors.len() == 0
+    assert parsed.store == store
+    // Canonical text: re-serializing the parsed store is byte-identical.
+    let again = zones_store_serialize(parsed.store)
+    assert again == text
+    // Every section survived with its values.
+    assert parsed.store.layouts.len() == 2
+    assert parsed.store.layouts[0].id == "layout-grid"
+    assert parsed.store.layouts[1].id == "layout-canvas"
+    assert parsed.store.defaults.landscape == .Some("layout-grid")
+    assert parsed.store.defaults.portrait == .Some("layout-canvas")
+    assert parsed.store.assignments.len() == 2
+    assert parsed.store.assignments[0].work_area.is_some()
+    assert parsed.store.assignments[1].work_area.is_none()
+    assert parsed.store.hotkeys.len() == 2
+    assert zones_app_history_len(parsed.store.app_history) == 2
+}
+
+test "zones store toml escapes quotes backslashes newlines unicode and controls" {
+    let l = zl_grid([10_000], [10_000], [[0]])
+    l.id = "escaped"
+    l.name = "Café \"quoted\" \\ path\nline2\tend"
+    let layout_name = l.name.clone()
+    let store = zones_store_new()
+    assert zones_store_add_layout(mut store, l)
+    assert zones_monitor_defaults_set(mut store.defaults, .Landscape, "escaped")
+    let ctrl = std.text.from_scalar(1u32)
+    let name2 = "control$ctrl-end"
+    let l2 = zl_grid([10_000], [10_000], [[0]])
+    l2.id = "ctrl"
+    l2.name = name2.clone()
+    assert zones_store_add_layout(mut store, l2)
+    assert zones_exec_assignment(mut store, "escaped", "desk\"quote\\slash")
+    assert zones_app_history_record(mut store.app_history, "C:\\Apps\\a \"b\"\\c.exe", .Normal, zs_sample_monitor(), "desk-1", "escaped", [0u64])
+    let text = zones_store_serialize(store)
+    let parsed = zones_store_parse(text)
+    assert parsed.errors.len() == 0
+    assert parsed.store == store
+    assert parsed.store.layouts[0].name == layout_name
+    assert parsed.store.layouts[1].name == name2
+    assert parsed.store.assignments[0].desktop == "desk\"quote\\slash"
+    assert parsed.store.app_history.entries[0].app == "C:\\Apps\\a \"b\"\\c.exe"
+}
+
+fn zones_exec_assignment(mut store: ZonesStore, layout_id: str, desktop: str) -> bool {
+    zones_assignment_set(mut store.assignments, layout_id, zs_sample_monitor(), desktop, .None)
+}
+
+test "zones store parse skips bad records and reports errors while keeping valid ones" {
+    let out = std.text.with_capacity(1024)
+    out.push("version = 1\n")
+    out.push("\n")
+    out.push("[[layouts]]\n")
+    out.push("id = \"good\"\n")
+    out.push("name = \"Good\"\n")
+    out.push("kind = \"grid\"\n")
+    out.push("show_spacing = true\n")
+    out.push("spacing = 16\n")
+    out.push("sensitivity_radius = 20\n")
+    out.push("columns = [10000]\n")
+    out.push("rows = [10000]\n")
+    out.push("cells = [[0]]\n")
+    out.push("\n[[layouts]]\n")
+    out.push("id = \"bad\"\n")
+    out.push("name = \"Bad\"\n")
+    out.push("kind = \"grid\"\n")
+    out.push("columns = [4000, 4000]\n")
+    out.push("rows = [10000]\n")
+    out.push("cells = [[0, 1]]\n")
+    out.push("\n[[layouts]]\n")
+    out.push("id = \"good\"\n")
+    out.push("name = \"Duplicate\"\n")
+    out.push("kind = \"grid\"\n")
+    out.push("columns = [10000]\n")
+    out.push("rows = [10000]\n")
+    out.push("cells = [[0]]\n")
+    out.push("\nbogus line without equals\n")
+    out.push("\n[[layouts]]\n")
+    out.push("id = \"unknown\"\n")
+    out.push("name = \"Unknown key\"\n")
+    out.push("kind = \"grid\"\n")
+    out.push("mystery = 3\n")
+    out.push("columns = [10000]\n")
+    out.push("rows = [10000]\n")
+    out.push("cells = [[0]]\n")
+    let parsed = zones_store_parse(out)
+    assert parsed.store.layouts.len() == 1
+    assert parsed.store.layouts[0].id == "good"
+    assert parsed.errors.len() >= 4
+    // Empty text is an empty store with no errors; wrong version is reported.
+    let empty = zones_store_parse("")
+    assert empty.errors.len() == 0
+    assert empty.store.layouts.len() == 0
+    let wrong = zones_store_parse("version = 2\n")
+    assert wrong.errors.len() > 0
+}
+
+test "zones store path selection and environment default" {
+    assert zones_store_path_from(.Some("custom/zones.toml"), .Some("/appdata"), .Some("/tmp"), .Some("/home/u"), true) == "custom/zones.toml"
+    assert zones_store_path_from(.Some("custom/zones.toml"), .None, .None, .None, false) == "custom/zones.toml"
+    assert zones_store_path_from(.None, .Some("C:/Users/u/AppData/Roaming"), .Some("/tmp"), .Some("/home/u"), true) == "C:/Users/u/AppData/Roaming/BloodToys/zones/layouts.toml"
+    assert zones_store_path_from(.None, .None, .Some("/tmp"), .Some("/home/u"), true) == "BloodToys/zones/layouts.toml"
+    assert zones_store_path_from(.None, .Some("/appdata"), .Some("/tmp"), .Some("/home/u"), false) == "/tmp/bloodtoys/zones/layouts.toml"
+    assert zones_store_path_from(.None, .None, .None, .Some("/home/u"), false) == "/home/u/.bloodtoys/zones/layouts.toml"
+    assert zones_store_path_from(.None, .None, .None, .None, false) == "bloodtoys/zones/layouts.toml"
+
+    let windows = std.os.target() is .Windows
+    let fallback = if windows { "BloodToys/zones/layouts.toml" } else { "bloodtoys/zones/layouts.toml" }
+    provide { std.sys.Env.Empty } {
+        assert default_zones_path() == fallback
+    }
+    let m = std.sys.EnvMap.empty()
+    let env_ok: std.sys.EnvMap = try {
+        std.sys.EnvMap.set(move m, "BLOODTOYS_ZONES_FILE", "custom/zones.toml")?
+    } catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty(),
+    }
+    provide { std.sys.Env.Fixed(move env_ok) } {
+        assert default_zones_path() == "custom/zones.toml"
+    }
+}
+
+test "zones file MemFs save load backup and overwrite" {
+    provide { std.sys.MemFs } {
+        let path = "state/BloodToys/zones/layouts.toml"
+        let missing = zones_file_load(path)
+        assert missing.status == .Missing
+        assert missing.can_save
+        assert missing.errors.len() == 0
+        assert missing.store.layouts.len() == 0
+
+        let store1 = zs_sample_store()
+        assert zones_file_save(path, store1)
+        let loaded1 = zones_file_load(path)
+        assert loaded1.status == .Ok
+        assert loaded1.can_save
+        assert loaded1.errors.len() == 0
+        assert loaded1.store == store1
+        // Saving over an existing valid file keeps it as .bak first.
+        let store2 = zs_sample_store()
+        store2.layouts[0].name = "Updated grid"
+        assert zones_file_save(path, store2)
+        let loaded2 = zones_file_load(path)
+        assert loaded2.status == .Ok
+        assert loaded2.store == store2
+        let backup = zones_file_load("state/BloodToys/zones/layouts.toml.bak")
+        assert backup.status == .Ok
+        assert backup.store == store1
+        // Third save moves store2 into .bak.
+        let store3 = zs_sample_store()
+        store3.layouts[0].name = "Third grid"
+        assert zones_file_save(path, store3)
+        let backup2 = zones_file_load("state/BloodToys/zones/layouts.toml.bak")
+        assert backup2.store == store2
+        assert zones_file_load(path).store == store3
+    }
+}
+
+test "zones file corrupt main recovers from backup and preserves last good backup" {
+    provide { std.sys.MemFs } {
+        let path = "data/BloodToys/zones/layouts.toml"
+        let store1 = zs_sample_store()
+        assert zones_file_save(path, store1)
+        let store2 = zs_sample_store()
+        store2.layouts[0].name = "Second grid"
+        assert zones_file_save(path, store2)
+        // Corrupt the main file; load falls back to .bak and marks can_save false.
+        assert zs_write_text(path, "version = 1\n[[layouts]]\nnot a valid line\n")
+        let recovered = zones_file_load(path)
+        assert recovered.status == .RecoveredFromBackup
+        assert !recovered.can_save
+        assert recovered.errors.len() > 0
+        assert recovered.store == store1
+        // Saving a new valid store must not overwrite the last-good backup with the corrupt main.
+        let store3 = zs_sample_store()
+        store3.layouts[0].name = "Third grid"
+        assert zones_file_save(path, store3)
+        assert zones_file_load(path).store == store3
+        let backup = zones_file_load("data/BloodToys/zones/layouts.toml.bak")
+        assert backup.store == store1
+    }
+}
+
+test "zones file corrupt main without backup returns partial store and cannot save" {
+    provide { std.sys.MemFs } {
+        let path = "partial/zones/layouts.toml"
+        let good_layout = zl_grid_layout()
+        good_layout.id = "good"
+        good_layout.name = "Good"
+        let store = zs_store_with_layout(good_layout)
+        let text = zones_store_serialize(store)
+        assert zs_write_text(path, "${text}\nbogus line\n")
+        let loaded = zones_file_load(path)
+        assert loaded.status == .Corrupt
+        assert !loaded.can_save
+        assert loaded.errors.len() > 0
+        // Valid records parsed before the error remain visible.
+        assert loaded.store.layouts.len() == 1
+        assert loaded.store.layouts[0].id == "good"
+
+        // Invalid UTF-8 bytes are unreadable and yield an empty corrupt load.
+        let bad_bytes: Vec<u8> = [0xFFu8, 0xFEu8, 0x00u8, 0x41u8]
+        assert zs_write_bytes("badbytes/zones/layouts.toml", bad_bytes)
+        let bad = zones_file_load("badbytes/zones/layouts.toml")
+        assert bad.status == .Corrupt
+        assert !bad.can_save
+        assert bad.store.layouts.len() == 0
+
+        // Oversized files are rejected by the bounded reader.
+        let huge = std.text.repeat("a", ZONES_MAX_FILE_BYTES + 1)
+        assert zs_write_text("huge/zones/layouts.toml", huge)
+        let oversized = zones_file_load("huge/zones/layouts.toml")
+        assert oversized.status == .Corrupt
+        assert !oversized.can_save
+    }
+}
+
+test "zones file save refuses invalid stores and failed IO without clobbering" {
+    provide { std.sys.MemFs } {
+        let path = "safe/zones/layouts.toml"
+        let store = zs_sample_store()
+        assert zones_file_save(path, store)
+        // Invalid store: validation fails and the existing file stays untouched.
+        let inv = zs_sample_store()
+        inv.layouts[0].model = .Canvas { canvas: ZonesCanvas { ref_width: 0, ref_height: 0, zones: Vec.new<ZonesCanvasZone>() } }
+        assert zones_store_validate(inv).is_some()
+        assert !zones_file_save(path, inv)
+        assert zones_file_load(path).store == store
+        // Path conflict: parent is a file, save fails cleanly.
+        assert zs_write_text("blocked", "file")
+        assert !zones_file_save("blocked/zones/layouts.toml", store)
+    }
+}
+
+test "zones file real TempDir end-to-end save reload and backup" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtoys-zones")?
+        let path = "${temp.path()}/BloodToys/zones/layouts.toml"
+        let store1 = zs_sample_store()
+        let store2 = zs_sample_store()
+        store2.layouts[0].name = "Real temp grid"
+        assert zones_file_save(path, store1)
+        assert zones_file_save(path, store2)
+        let loaded = zones_file_load(path)
+        assert loaded.status == .Ok
+        assert loaded.store == store2
+        let backup = zones_file_load(std.text.concat(path, ".bak"))
+        assert backup.status == .Ok
+        assert backup.store == store1
+        temp.close_quiet()
+    }
+}
+
+test "zones store validation and helper lookups" {
+    let store = zones_store_new()
+    assert zones_store_validate(store).is_none()
+    let l = zl_grid_layout()
+    l.id = "one"
+    assert zones_store_add_layout(mut store, l)
+    assert !zones_store_add_layout(mut store, l)
+    let bad = zl_grid([10_000], [4_000, 4_000], [[0, 1]])
+    bad.id = "bad"
+    assert !zones_store_add_layout(mut store, bad)
+    assert zones_store_layout_index(store, "one") == .Some(0)
+    assert zones_store_layout_index(store, "missing").is_none()
+    assert zones_monitor_defaults_set(mut store.defaults, .Landscape, "one")
+    assert zones_store_default_layout(store, .Landscape) == .Some(0)
+    assert zones_store_default_layout(store, .Portrait).is_none()
+    // Invalid references/fields fail validation.
+    store.defaults.portrait = .Some("unknown")
+    assert zones_store_validate(store).is_some()
+    store.defaults.portrait = .None
+    assert zones_store_validate(store).is_none()
+}
+
+test "zones store parse handles comments hashes in strings and hostile nesting" {
+    let text = std.text.with_capacity(512)
+    text.push("version = 1 # trailing comment\n")
+    text.push("\n# a full-line comment\n")
+    text.push("[[layouts]]\n")
+    text.push("id = \"hash\"\n")
+    text.push("name = \"Hash # inside \\\"quoted\\\"\" # comment after value\n")
+    text.push("kind = \"grid\"\n")
+    text.push("columns = [10000]\n")
+    text.push("rows = [10000]\n")
+    text.push("cells = [[0]]\n")
+    let parsed = zones_store_parse(text)
+    assert parsed.errors.len() == 0
+    assert parsed.store.layouts.len() == 1
+    assert parsed.store.layouts[0].name == "Hash # inside \"quoted\""
+    assert parsed.store.layouts[0].id == "hash"
+    // Deeply nested arrays are rejected without exhausting the stack.
+    let deep = std.text.with_capacity(256)
+    deep.push("version = 1\n[[layouts]]\nid = \"d\"\nname = \"D\"\nkind = \"canvas\"\nzones = ")
+    let opens: u64 = 0
+    while opens < 40 {
+        deep.push("[")
+        opens += 1
+    }
+    let closes: u64 = 0
+    while closes < 40 {
+        deep.push("]")
+        closes += 1
+    }
+    deep.push("\n")
+    let bad = zones_store_parse(deep)
+    assert bad.errors.len() > 0
+    assert bad.store.layouts.len() == 0
+}
+
+test "zones store property random layouts survive save and load" (seed: u64) {
+    provide { std.sys.MemFs } {
+    let state = if seed == 0 { 0xabcdef01_23456789u64 } else { seed.wrapping_mul(0xabcdef01_23456789u64) }
+    let trial: u64 = 0
+    while trial < 15 {
+        let s = zl_next_rand(state.wrapping_add(trial * 3571))
+        let store = zones_store_new()
+        // A random grid layout with random weights and horizontal merges.
+        let rows = (s % 4) + 1
+        let cols = ((s / 5) % 4) + 1
+        let row_weights = zl_rand_weights(s, rows)
+        let col_weights = zl_rand_weights(s, cols)
+        let cells: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(rows)
+        let id: u64 = 0
+        let r: u64 = 0
+        while r < rows {
+            let row: Vec<u64> = Vec.with_capacity<u64>(cols)
+            let c: u64 = 0
+            while c < cols {
+                row.push(id)
+                id += 1
+                c += 1
+            }
+            cells.push(move row)
+            r += 1
+        }
+        // Horizontally merge the last two cells of each even row to exercise merged cells.
+        if rows > 0 && cols > 1 && (s % 2) == 0 {
+            let last = cols - 1
+            cells[0][last] = cells[0][last - 1]
+            // Renumber contiguous ids 0..n-1 by compacting.
+            let map: Map<u64, u64> = Map.new<u64, u64>()
+            let next: u64 = 0
+            let rr: u64 = 0
+            while rr < rows {
+                let cc: u64 = 0
+                while cc < cols {
+                    let old = cells[rr][cc]
+                    let assigned = match map.lookup(old) {
+                        .Some(v) => v,
+                        .None => {
+                            let v = next
+                            next += 1
+                            map.insert(old, v)
+                            v
+                        }
+                    }
+                    cells[rr][cc] = assigned
+                    cc += 1
+                }
+                rr += 1
+            }
+        }
+        let l = ZonesLayout {
+            id: "grid-rand",
+            name: "Random grid",
+            model: .Grid { grid: ZonesGrid { rows: row_weights, columns: col_weights, cells } },
+            show_spacing: (s % 2) == 0,
+            spacing: (s % 21).to_i64(),
+            sensitivity_radius: ((s / 3) % 41).to_i64(),
+        }
+        assert zones_store_add_layout(mut store, l)
+        // A random canvas layout.
+        let ref_w: i64 = 800 + ((s / 11) % 400).to_i64()
+        let ref_h: i64 = 600 + ((s / 13) % 300).to_i64()
+        let zone_count: u64 = (s % 4) + 1
+        let zones: Vec<ZonesCanvasZone> = Vec.with_capacity<ZonesCanvasZone>(zone_count)
+        let zi: u64 = 0
+        while zi < zone_count {
+            let zw: i64 = 32 + ((s + zi * 17) % (((ref_w - 32) / 2 + 1).to_u64())).to_i64()
+            let zh: i64 = 32 + ((s + zi * 29) % (((ref_h - 32) / 2 + 1).to_u64())).to_i64()
+            let zx: i64 = ((s + zi * 7) % (((ref_w - zw) + 1).to_u64())).to_i64()
+            let zy: i64 = ((s + zi * 3) % (((ref_h - zh) + 1).to_u64())).to_i64()
+            zones.push(ZonesCanvasZone { x: zx, y: zy, width: zw, height: zh })
+            zi += 1
+        }
+        let canvas = ZonesLayout {
+            id: "canvas-rand",
+            name: "Random canvas",
+            model: .Canvas { canvas: ZonesCanvas { ref_width: ref_w, ref_height: ref_h, zones } },
+        }
+        assert zones_store_add_layout(mut store, canvas)
+        assert zones_monitor_defaults_set(mut store.defaults, .Landscape, "grid-rand")
+        assert zones_monitor_defaults_set(mut store.defaults, .Portrait, "canvas-rand")
+        assert zones_assignment_set(
+            mut store.assignments,
+            "grid-rand",
+            zs_sample_monitor(),
+            "desk-r",
+            .Some(ZoneRect { x: 0, y: 0, width: ref_w, height: ref_h }),
+        )
+        store.hotkeys.push(ZonesHotkey { layout_id: "canvas-rand", key: s % 10 })
+        assert zones_app_history_record(mut store.app_history, "app-r", .Normal, zs_sample_monitor(), "desk-r", "grid-rand", [0u64, 1u64])
+        assert zones_store_validate(store).is_none()
+        let text = zones_store_serialize(store)
+        let parsed = zones_store_parse(text)
+        assert parsed.errors.len() == 0
+        assert parsed.store == store
+        assert zones_store_serialize(parsed.store) == text
+        let path = "rand/zones/layouts.toml"
+        assert zones_file_save(path, store)
+        let loaded = zones_file_load(path)
+        assert loaded.status == .Ok
+        assert loaded.store == store
+        trial += 1
+    }
+    }
+}
+
+test "zones store parse rejects hostile work coordinates and caps records and errors" {
+    let hostile = std.text.with_capacity(512)
+    hostile.push("version = 1\n")
+    hostile.push("[[layouts]]\nid = \"ok\"\nname = \"OK\"\nkind = \"grid\"\ncolumns = [10000]\nrows = [10000]\ncells = [[0]]\n")
+    hostile.push("[[assignments]]\nlayout_id = \"ok\"\nmonitor_device = \"D\"\ndesktop = \"desk\"\nwork_x = 9223372036854775807\nwork_y = 0\nwork_width = 100\nwork_height = 100\n")
+    let parsed = zones_store_parse(hostile)
+    assert parsed.errors.len() > 0
+    assert parsed.store.layouts.len() == 1
+    assert parsed.store.assignments.len() == 0
+
+    // More than 256 layouts: extras are rejected quickly and reported within the error cap.
+    let many = std.text.with_capacity(65536)
+    many.push("version = 1\n")
+    let i: u64 = 0
+    while i < 300 {
+        many.push("[[layouts]]\nid = \"l")
+        std.text.push_u64(mut many, i)
+        many.push("\"\nname = \"L\"\nkind = \"grid\"\ncolumns = [10000]\nrows = [10000]\ncells = [[0]]\n")
+        i += 1
+    }
+    let capped = zones_store_parse(many)
+    assert capped.store.layouts.len() == ZONES_MAX_STORE_LAYOUTS
+    assert capped.errors.len() > 0
+    assert capped.errors.len() <= ZONES_MAX_STORE_ERRORS
+
+    // Thousands of garbage lines stop adding errors at the cap.
+    let junk = std.text.with_capacity(32000)
+    junk.push("version = 1\n")
+    let j: u64 = 0
+    while j < 2000 {
+        junk.push("garbage line\n")
+        j += 1
+    }
+    let bad = zones_store_parse(junk)
+    assert bad.errors.len() == ZONES_MAX_STORE_ERRORS
+    assert bad.store.layouts.len() == 0
+
+    // A file with more than 100,000 lines is rejected before line splitting.
+    let huge_lines = std.text.repeat("x\n", ZONES_MAX_STORE_LINES + 1)
+    let too_many = zones_store_parse(huge_lines)
+    assert too_many.errors.len() == 1
+    assert too_many.store.layouts.len() == 0
+}

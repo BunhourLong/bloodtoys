@@ -1,0 +1,533 @@
+namespace bloodtoys
+
+// Layout models and validation: every valid layout has 1..128 zones. Grid
+// layouts use weights in 1/10000 for columns and rows plus a cell-to-zone map
+// where every zone is a contiguous rectangle of cells (merged cells). Canvas
+// layouts store zones relative to a reference width/height; canvas zones may
+// overlap by design.
+
+@derive(Eq, Show)
+priv struct ZonesGrid {
+    pub rows: Vec<u64>
+    pub columns: Vec<u64>
+    pub cells: Vec<Vec<u64>>
+}
+
+@derive(Copy, Eq, Show)
+priv struct ZonesCanvasZone {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+}
+
+@derive(Eq, Show)
+priv struct ZonesCanvas {
+    pub ref_width: i64
+    pub ref_height: i64
+    pub zones: Vec<ZonesCanvasZone>
+}
+
+@derive(Eq, Show)
+priv enum ZonesModel {
+    Grid { grid: ZonesGrid }
+    Canvas { canvas: ZonesCanvas }
+}
+
+@derive(Eq, Show)
+priv struct ZonesLayout {
+    pub id: str
+    pub name: str
+    pub model: ZonesModel
+    pub show_spacing: bool = true
+    pub spacing: i64 = ZONES_DEFAULT_SPACING
+    pub sensitivity_radius: i64 = ZONES_DEFAULT_SENSITIVITY_RADIUS
+}
+
+@derive(Copy, Eq, Show)
+priv enum ZonesLayoutType {
+    Blank
+    Focus
+    Columns
+    Rows
+    Grid
+    PriorityGrid
+    Custom
+}
+
+@derive(Copy, Eq, Show)
+priv enum ZonesOrientation {
+    Landscape
+    Portrait
+}
+
+@derive(Eq, Show)
+priv struct ZonesMonitorDefaults {
+    pub landscape: Option<str>
+    pub portrait: Option<str>
+}
+
+priv fn zones_layout_type_str(t: ZonesLayoutType) -> str {
+    match t {
+        .Blank => "blank",
+        .Focus => "focus",
+        .Columns => "columns",
+        .Rows => "rows",
+        .Grid => "grid",
+        .PriorityGrid => "priority-grid",
+        .Custom => "custom",
+    }
+}
+
+priv fn zones_layout_type_from_str(s: str) -> Option<ZonesLayoutType> {
+    if s == "blank" {
+        return .Some(.Blank)
+    }
+    if s == "focus" {
+        return .Some(.Focus)
+    }
+    if s == "columns" {
+        return .Some(.Columns)
+    }
+    if s == "rows" {
+        return .Some(.Rows)
+    }
+    if s == "grid" {
+        return .Some(.Grid)
+    }
+    if s == "priority-grid" {
+        return .Some(.PriorityGrid)
+    }
+    if s == "custom" {
+        return .Some(.Custom)
+    }
+    .None
+}
+
+priv fn zones_u64_vec(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+priv fn zones_u64_matrix(rows: [[u64]]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(rows.len())
+    for r in rows {
+        let row: Vec<u64> = Vec.with_capacity<u64>(r.len())
+        for x in r {
+            row.push(x)
+        }
+        out.push(move row)
+    }
+    out
+}
+
+/// Positive weights in 1/10000 that always sum exactly to 10,000.
+priv fn zones_equal_weights(count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(count)
+    let prev: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let cum = (ZONES_PERCENT_SCALE * (i + 1)) / count
+        out.push(cum - prev)
+        prev = cum
+        i += 1
+    }
+    out
+}
+
+priv fn zones_weights_sum(weights: [u64]) -> u64 {
+    let total: u64 = 0
+    for w in weights {
+        total = total.saturating_add(w)
+    }
+    total
+}
+
+priv fn zones_grid_error(grid: ZonesGrid) -> Option<str> {
+    let rows = grid.rows.len()
+    let cols = grid.columns.len()
+    if rows == 0 || rows > ZONES_MAX_GRID_DIM {
+        return .Some("grid rows out of range")
+    }
+    if cols == 0 || cols > ZONES_MAX_GRID_DIM {
+        return .Some("grid columns out of range")
+    }
+    if rows * cols > ZONES_MAX_GRID_CELLS {
+        return .Some("grid has too many cells")
+    }
+    for w in grid.rows {
+        if w == 0 || w > ZONES_PERCENT_SCALE {
+            return .Some("grid row percentage out of range")
+        }
+    }
+    for w in grid.columns {
+        if w == 0 || w > ZONES_PERCENT_SCALE {
+            return .Some("grid column percentage out of range")
+        }
+    }
+    if zones_weights_sum(grid.rows.view_of()) != ZONES_PERCENT_SCALE {
+        return .Some("grid row percentages must sum to 10000")
+    }
+    if zones_weights_sum(grid.columns.view_of()) != ZONES_PERCENT_SCALE {
+        return .Some("grid column percentages must sum to 10000")
+    }
+    if grid.cells.len() != rows {
+        return .Some("grid cell map row count mismatch")
+    }
+    let max_id: i64 = -1
+    let i: u64 = 0
+    while i < rows {
+        let row = grid.cells[i]
+        if row.len() != cols {
+            return .Some("grid cell map column count mismatch")
+        }
+        let j: u64 = 0
+        while j < cols {
+            let id = row[j]
+            if id >= ZONES_MAX_ZONES {
+                return .Some("grid zone index out of range")
+            }
+            if id.to_i64() > max_id {
+                max_id = id.to_i64()
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if max_id < 0 {
+        return .Some("grid has no zones")
+    }
+    let zone_count = max_id.to_u64() + 1
+    if zone_count < ZONES_MIN_ZONES || zone_count > ZONES_MAX_ZONES {
+        return .Some("grid zone count out of range")
+    }
+    // Every cell belongs to one zone; every zone id 0..zone_count-1 must be
+    // used and its cells must form a full rectangle.
+    let counts: Vec<u64> = Vec.filled<u64>(zone_count, 0u64)
+    let min_r: Vec<i64> = Vec.filled<i64>(zone_count, -1i64)
+    let max_r: Vec<i64> = Vec.filled<i64>(zone_count, -1i64)
+    let min_c: Vec<i64> = Vec.filled<i64>(zone_count, -1i64)
+    let max_c: Vec<i64> = Vec.filled<i64>(zone_count, -1i64)
+    let r: u64 = 0
+    while r < rows {
+        let c: u64 = 0
+        while c < cols {
+            let id = grid.cells[r][c]
+            counts[id] += 1
+            let ri = r.to_i64()
+            let ci = c.to_i64()
+            if min_r[id] < 0 || ri < min_r[id] {
+                min_r[id] = ri
+            }
+            if max_r[id] < 0 || ri > max_r[id] {
+                max_r[id] = ri
+            }
+            if min_c[id] < 0 || ci < min_c[id] {
+                min_c[id] = ci
+            }
+            if max_c[id] < 0 || ci > max_c[id] {
+                max_c[id] = ci
+            }
+            c += 1
+        }
+        r += 1
+    }
+    let z: u64 = 0
+    while z < zone_count {
+        if counts[z] == 0 {
+            return .Some("grid zone ids must be contiguous")
+        }
+        let h = max_r[z] - min_r[z] + 1
+        let w = max_c[z] - min_c[z] + 1
+        if counts[z] != (h * w).to_u64() {
+            return .Some("grid zone cells must form a rectangle")
+        }
+        z += 1
+    }
+    .None
+}
+
+priv fn zones_canvas_error(canvas: ZonesCanvas) -> Option<str> {
+    if canvas.ref_width < ZONES_MIN_ZONE_SIZE || canvas.ref_width > ZONES_MAX_CANVAS_REF {
+        return .Some("canvas reference width out of range")
+    }
+    if canvas.ref_height < ZONES_MIN_ZONE_SIZE || canvas.ref_height > ZONES_MAX_CANVAS_REF {
+        return .Some("canvas reference height out of range")
+    }
+    let n = canvas.zones.len()
+    if n < ZONES_MIN_ZONES || n > ZONES_MAX_ZONES {
+        return .Some("canvas zone count out of range")
+    }
+    for z in canvas.zones {
+        if z.width < ZONES_MIN_ZONE_SIZE || z.height < ZONES_MIN_ZONE_SIZE {
+            return .Some("canvas zone smaller than the minimum size")
+        }
+        if z.x < 0 || z.y < 0 {
+            return .Some("canvas zone outside the reference area")
+        }
+        if z.x > canvas.ref_width || z.y > canvas.ref_height {
+            return .Some("canvas zone outside the reference area")
+        }
+        if z.width > canvas.ref_width - z.x || z.height > canvas.ref_height - z.y {
+            return .Some("canvas zone outside the reference area")
+        }
+    }
+    .None
+}
+
+/// None when `layout` is valid; otherwise a short reason suitable for a report.
+priv fn zones_layout_error(layout: ZonesLayout) -> Option<str> {
+    if !zones_text_bounded(layout.id, ZONES_MAX_ID_BYTES) {
+        return .Some("layout id is empty or too long")
+    }
+    if !zones_text_bounded(layout.name, ZONES_MAX_NAME_BYTES) {
+        return .Some("layout name is empty or too long")
+    }
+    if layout.spacing < ZONES_MIN_GAP || layout.spacing > ZONES_MAX_GAP {
+        return .Some("layout spacing out of range")
+    }
+    if layout.sensitivity_radius < 0 || layout.sensitivity_radius > ZONES_MAX_GAP {
+        return .Some("layout sensitivity radius out of range")
+    }
+    match layout.model {
+        .Grid { grid } => zones_grid_error(grid),
+        .Canvas { canvas } => zones_canvas_error(canvas),
+    }
+}
+
+priv fn zones_layout_valid(layout: ZonesLayout) -> bool {
+    zones_layout_error(layout).is_none()
+}
+
+priv fn zones_layout_zone_count(layout: ZonesLayout) -> u64 {
+    match layout.model {
+        .Grid { grid } => {
+            if grid.cells.len() == 0 {
+                return 0
+            }
+            let max_id: u64 = 0
+            let found = false
+            for row in grid.cells {
+                for id in row {
+                    if !found || id > max_id {
+                        max_id = id
+                        found = true
+                    }
+                }
+            }
+            if found { max_id + 1 } else { 0 }
+        }
+        .Canvas { canvas } => canvas.zones.len(),
+    }
+}
+
+priv fn zones_template_grid(count: u64) -> ZonesModel {
+    let rows: u64 = 1
+    while count / rows >= rows {
+        rows += 1
+    }
+    rows -= 1
+    if rows < 1 {
+        rows = 1
+    }
+    let cols_base = count / rows
+    let columns = if count % rows == 0 { cols_base } else { cols_base + 1 }
+    let row_weights = zones_equal_weights(rows)
+    let col_weights = zones_equal_weights(columns)
+    let cells: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(rows)
+    let next: u64 = 0
+    let r: u64 = 0
+    while r < rows {
+        let row: Vec<u64> = Vec.with_capacity<u64>(columns)
+        let c: u64 = 0
+        while c < columns {
+            row.push(next)
+            if next + 1 < count {
+                next += 1
+            }
+            c += 1
+        }
+        cells.push(move row)
+        r += 1
+    }
+    .Grid { grid: ZonesGrid { rows: row_weights, columns: col_weights, cells } }
+}
+
+priv fn zones_priority_grid_model(count: u64) -> ZonesModel {
+    match count {
+        1 => .Grid { grid: ZonesGrid { rows: zones_u64_vec([10_000]), columns: zones_u64_vec([10_000]), cells: zones_u64_matrix([[0]]) } },
+        2 => .Grid { grid: ZonesGrid { rows: zones_u64_vec([10_000]), columns: zones_u64_vec([6_667, 3_333]), cells: zones_u64_matrix([[0, 1]]) } },
+        3 => .Grid { grid: ZonesGrid { rows: zones_u64_vec([10_000]), columns: zones_u64_vec([2_500, 5_000, 2_500]), cells: zones_u64_matrix([[0, 1, 2]]) } },
+        4 => .Grid {
+            grid: ZonesGrid {
+                rows: zones_u64_vec([5_000, 5_000]),
+                columns: zones_u64_vec([2_500, 5_000, 2_500]),
+                cells: zones_u64_matrix([[0, 1, 2], [0, 1, 3]]),
+            },
+        },
+        5 => .Grid {
+            grid: ZonesGrid {
+                rows: zones_u64_vec([5_000, 5_000]),
+                columns: zones_u64_vec([2_500, 5_000, 2_500]),
+                cells: zones_u64_matrix([[0, 1, 2], [3, 1, 4]]),
+            },
+        },
+        6 => .Grid {
+            grid: ZonesGrid {
+                rows: zones_u64_vec([3_333, 3_334, 3_333]),
+                columns: zones_u64_vec([2_500, 5_000, 2_500]),
+                cells: zones_u64_matrix([[0, 1, 2], [0, 1, 3], [4, 1, 5]]),
+            },
+        },
+        7 => .Grid {
+            grid: ZonesGrid {
+                rows: zones_u64_vec([3_333, 3_334, 3_333]),
+                columns: zones_u64_vec([2_500, 5_000, 2_500]),
+                cells: zones_u64_matrix([[0, 1, 2], [3, 1, 4], [5, 1, 6]]),
+            },
+        },
+        8 => .Grid {
+            grid: ZonesGrid {
+                rows: zones_u64_vec([3_333, 3_334, 3_333]),
+                columns: zones_u64_vec([2_500, 2_500, 2_500, 2_500]),
+                cells: zones_u64_matrix([[0, 1, 2, 3], [4, 1, 2, 5], [6, 1, 2, 7]]),
+            },
+        },
+        9 => .Grid {
+            grid: ZonesGrid {
+                rows: zones_u64_vec([3_333, 3_334, 3_333]),
+                columns: zones_u64_vec([2_500, 2_500, 2_500, 2_500]),
+                cells: zones_u64_matrix([[0, 1, 2, 3], [4, 1, 2, 5], [6, 1, 7, 8]]),
+            },
+        },
+        10 => .Grid {
+            grid: ZonesGrid {
+                rows: zones_u64_vec([3_333, 3_334, 3_333]),
+                columns: zones_u64_vec([2_500, 2_500, 2_500, 2_500]),
+                cells: zones_u64_matrix([[0, 1, 2, 3], [4, 1, 5, 6], [7, 1, 8, 9]]),
+            },
+        },
+        11 => .Grid {
+            grid: ZonesGrid {
+                rows: zones_u64_vec([3_333, 3_334, 3_333]),
+                columns: zones_u64_vec([2_500, 2_500, 2_500, 2_500]),
+                cells: zones_u64_matrix([[0, 1, 2, 3], [4, 1, 5, 6], [7, 8, 9, 10]]),
+            },
+        },
+        _ => zones_template_grid(count),
+    }
+}
+
+priv fn zones_focus_model(count: u64) -> ZonesModel {
+    let ref_w: i64 = 1920
+    let ref_h: i64 = 1080
+    let start_x: i64 = 100
+    let start_y: i64 = 100
+    let zone_w: i64 = 768
+    let zone_h: i64 = 432
+    let max_x = ref_w - start_x - zone_w
+    let max_y = ref_h - start_y - zone_h
+    let step_x = if count <= 1 { 0 } else { std.num.min(50, max_x / (count - 1).to_i64()) }
+    let step_y = if count <= 1 { 0 } else { std.num.min(50, max_y / (count - 1).to_i64()) }
+    let zones: Vec<ZonesCanvasZone> = Vec.with_capacity<ZonesCanvasZone>(count)
+    let i: u64 = 0
+    while i < count {
+        let off = i.to_i64()
+        zones.push(ZonesCanvasZone {
+            x: start_x + off * step_x,
+            y: start_y + off * step_y,
+            width: zone_w,
+            height: zone_h,
+        })
+        i += 1
+    }
+    .Canvas { canvas: ZonesCanvas { ref_width: ref_w, ref_height: ref_h, zones } }
+}
+
+/// Zone model for a PowerToys-style template at `zone_count` (1..128).
+/// `Blank` and `Custom` have no generated model and return None.
+priv fn zones_template_model(kind: ZonesLayoutType, zone_count: u64) -> Option<ZonesModel> {
+    if zone_count < ZONES_MIN_ZONES || zone_count > ZONES_MAX_ZONES {
+        return .None
+    }
+    match kind {
+        .Blank => .None,
+        .Custom => .None,
+        .Focus => .Some(zones_focus_model(zone_count)),
+        .Columns => {
+            let cols = zones_equal_weights(zone_count)
+            let row: Vec<u64> = Vec.with_capacity<u64>(zone_count)
+            let i: u64 = 0
+            while i < zone_count {
+                row.push(i)
+                i += 1
+            }
+            let cells: Vec<Vec<u64>> = [row]
+            .Some(.Grid { grid: ZonesGrid { rows: zones_u64_vec([10_000]), columns: cols, cells } })
+        }
+        .Rows => {
+            let rows = zones_equal_weights(zone_count)
+            let cells: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(zone_count)
+            let i: u64 = 0
+            while i < zone_count {
+                let row: Vec<u64> = [i]
+                cells.push(move row)
+                i += 1
+            }
+            .Some(.Grid { grid: ZonesGrid { rows, columns: zones_u64_vec([10_000]), cells } })
+        }
+        .Grid => .Some(zones_template_grid(zone_count)),
+        .PriorityGrid => .Some(zones_priority_grid_model(zone_count)),
+    }
+}
+
+/// Materializes a template as a stored layout with the caller's id and name.
+priv fn zones_template_layout(id: str, name: str, kind: ZonesLayoutType, zone_count: u64) -> Option<ZonesLayout> {
+    match zones_template_model(kind, zone_count) {
+        .Some(model) => .Some(ZonesLayout { id: id.clone(), name: name.clone(), model }),
+        .None => .None,
+    }
+}
+
+priv fn zones_monitor_defaults_new() -> ZonesMonitorDefaults {
+    ZonesMonitorDefaults { landscape: .None, portrait: .None }
+}
+
+priv fn zones_monitor_defaults_get(d: ZonesMonitorDefaults, orientation: ZonesOrientation) -> Option<str> {
+    match orientation {
+        .Landscape => match d.landscape {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        .Portrait => match d.portrait {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn zones_monitor_defaults_set(mut d: ZonesMonitorDefaults, orientation: ZonesOrientation, layout_id: str) -> bool {
+    if !zones_text_bounded(layout_id, ZONES_MAX_ID_BYTES) {
+        return false
+    }
+    match orientation {
+        .Landscape => d.landscape = .Some(layout_id.clone()),
+        .Portrait => d.portrait = .Some(layout_id.clone()),
+    }
+    true
+}
+
+priv fn zones_orientation_of(work_area: ZoneRect) -> ZonesOrientation {
+    if work_area.height > work_area.width {
+        .Portrait
+    } else {
+        .Landscape
+    }
+}
+
+priv fn zones_default_layout_for_rect(defaults: ZonesMonitorDefaults, work_area: ZoneRect) -> Option<str> {
+    zones_monitor_defaults_get(defaults, zones_orientation_of(work_area))
+}

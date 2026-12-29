@@ -1,0 +1,400 @@
+namespace bloodtoys
+
+// Tiling tree for task 36 (auto-tiling): binary splits over an arena of nodes.
+// Leaves are windows; splits carry an axis, a ratio in 1/10000 and child node
+// indices. Operations mutate the tree in place and keep it normalized: every
+// split ratio is valid, removing a leaf collapses its parent, and the arena is
+// pruned so nodes stay reachable from the root.
+
+@derive(Copy, Eq, Show)
+priv enum ZonesSplitAxis {
+    Columns
+    Rows
+}
+
+@derive(Eq, Show)
+priv enum ZonesTileNode {
+    Leaf { window: str }
+    Split { axis: ZonesSplitAxis, ratio: u64, first: u64, second: u64 }
+}
+
+@derive(Eq, Show)
+priv struct ZonesTiling {
+    pub nodes: Vec<ZonesTileNode>
+    pub root: Option<u64>
+}
+
+@derive(Eq, Show)
+priv struct ZonesTileRect {
+    pub window: str
+    pub rect: ZoneRect
+}
+
+priv const ZONES_TILING_MIN_RATIO: u64 = 500
+priv const ZONES_TILING_MAX_RATIO: u64 = 9_500
+
+priv fn zones_tiling_empty() -> ZonesTiling {
+    ZonesTiling { nodes: Vec.new<ZonesTileNode>(), root: .None }
+}
+
+priv fn zones_tiling_new(window: str) -> ZonesTiling {
+    let t = zones_tiling_empty()
+    if zones_text_bounded(window, ZONES_MAX_APP_BYTES) {
+        t.nodes.push(ZonesTileNode.Leaf { window: window.clone() })
+        t.root = .Some(0)
+    }
+    t
+}
+
+priv fn zones_tiling_count_node(tree: ZonesTiling, idx: u64) -> u64 {
+    if idx >= tree.nodes.len() {
+        return 0
+    }
+    match tree.nodes[idx] {
+        .Leaf { .. } => 1,
+        .Split { first, second, .. } => zones_tiling_count_node(tree, first) + zones_tiling_count_node(tree, second),
+    }
+}
+
+priv fn zones_tiling_leaf_count(tree: ZonesTiling) -> u64 {
+    match tree.root {
+        .Some(r) => zones_tiling_count_node(tree, r),
+        .None => 0,
+    }
+}
+
+priv fn zones_tiling_contains_node(tree: ZonesTiling, idx: u64, window: str) -> bool {
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    match tree.nodes[idx] {
+        .Leaf { window: w } => w == window,
+        .Split { first, second, .. } => zones_tiling_contains_node(tree, first, window) || zones_tiling_contains_node(tree, second, window),
+    }
+}
+
+priv fn zones_tiling_contains(tree: ZonesTiling, window: str) -> bool {
+    match tree.root {
+        .Some(r) => zones_tiling_contains_node(tree, r, window),
+        .None => false,
+    }
+}
+
+priv fn zones_tiling_collect_windows(tree: ZonesTiling, idx: u64, mut out: Vec<str>) {
+    if idx >= tree.nodes.len() {
+        return
+    }
+    match tree.nodes[idx] {
+        .Leaf { window } => out.push(window.clone()),
+        .Split { first, second, .. } => {
+            zones_tiling_collect_windows(tree, first, mut out)
+            zones_tiling_collect_windows(tree, second, mut out)
+        }
+    }
+}
+
+/// Windows in visual order (first child before second child).
+priv fn zones_tiling_windows(tree: ZonesTiling) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(zones_tiling_leaf_count(tree))
+    match tree.root {
+        .Some(r) => zones_tiling_collect_windows(tree, r, mut out),
+        .None => (),
+    }
+    out
+}
+
+priv fn zones_tiling_find_leaf(tree: ZonesTiling, idx: u64, window: str) -> Option<u64> {
+    if idx >= tree.nodes.len() {
+        return .None
+    }
+    match tree.nodes[idx] {
+        .Leaf { window: w } => if w == window { .Some(idx) } else { .None },
+        .Split { first, second, .. } => {
+            match zones_tiling_find_leaf(tree, first, window) {
+                .Some(v) => .Some(v),
+                .None => zones_tiling_find_leaf(tree, second, window),
+            }
+        }
+    }
+}
+
+priv fn zones_tiling_parent_of(tree: ZonesTiling, child: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < tree.nodes.len() {
+        match tree.nodes[i] {
+            .Split { first, second, .. } => {
+                if first == child || second == child {
+                    return .Some(i)
+                }
+            }
+            .Leaf { .. } => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits the leaf holding `target` and adds `new_window` in direction `dir`.
+/// Right/Down put the new window second (right/bottom); Left/Up put it first.
+priv fn zones_tiling_split(mut tree: ZonesTiling, target: str, new_window: str, dir: ZonesMoveDir) -> bool {
+    if !zones_text_bounded(new_window, ZONES_MAX_APP_BYTES) {
+        return false
+    }
+    match tree.root {
+        .None => return false,
+        .Some(_) => (),
+    }
+    if zones_tiling_leaf_count(tree) >= ZONES_MAX_TILING_LEAVES {
+        return false
+    }
+    if zones_tiling_contains(tree, new_window) || !zones_tiling_contains(tree, target) {
+        return false
+    }
+    let leaf_idx = match tree.root {
+        .Some(r) => match zones_tiling_find_leaf(tree, r, target) {
+            .Some(v) => v,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    let old_window = match tree.nodes[leaf_idx] {
+        .Leaf { window } => window.clone(),
+        .Split { .. } => return false,
+    }
+    let axis: ZonesSplitAxis = if dir is .Left || dir is .Right { .Columns } else { .Rows }
+    let old_idx = tree.nodes.len()
+    tree.nodes.push(ZonesTileNode.Leaf { window: old_window })
+    let new_idx = tree.nodes.len()
+    tree.nodes.push(ZonesTileNode.Leaf { window: new_window.clone() })
+    let (first, second) = if dir is .Left || dir is .Up { (new_idx, old_idx) } else { (old_idx, new_idx) }
+    tree.nodes[leaf_idx] = ZonesTileNode.Split { axis, ratio: 5_000, first, second }
+    true
+}
+
+priv fn zones_tiling_prune_node(tree: ZonesTiling, idx: u64, mut out: Vec<ZonesTileNode>) -> u64 {
+    match tree.nodes[idx] {
+        .Leaf { window } => {
+            let new_idx = out.len()
+            out.push(ZonesTileNode.Leaf { window: window.clone() })
+            new_idx
+        }
+        .Split { axis, ratio, first, second } => {
+            let f = zones_tiling_prune_node(tree, first, mut out)
+            let s = zones_tiling_prune_node(tree, second, mut out)
+            let new_idx = out.len()
+            out.push(ZonesTileNode.Split { axis, ratio, first: f, second: s })
+            new_idx
+        }
+    }
+}
+
+priv fn zones_tiling_prune(mut tree: ZonesTiling) {
+    match tree.root {
+        .None => (),
+        .Some(r) => {
+            let fresh: Vec<ZonesTileNode> = Vec.with_capacity<ZonesTileNode>(tree.nodes.len())
+            let new_root = zones_tiling_prune_node(tree, r, mut fresh)
+            tree.nodes = fresh
+            tree.root = .Some(new_root)
+        }
+    }
+}
+
+/// Removes the leaf holding `window`; its sibling collapses into the parent's
+/// place. Removing the last leaf leaves an empty tree.
+priv fn zones_tiling_remove(mut tree: ZonesTiling, window: str) -> bool {
+    let root_idx = match tree.root {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let leaf_idx = match zones_tiling_find_leaf(tree, root_idx, window) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if zones_tiling_leaf_count(tree) == 1 {
+        tree.nodes.clear()
+        tree.root = .None
+        return true
+    }
+    let parent_idx = match zones_tiling_parent_of(tree, leaf_idx) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let (p_first, p_second) = match tree.nodes[parent_idx] {
+        .Split { first, second, .. } => (first, second),
+        _ => return false,
+    }
+    let sibling = if p_first == leaf_idx { p_second } else { p_first }
+    if parent_idx == root_idx {
+        tree.root = .Some(sibling)
+    } else {
+        match zones_tiling_parent_of(tree, parent_idx) {
+            .None => return false,
+            .Some(gp) => {
+                let fields = match tree.nodes[gp] {
+                    .Split { axis, ratio, first, second } => (axis, ratio, first, second),
+                    _ => return false,
+                }
+                let (g_axis, g_ratio, g_first, g_second) = fields
+                let new_first = if g_first == parent_idx { sibling } else { g_first }
+                let new_second = if g_second == parent_idx { sibling } else { g_second }
+                tree.nodes[gp] = ZonesTileNode.Split { axis: g_axis, ratio: g_ratio, first: new_first, second: new_second }
+            }
+        }
+    }
+    zones_tiling_prune(mut tree)
+    true
+}
+
+/// Resizes the nearest ancestor split boundary matching `dir`'s axis. The
+/// boundary moves toward `dir` by `delta` units in 1/10000 of the split extent
+/// (positive delta); ratios clamp to 5%..95%.
+priv fn zones_tiling_resize(mut tree: ZonesTiling, window: str, dir: ZonesMoveDir, delta: i64) -> bool {
+    let root_idx = match tree.root {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let leaf_idx = match zones_tiling_find_leaf(tree, root_idx, window) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let want_columns = dir is .Left || dir is .Right
+    // Clamp delta before negating/adding so i64::MIN/MAX never trap; any
+    // value beyond +/-20000 already clamps the 500..9500 ratio range.
+    let bounded_delta = std.num.clamp(delta, -20_000, 20_000)
+    let signed = if dir is .Right || dir is .Down { bounded_delta } else { -bounded_delta }
+    let child = leaf_idx
+    while true {
+        let p = match zones_tiling_parent_of(tree, child) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let fields = match tree.nodes[p] {
+            .Split { axis, ratio, first, second } => (axis, ratio, first, second),
+            _ => return false,
+        }
+        let (axis, ratio, first, second) = fields
+        let axis_matches = if want_columns { axis is .Columns } else { axis is .Rows }
+        if axis_matches {
+            let raw = ratio.to_i64() + signed
+            let next = std.num.clamp(raw, ZONES_TILING_MIN_RATIO.to_i64(), ZONES_TILING_MAX_RATIO.to_i64())
+            tree.nodes[p] = ZonesTileNode.Split { axis, ratio: next.to_u64(), first, second }
+            return true
+        }
+        child = p
+    }
+    false
+}
+
+priv fn zones_tiling_balance_node(mut tree: ZonesTiling, idx: u64) -> u64 {
+    if idx >= tree.nodes.len() {
+        return 0
+    }
+    let is_leaf = match tree.nodes[idx] {
+        .Leaf { .. } => true,
+        _ => false,
+    }
+    if is_leaf {
+        return 1
+    }
+    let fields = match tree.nodes[idx] {
+        .Split { axis, first, second, .. } => (axis, first, second),
+        _ => return 0,
+    }
+    let (axis, first, second) = fields
+    let left = zones_tiling_balance_node(mut tree, first)
+    let right = zones_tiling_balance_node(mut tree, second)
+    let total = left + right
+    if total == 0 {
+        return 0
+    }
+    // Equal space per leaf: round left/total to the nearest 1/10000, clamped
+    // away from 0 and 10000 so both children keep a visible share.
+    let raw = (left * ZONES_PERCENT_SCALE + total / 2) / total
+    let ratio = std.num.clamp(raw, 1u64, 9_999u64)
+    tree.nodes[idx] = ZonesTileNode.Split { axis, ratio, first, second }
+    total
+}
+
+priv fn zones_tiling_balance(mut tree: ZonesTiling) -> bool {
+    match tree.root {
+        .None => false,
+        .Some(r) => {
+            let _ = zones_tiling_balance_node(mut tree, r)
+            true
+        }
+    }
+}
+
+priv fn zones_tiling_rects_node(tree: ZonesTiling, idx: u64, area: ZoneRect, gap: i64, mut out: Vec<ZonesTileRect>) {
+    if idx >= tree.nodes.len() {
+        return
+    }
+    match tree.nodes[idx] {
+        .Leaf { window } => out.push(ZonesTileRect { window: window.clone(), rect: area }),
+        .Split { axis, ratio, first, second } => {
+            let g = std.num.clamp(gap, 0, ZONES_MAX_GAP)
+            let gap_lo = g / 2
+            let gap_hi = g - gap_lo
+            match axis {
+                .Columns => {
+                    let raw_w = (area.width * ratio.to_i64()) / ZONES_PERCENT_SCALE.to_i64()
+                    let boundary = area.x + raw_w
+                    let first_raw = ZoneRect {
+                        x: area.x,
+                        y: area.y,
+                        width: std.num.max(0, (boundary - gap_hi) - area.x),
+                        height: area.height,
+                    }
+                    let second_x = boundary + gap_lo
+                    let second_raw = ZoneRect {
+                        x: second_x,
+                        y: area.y,
+                        width: std.num.max(0, zone_rect_right(area) - second_x),
+                        height: area.height,
+                    }
+                    let ra = zone_rect_clamp(first_raw, area)
+                    let rb = zone_rect_clamp(second_raw, area)
+                    zones_tiling_rects_node(tree, first, ra, g, mut out)
+                    zones_tiling_rects_node(tree, second, rb, g, mut out)
+                }
+                .Rows => {
+                    let raw_h = (area.height * ratio.to_i64()) / ZONES_PERCENT_SCALE.to_i64()
+                    let boundary = area.y + raw_h
+                    let first_raw = ZoneRect {
+                        x: area.x,
+                        y: area.y,
+                        width: area.width,
+                        height: std.num.max(0, (boundary - gap_hi) - area.y),
+                    }
+                    let second_y = boundary + gap_lo
+                    let second_raw = ZoneRect {
+                        x: area.x,
+                        y: second_y,
+                        width: area.width,
+                        height: std.num.max(0, zone_rect_bottom(area) - second_y),
+                    }
+                    let ra = zone_rect_clamp(first_raw, area)
+                    let rb = zone_rect_clamp(second_raw, area)
+                    zones_tiling_rects_node(tree, first, ra, g, mut out)
+                    zones_tiling_rects_node(tree, second, rb, g, mut out)
+                }
+            }
+        }
+    }
+}
+
+/// Leaf rectangles in visual order. With gap 0 the rects partition `area`
+/// exactly (last child absorbs integer rounding); with a gap the children are
+/// separated by `gap` px and everything stays clamped inside `area`.
+priv fn zones_tiling_rects(tree: ZonesTiling, area: ZoneRect, gap: i64) -> Vec<ZonesTileRect> {
+    let out: Vec<ZonesTileRect> = Vec.with_capacity<ZonesTileRect>(zones_tiling_leaf_count(tree))
+    if !zones_rect_sane(area) {
+        return out
+    }
+    match tree.root {
+        .Some(r) => zones_tiling_rects_node(tree, r, area, gap, mut out),
+        .None => (),
+    }
+    out
+}

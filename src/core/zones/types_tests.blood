@@ -1,0 +1,69 @@
+namespace bloodtoys
+
+// Geometry primitive tests for the pure zones engine.
+
+fn zones_test_rect(x: i64, y: i64, width: i64, height: i64) -> ZoneRect {
+    ZoneRect { x, y, width, height }
+}
+
+test "zones geometry rect edges centre area and containment" {
+    let r = zones_test_rect(-100, 40, 300, 200)
+    assert zone_rect_right(r) == 200
+    assert zone_rect_bottom(r) == 240
+    assert zone_rect_center_x(r) == 50
+    assert zone_rect_center_y(r) == 140
+    assert zone_rect_area(r) == 60_000
+    assert !zone_rect_is_empty(r)
+    // Half-open containment: left/top inside, right/bottom outside.
+    assert zone_rect_contains(r, ZonePoint { x: -100, y: 40 })
+    assert zone_rect_contains(r, ZonePoint { x: 199, y: 239 })
+    assert !zone_rect_contains(r, ZonePoint { x: 200, y: 240 })
+    assert !zone_rect_contains(r, ZonePoint { x: -101, y: 40 })
+    assert zone_rect_is_empty(zones_test_rect(0, 0, 0, 10))
+    assert zone_rect_area(zones_test_rect(0, 0, -5, 10)) == 0
+}
+
+test "zones geometry intersection and clamp" {
+    let a = zones_test_rect(0, 0, 100, 100)
+    let b = zones_test_rect(50, 50, 100, 100)
+    let c = zones_test_rect(200, 200, 10, 10)
+    assert zone_rect_intersects(a, b)
+    assert !zone_rect_intersects(a, c)
+    match zone_rect_intersection(a, b) {
+        .Some(r) => {
+            assert r.x == 50
+            assert r.y == 50
+            assert r.width == 50
+            assert r.height == 50
+        }
+        .None => assert false,
+    }
+    assert zone_rect_intersection(a, c).is_none()
+    let bounds = zones_test_rect(10, 20, 100, 80)
+    let clamped = zone_rect_clamp(zones_test_rect(-50, 30, 80, 200), bounds)
+    assert clamped.x == 10
+    assert clamped.y == 30
+    assert clamped.width == 20
+    assert clamped.height == 70
+    let outside = zone_rect_clamp(zones_test_rect(500, 500, 10, 10), bounds)
+    assert outside.x == 110
+    assert outside.y == 100
+    assert outside.width == 0
+    assert outside.height == 0
+}
+
+test "zones text and uuid validation helpers" {
+    assert zones_text_clean("plain")
+    assert zones_text_clean("Café — 日本語")
+    assert !zones_text_clean("bad\u{0}byte")
+    assert zones_text_bounded("abc", 3)
+    assert !zones_text_bounded("abcd", 3)
+    assert zones_uuid_valid("3f2504e0-4f89-11d3-9a0c-0305e82c3301")
+    assert zones_uuid_valid("3F2504E0-4F89-11D3-9A0C-0305E82C3301")
+    assert zones_uuid_valid("{3f2504e0-4f89-11d3-9a0c-0305e82c3301}")
+    assert !zones_uuid_valid("{3f2504e0-4f89-11d3-9a0c-0305e82c3301")
+    assert !zones_uuid_valid("")
+    assert !zones_uuid_valid("not-a-guid")
+    assert !zones_uuid_valid("3f2504e0-4f89-11d3-9a0c-0305e82c330")
+    assert !zones_uuid_valid("3f2504e0-4f89-11d3-9a0c-0305e82c330g")
+}

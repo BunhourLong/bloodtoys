@@ -1,0 +1,1403 @@
+namespace bloodtoys
+
+priv const ZONES_MAX_STORE_LAYOUTS: u64 = 256
+priv const ZONES_MAX_STORE_ASSIGNMENTS: u64 = 4_096
+priv const ZONES_MAX_STORE_HOTKEYS: u64 = 64
+priv const ZONES_MAX_STORE_ERRORS: u64 = 1_000
+priv const ZONES_MAX_STORE_LINES: u64 = 100_000
+
+// Own zones data file: %APPDATA%\BloodToys\zones\layouts.toml (C3) holds
+// custom layouts, per-orientation defaults, monitor+desktop assignments,
+// layout hotkeys and bounded app zone history. This file is the pure TOML
+// codec; store_file.blood adds the portable path + atomic file helpers.
+
+@derive(Eq, Show)
+priv struct ZonesStore {
+    pub layouts: Vec<ZonesLayout>
+    pub defaults: ZonesMonitorDefaults
+    pub assignments: Vec<ZonesAssignment>
+    pub hotkeys: Vec<ZonesHotkey>
+    pub app_history: ZonesAppHistory
+}
+
+@derive(Eq, Show)
+priv struct ZonesStoreParse {
+    pub store: ZonesStore
+    pub errors: Vec<str>
+}
+
+priv fn zones_store_new() -> ZonesStore {
+    ZonesStore {
+        layouts: Vec.new<ZonesLayout>(),
+        defaults: zones_monitor_defaults_new(),
+        assignments: Vec.new<ZonesAssignment>(),
+        hotkeys: Vec.new<ZonesHotkey>(),
+        app_history: zones_app_history_new(),
+    }
+}
+
+priv fn zones_store_layout_index(store: ZonesStore, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.layouts.len() {
+        if store.layouts[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn zones_store_add_layout(mut store: ZonesStore, layout: ZonesLayout) -> bool {
+    if zones_layout_error(layout).is_some() {
+        return false
+    }
+    if zones_store_layout_index(store, layout.id).is_some() {
+        return false
+    }
+    store.layouts.push(layout.clone())
+    true
+}
+
+priv fn zones_store_default_layout(store: ZonesStore, orientation: ZonesOrientation) -> Option<u64> {
+    match zones_monitor_defaults_get(store.defaults, orientation) {
+        .Some(id) => zones_store_layout_index(store, id),
+        .None => .None,
+    }
+}
+
+/// None when the whole store is valid and all references resolve.
+priv fn zones_store_validate(store: ZonesStore) -> Option<str> {
+    if store.layouts.len() > ZONES_MAX_STORE_LAYOUTS {
+        return .Some("too many layouts")
+    }
+    if store.assignments.len() > ZONES_MAX_STORE_ASSIGNMENTS {
+        return .Some("too many assignments")
+    }
+    if store.hotkeys.len() > ZONES_MAX_STORE_HOTKEYS {
+        return .Some("too many hotkeys")
+    }
+    let i: u64 = 0
+    while i < store.layouts.len() {
+        let l = store.layouts[i]
+        match zones_layout_error(l) {
+            .Some(reason) => return .Some(reason),
+            .None => (),
+        }
+        let j: u64 = 0
+        while j < i {
+            if store.layouts[j].id == l.id {
+                return .Some("duplicate layout id")
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // Defaults must point at an existing layout.
+    match store.defaults.landscape {
+        .Some(id) => if zones_store_layout_index(store, id).is_none() {
+            return .Some("landscape default layout does not exist")
+        },
+        .None => (),
+    }
+    match store.defaults.portrait {
+        .Some(id) => if zones_store_layout_index(store, id).is_none() {
+            return .Some("portrait default layout does not exist")
+        },
+        .None => (),
+    }
+    for a in store.assignments {
+        if !zones_assignment_fields_valid(a.layout_id, a.monitor, a.desktop, a.work_area) {
+            return .Some("invalid assignment record")
+        }
+        if zones_store_layout_index(store, a.layout_id).is_none() {
+            return .Some("assignment references a missing layout")
+        }
+    }
+    for h in store.hotkeys {
+        if !zones_text_bounded(h.layout_id, ZONES_MAX_ID_BYTES) || h.key > 9 {
+            return .Some("invalid hotkey record")
+        }
+        if zones_store_layout_index(store, h.layout_id).is_none() {
+            return .Some("hotkey references a missing layout")
+        }
+    }
+    let a: u64 = 0
+    while a < store.hotkeys.len() {
+        let b: u64 = a + 1
+        while b < store.hotkeys.len() {
+            if store.hotkeys[a].key == store.hotkeys[b].key {
+                return .Some("duplicate hotkey key")
+            }
+            b += 1
+        }
+        a += 1
+    }
+    if store.app_history.entries.len() > ZONES_MAX_APP_HISTORY {
+        return .Some("too many app history entries")
+    }
+    for e in store.app_history.entries {
+        if !zones_app_zone_valid(e) {
+            return .Some("invalid app history entry")
+        }
+    }
+    .None
+}
+
+// --- TOML serializer ---------------------------------------------------------
+
+priv fn zones_toml_hex_upper(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 65u8 + (v - 10u8) }
+}
+
+priv fn zones_toml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte(34u8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b < 32u8 || b == 127u8 {
+            out.push_byte(92u8)
+            out.push_byte(117u8)
+            out.push_byte(48u8)
+            out.push_byte(48u8)
+            out.push_byte(zones_toml_hex_upper(b >> 4))
+            out.push_byte(zones_toml_hex_upper(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34u8)
+    let result: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    result ?? ""
+}
+
+priv fn zones_toml_push_str(mut out: str, key: str, value: str) {
+    out.push(key)
+    out.push(" = ")
+    out.push(zones_toml_escape(value))
+    out.push("\n")
+}
+
+priv fn zones_toml_push_i64(mut out: str, key: str, value: i64) {
+    out.push(key)
+    out.push(" = ")
+    std.text.push_i64(mut out, value)
+    out.push("\n")
+}
+
+priv fn zones_toml_push_u64(mut out: str, key: str, value: u64) {
+    out.push(key)
+    out.push(" = ")
+    std.text.push_u64(mut out, value)
+    out.push("\n")
+}
+
+priv fn zones_toml_push_bool(mut out: str, key: str, value: bool) {
+    out.push(key)
+    out.push(" = ")
+    if value {
+        out.push("true")
+    } else {
+        out.push("false")
+    }
+    out.push("\n")
+}
+
+priv fn zones_toml_push_u64_array(mut out: str, key: str, items: [u64]) {
+    out.push(key)
+    out.push(" = [")
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, items[i])
+        i += 1
+    }
+    out.push("]\n")
+}
+
+priv fn zones_toml_push_i64_array(mut out: str, key: str, items: [i64]) {
+    out.push(key)
+    out.push(" = [")
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        std.text.push_i64(mut out, items[i])
+        i += 1
+    }
+    out.push("]\n")
+}
+
+priv fn zones_toml_push_u64_matrix(mut out: str, key: str, rows: [Vec<u64>]) {
+    out.push(key)
+    out.push(" = [")
+    let r: u64 = 0
+    while r < rows.len() {
+        if r > 0 {
+            out.push(", ")
+        }
+        out.push("[")
+        let c: u64 = 0
+        while c < rows[r].len() {
+            if c > 0 {
+                out.push(", ")
+            }
+            std.text.push_u64(mut out, rows[r][c])
+            c += 1
+        }
+        out.push("]")
+        r += 1
+    }
+    out.push("]\n")
+}
+
+priv fn zones_store_serialize(store: ZonesStore) -> str {
+    let out = std.text.with_capacity(2048)
+    out.push("version = 1\n")
+    for layout in store.layouts {
+        out.push("\n[[layouts]]\n")
+        zones_toml_push_str(mut out, "id", layout.id)
+        zones_toml_push_str(mut out, "name", layout.name)
+        match layout.model {
+            .Grid { grid } => {
+                out.push("kind = \"grid\"\n")
+                zones_toml_push_bool(mut out, "show_spacing", layout.show_spacing)
+                zones_toml_push_i64(mut out, "spacing", layout.spacing)
+                zones_toml_push_i64(mut out, "sensitivity_radius", layout.sensitivity_radius)
+                zones_toml_push_u64_array(mut out, "columns", grid.columns.view_of())
+                zones_toml_push_u64_array(mut out, "rows", grid.rows.view_of())
+                zones_toml_push_u64_matrix(mut out, "cells", grid.cells.view_of())
+            }
+            .Canvas { canvas } => {
+                out.push("kind = \"canvas\"\n")
+                zones_toml_push_bool(mut out, "show_spacing", layout.show_spacing)
+                zones_toml_push_i64(mut out, "spacing", layout.spacing)
+                zones_toml_push_i64(mut out, "sensitivity_radius", layout.sensitivity_radius)
+                zones_toml_push_i64(mut out, "ref_width", canvas.ref_width)
+                zones_toml_push_i64(mut out, "ref_height", canvas.ref_height)
+                out.push("zones = [")
+                let zi: u64 = 0
+                while zi < canvas.zones.len() {
+                    if zi > 0 {
+                        out.push(", ")
+                    }
+                    let z = canvas.zones[zi]
+                    out.push("[")
+                    std.text.push_i64(mut out, z.x)
+                    out.push(", ")
+                    std.text.push_i64(mut out, z.y)
+                    out.push(", ")
+                    std.text.push_i64(mut out, z.width)
+                    out.push(", ")
+                    std.text.push_i64(mut out, z.height)
+                    out.push("]")
+                    zi += 1
+                }
+                out.push("]\n")
+            }
+        }
+    }
+    out.push("\n[defaults]\n")
+    match store.defaults.landscape {
+        .Some(id) => zones_toml_push_str(mut out, "landscape", id),
+        .None => (),
+    }
+    match store.defaults.portrait {
+        .Some(id) => zones_toml_push_str(mut out, "portrait", id),
+        .None => (),
+    }
+    for a in store.assignments {
+        out.push("\n[[assignments]]\n")
+        zones_toml_push_str(mut out, "layout_id", a.layout_id)
+        zones_toml_push_str(mut out, "monitor_model", a.monitor.model)
+        zones_toml_push_str(mut out, "monitor_serial", a.monitor.serial)
+        zones_toml_push_str(mut out, "monitor_device", a.monitor.device_id)
+        zones_toml_push_str(mut out, "monitor_instance", a.monitor.instance_id)
+        zones_toml_push_i64(mut out, "monitor_number", a.monitor.number)
+        zones_toml_push_str(mut out, "desktop", a.desktop)
+        match a.work_area {
+            .Some(r) => {
+                zones_toml_push_i64(mut out, "work_x", r.x)
+                zones_toml_push_i64(mut out, "work_y", r.y)
+                zones_toml_push_i64(mut out, "work_width", r.width)
+                zones_toml_push_i64(mut out, "work_height", r.height)
+            }
+            .None => (),
+        }
+    }
+    for h in store.hotkeys {
+        out.push("\n[[hotkeys]]\n")
+        zones_toml_push_str(mut out, "layout_id", h.layout_id)
+        zones_toml_push_u64(mut out, "key", h.key)
+    }
+    for e in store.app_history.entries {
+        out.push("\n[[app_history]]\n")
+        zones_toml_push_str(mut out, "app", e.app)
+        zones_toml_push_str(mut out, "window_kind", zones_window_kind_str(e.window_kind))
+        zones_toml_push_str(mut out, "monitor_model", e.monitor.model)
+        zones_toml_push_str(mut out, "monitor_serial", e.monitor.serial)
+        zones_toml_push_str(mut out, "monitor_device", e.monitor.device_id)
+        zones_toml_push_str(mut out, "monitor_instance", e.monitor.instance_id)
+        zones_toml_push_i64(mut out, "monitor_number", e.monitor.number)
+        zones_toml_push_str(mut out, "desktop", e.desktop)
+        zones_toml_push_str(mut out, "layout_id", e.layout_id)
+        zones_toml_push_u64_array(mut out, "zones", e.zones.view_of())
+    }
+    out
+}
+
+// --- TOML value parser -------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum ZonesTomlValue {
+    Str { value: str }
+    Int { value: i64 }
+    Bool { value: bool }
+    Array { items: Vec<ZonesTomlValue> }
+}
+
+priv fn zones_toml_hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn zones_toml_valid_scalar(cp: u32) -> bool {
+    cp < 1114112u32 && !(cp >= 55296u32 && cp <= 57343u32)
+}
+
+/// Parses a TOML basic string starting at `at` (which must be `"`).
+priv fn zones_toml_parse_string(s: str, at: u64) -> Option<(str, u64)> {
+    if at >= s.len() || s.byte(at) != 34u8 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() - at)
+    let i: u64 = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            let text: Option<str> = try {
+                .Some(out.to_str()?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match text {
+                .Some(t) => return .Some((t, i + 1)),
+                .None => return .None,
+            }
+        }
+        if b == 92u8 {
+            i += 1
+            if i >= s.len() {
+                return .None
+            }
+            let esc = s.byte(i)
+            if esc == 34u8 {
+                out.push_byte(34u8)
+                i += 1
+            } else if esc == 92u8 {
+                out.push_byte(92u8)
+                i += 1
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+                i += 1
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+                i += 1
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+                i += 1
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+                i += 1
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+                i += 1
+            } else if esc == 117u8 || esc == 85u8 {
+                let digits: u64 = if esc == 117u8 { 4 } else { 8 }
+                if i + digits >= s.len() {
+                    return .None
+                }
+                let cp: u32 = 0
+                let d: u64 = 0
+                while d < digits {
+                    match zones_toml_hex_val(s.byte(i + 1 + d)) {
+                        .Some(h) => cp = cp * 16u32 + h,
+                        .None => return .None,
+                    }
+                    d += 1
+                }
+                if !zones_toml_valid_scalar(cp) {
+                    return .None
+                }
+                let _ = out.push_scalar(cp)
+                i += 1 + digits
+            } else {
+                return .None
+            }
+        } else {
+            if b < 32u8 || b == 127u8 {
+                return .None
+            }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn zones_toml_skip_ws(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn zones_toml_parse_value(s: str, at: u64, depth: u64) -> Option<(ZonesTomlValue, u64)> {
+    if depth > 16 {
+        return .None
+    }
+    let i = zones_toml_skip_ws(s, at)
+    if i >= s.len() {
+        return .None
+    }
+    let b = s.byte(i)
+    if b == 34u8 {
+        match zones_toml_parse_string(s, i) {
+            .Some((text, next)) => return .Some((ZonesTomlValue.Str { value: text }, next)),
+            .None => return .None,
+        }
+    }
+    if b == 91u8 {
+        let items: Vec<ZonesTomlValue> = []
+        let j = zones_toml_skip_ws(s, i + 1)
+        if j < s.len() && s.byte(j) == 93u8 {
+            return .Some((ZonesTomlValue.Array { items }, j + 1))
+        }
+        let k = j
+        while true {
+            if k >= s.len() {
+                return .None
+            }
+            match zones_toml_parse_value(s, k, depth + 1) {
+                .Some((item, next)) => {
+                    items.push(item)
+                    let after = zones_toml_skip_ws(s, next)
+                    if after >= s.len() {
+                        return .None
+                    }
+                    let sep = s.byte(after)
+                    if sep == 44u8 {
+                        let next_i = zones_toml_skip_ws(s, after + 1)
+                        if next_i < s.len() && s.byte(next_i) == 93u8 {
+                            return .Some((ZonesTomlValue.Array { items }, next_i + 1))
+                        }
+                        k = next_i
+                    } else if sep == 93u8 {
+                        return .Some((ZonesTomlValue.Array { items }, after + 1))
+                    } else {
+                        return .None
+                    }
+                }
+                .None => return .None,
+            }
+        }
+        return .None
+    }
+    if std.text.matches_at(s, i, "true") {
+        return .Some((ZonesTomlValue.Bool { value: true }, i + 4))
+    }
+    if std.text.matches_at(s, i, "false") {
+        return .Some((ZonesTomlValue.Bool { value: false }, i + 5))
+    }
+    // Integer token (optional sign, digits with optional underscores).
+    let start = i
+    let j = i
+    if j < s.len() && (s.byte(j) == 43u8 || s.byte(j) == 45u8) {
+        j += 1
+    }
+    let digits: u64 = 0
+    while j < s.len() {
+        let c = s.byte(j)
+        if c >= 48u8 && c <= 57u8 {
+            digits += 1
+            j += 1
+        } else if c == 95u8 && digits > 0 && j + 1 < s.len() && s.byte(j + 1) >= 48u8 && s.byte(j + 1) <= 57u8 {
+            j += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(24)
+    let k2 = start
+    while k2 < j {
+        let c = s.byte(k2)
+        if c != 95u8 && c != 43u8 {
+            buf.push_byte(c)
+        }
+        k2 += 1
+    }
+    let tok: Option<str> = try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match tok {
+        .Some(t) => {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(t)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            match parsed {
+                .Some(v) => .Some((ZonesTomlValue.Int { value: v }, j)),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn zones_toml_strip_comment(line: str) -> str {
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+        } else if b == 34u8 {
+            in_string = true
+        } else if b == 35u8 {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn zones_toml_key_valid(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn zones_toml_parse_kv(s: str) -> Option<(str, ZonesTomlValue)> {
+    let eq_opt: Option<u64> = try {
+        .Some(std.text.find(s, "=")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let eq = match eq_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let key = s[0..eq].trim()
+    if !zones_toml_key_valid(key) {
+        return .None
+    }
+    let rest = s[eq + 1u64..s.len()].trim()
+    match zones_toml_parse_value(rest, 0, 0) {
+        .Some((value, end)) => {
+            if rest[end..rest.len()].trim().len() != 0 {
+                return .None
+            }
+            .Some((key.clone(), value))
+        }
+        .None => .None,
+    }
+}
+
+// --- TOML record builders ----------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ZonesTomlSection {
+    None
+    Defaults
+    Layout
+    Assignment
+    Hotkey
+    AppHistory
+}
+
+priv struct ZonesTomlLayoutBuilder {
+    pub bad: bool
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub show_spacing: bool
+    pub spacing: i64
+    pub sensitivity_radius: i64
+    pub rows: Vec<u64>
+    pub columns: Vec<u64>
+    pub cells: Vec<Vec<u64>>
+    pub ref_width: i64
+    pub ref_height: i64
+    pub zones: Vec<ZonesCanvasZone>
+}
+
+priv fn zones_toml_layout_builder_new() -> ZonesTomlLayoutBuilder {
+    ZonesTomlLayoutBuilder {
+        bad: false,
+        id: "",
+        name: "",
+        kind: "",
+        show_spacing: true,
+        spacing: ZONES_DEFAULT_SPACING,
+        sensitivity_radius: ZONES_DEFAULT_SENSITIVITY_RADIUS,
+        rows: Vec.new<u64>(),
+        columns: Vec.new<u64>(),
+        cells: Vec.new<Vec<u64>>(),
+        ref_width: 0,
+        ref_height: 0,
+        zones: Vec.new<ZonesCanvasZone>(),
+    }
+}
+
+priv struct ZonesTomlAssignmentBuilder {
+    pub bad: bool
+    pub layout_id: str
+    pub monitor_model: str
+    pub monitor_serial: str
+    pub monitor_device: str
+    pub monitor_instance: str
+    pub monitor_number: i64
+    pub desktop: str
+    pub work_x: Option<i64>
+    pub work_y: Option<i64>
+    pub work_width: Option<i64>
+    pub work_height: Option<i64>
+}
+
+priv fn zones_toml_assignment_builder_new() -> ZonesTomlAssignmentBuilder {
+    ZonesTomlAssignmentBuilder {
+        bad: false,
+        layout_id: "",
+        monitor_model: "",
+        monitor_serial: "",
+        monitor_device: "",
+        monitor_instance: "",
+        monitor_number: 0,
+        desktop: "",
+        work_x: .None,
+        work_y: .None,
+        work_width: .None,
+        work_height: .None,
+    }
+}
+
+priv struct ZonesTomlHotkeyBuilder {
+    pub bad: bool
+    pub layout_id: str
+    pub key: Option<u64>
+}
+
+priv fn zones_toml_hotkey_builder_new() -> ZonesTomlHotkeyBuilder {
+    ZonesTomlHotkeyBuilder { bad: false, layout_id: "", key: .None }
+}
+
+priv struct ZonesTomlHistoryBuilder {
+    pub bad: bool
+    pub app: str
+    pub window_kind: str
+    pub monitor_model: str
+    pub monitor_serial: str
+    pub monitor_device: str
+    pub monitor_instance: str
+    pub monitor_number: i64
+    pub desktop: str
+    pub layout_id: str
+    pub zones: Vec<u64>
+}
+
+priv fn zones_toml_history_builder_new() -> ZonesTomlHistoryBuilder {
+    ZonesTomlHistoryBuilder {
+        bad: false,
+        app: "",
+        window_kind: "",
+        monitor_model: "",
+        monitor_serial: "",
+        monitor_device: "",
+        monitor_instance: "",
+        monitor_number: 0,
+        desktop: "",
+        layout_id: "",
+        zones: Vec.new<u64>(),
+    }
+}
+
+priv fn zones_store_error_push(mut errors: Vec<str>, msg: str) {
+    if errors.len() < ZONES_MAX_STORE_ERRORS {
+        errors.push(msg.clone())
+    }
+}
+
+priv fn zones_toml_error(mut errors: Vec<str>, line: u64, msg: str) {
+    if errors.len() >= ZONES_MAX_STORE_ERRORS {
+        return
+    }
+    let s = std.text.with_capacity(64)
+    s.push("line ")
+    std.text.push_u64(mut s, line)
+    s.push(": ")
+    s.push(msg)
+    errors.push(s)
+}
+
+priv fn zones_toml_parse_u64_array_value(move v: ZonesTomlValue) -> Option<Vec<u64>> {
+    match v {
+        .Array { items } => {
+            let out: Vec<u64> = Vec.with_capacity<u64>(items.len())
+            for item in move items {
+                match item {
+                    .Int { value } => if value >= 0 {
+                        out.push(value.to_u64())
+                    } else {
+                        return .None
+                    },
+                    _ => return .None,
+                }
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn zones_toml_parse_u64_matrix_value(move v: ZonesTomlValue) -> Option<Vec<Vec<u64>>> {
+    match v {
+        .Array { items } => {
+            let out: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(items.len())
+            for item in move items {
+                match zones_toml_parse_u64_array_value(move item) {
+                    .Some(row) => out.push(row),
+                    .None => return .None,
+                }
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn zones_toml_apply_layout(mut b: ZonesTomlLayoutBuilder, key: str, move v: ZonesTomlValue, mut errors: Vec<str>, line: u64) {
+    if key == "id" {
+        match v {
+            .Str { value } => b.id = value,
+            _ => zones_toml_error(mut errors, line, "layout id must be a string"),
+        }
+    } else if key == "name" {
+        match v {
+            .Str { value } => b.name = value,
+            _ => zones_toml_error(mut errors, line, "layout name must be a string"),
+        }
+    } else if key == "kind" {
+        match v {
+            .Str { value } => b.kind = value,
+            _ => zones_toml_error(mut errors, line, "layout kind must be a string"),
+        }
+    } else if key == "show_spacing" {
+        match v {
+            .Bool { value } => b.show_spacing = value,
+            _ => zones_toml_error(mut errors, line, "show_spacing must be a boolean"),
+        }
+    } else if key == "spacing" {
+        match v {
+            .Int { value } => b.spacing = value,
+            _ => zones_toml_error(mut errors, line, "spacing must be an integer"),
+        }
+    } else if key == "sensitivity_radius" {
+        match v {
+            .Int { value } => b.sensitivity_radius = value,
+            _ => zones_toml_error(mut errors, line, "sensitivity_radius must be an integer"),
+        }
+    } else if key == "rows" {
+        match zones_toml_parse_u64_array_value(move v) {
+            .Some(arr) => b.rows = arr,
+            .None => zones_toml_error(mut errors, line, "rows must be an integer array"),
+        }
+    } else if key == "columns" {
+        match zones_toml_parse_u64_array_value(move v) {
+            .Some(arr) => b.columns = arr,
+            .None => zones_toml_error(mut errors, line, "columns must be an integer array"),
+        }
+    } else if key == "cells" {
+        match zones_toml_parse_u64_matrix_value(move v) {
+            .Some(mat) => b.cells = mat,
+            .None => zones_toml_error(mut errors, line, "cells must be an integer matrix"),
+        }
+    } else if key == "ref_width" {
+        match v {
+            .Int { value } => b.ref_width = value,
+            _ => zones_toml_error(mut errors, line, "ref_width must be an integer"),
+        }
+    } else if key == "ref_height" {
+        match v {
+            .Int { value } => b.ref_height = value,
+            _ => zones_toml_error(mut errors, line, "ref_height must be an integer"),
+        }
+    } else if key == "zones" {
+        match zones_toml_parse_u64_matrix_value(move v) {
+            .Some(mat) => {
+                let zs: Vec<ZonesCanvasZone> = Vec.with_capacity<ZonesCanvasZone>(mat.len())
+                let ok = for row in mat {
+                    if row.len() != 4 || row[0] > 1_000_000_000u64 || row[1] > 1_000_000_000u64 || row[2] > 1_000_000_000u64 || row[3] > 1_000_000_000u64 {
+                        break false
+                    }
+                    zs.push(ZonesCanvasZone {
+                        x: row[0].to_i64(),
+                        y: row[1].to_i64(),
+                        width: row[2].to_i64(),
+                        height: row[3].to_i64(),
+                    })
+                } else { true }
+                if ok {
+                    b.zones = zs
+                } else {
+                    zones_toml_error(mut errors, line, "zones must be x,y,width,height rows")
+                }
+            }
+            .None => zones_toml_error(mut errors, line, "zones must be an integer matrix"),
+        }
+    } else {
+        zones_toml_error(mut errors, line, "unknown layout key")
+    }
+}
+
+priv fn zones_toml_apply_assignment(mut b: ZonesTomlAssignmentBuilder, key: str, move v: ZonesTomlValue, mut errors: Vec<str>, line: u64) {
+    if key == "layout_id" {
+        match v {
+            .Str { value } => b.layout_id = value,
+            _ => zones_toml_error(mut errors, line, "layout_id must be a string"),
+        }
+    } else if key == "monitor_model" {
+        match v {
+            .Str { value } => b.monitor_model = value,
+            _ => zones_toml_error(mut errors, line, "monitor_model must be a string"),
+        }
+    } else if key == "monitor_serial" {
+        match v {
+            .Str { value } => b.monitor_serial = value,
+            _ => zones_toml_error(mut errors, line, "monitor_serial must be a string"),
+        }
+    } else if key == "monitor_device" {
+        match v {
+            .Str { value } => b.monitor_device = value,
+            _ => zones_toml_error(mut errors, line, "monitor_device must be a string"),
+        }
+    } else if key == "monitor_instance" {
+        match v {
+            .Str { value } => b.monitor_instance = value,
+            _ => zones_toml_error(mut errors, line, "monitor_instance must be a string"),
+        }
+    } else if key == "monitor_number" {
+        match v {
+            .Int { value } => b.monitor_number = value,
+            _ => zones_toml_error(mut errors, line, "monitor_number must be an integer"),
+        }
+    } else if key == "desktop" {
+        match v {
+            .Str { value } => b.desktop = value,
+            _ => zones_toml_error(mut errors, line, "desktop must be a string"),
+        }
+    } else if key == "work_x" {
+        match v {
+            .Int { value } => b.work_x = .Some(value),
+            _ => zones_toml_error(mut errors, line, "work_x must be an integer"),
+        }
+    } else if key == "work_y" {
+        match v {
+            .Int { value } => b.work_y = .Some(value),
+            _ => zones_toml_error(mut errors, line, "work_y must be an integer"),
+        }
+    } else if key == "work_width" {
+        match v {
+            .Int { value } => b.work_width = .Some(value),
+            _ => zones_toml_error(mut errors, line, "work_width must be an integer"),
+        }
+    } else if key == "work_height" {
+        match v {
+            .Int { value } => b.work_height = .Some(value),
+            _ => zones_toml_error(mut errors, line, "work_height must be an integer"),
+        }
+    } else {
+        zones_toml_error(mut errors, line, "unknown assignment key")
+    }
+}
+
+priv fn zones_toml_apply_hotkey(mut b: ZonesTomlHotkeyBuilder, key: str, move v: ZonesTomlValue, mut errors: Vec<str>, line: u64) {
+    if key == "layout_id" {
+        match v {
+            .Str { value } => b.layout_id = value,
+            _ => zones_toml_error(mut errors, line, "layout_id must be a string"),
+        }
+    } else if key == "key" {
+        match v {
+            .Int { value } => if value >= 0 {
+                b.key = .Some(value.to_u64())
+            } else {
+                zones_toml_error(mut errors, line, "key must be non-negative")
+            },
+            _ => zones_toml_error(mut errors, line, "key must be an integer"),
+        }
+    } else {
+        zones_toml_error(mut errors, line, "unknown hotkey key")
+    }
+}
+
+priv fn zones_toml_apply_history(mut b: ZonesTomlHistoryBuilder, key: str, move v: ZonesTomlValue, mut errors: Vec<str>, line: u64) {
+    if key == "app" {
+        match v {
+            .Str { value } => b.app = value,
+            _ => zones_toml_error(mut errors, line, "app must be a string"),
+        }
+    } else if key == "window_kind" {
+        match v {
+            .Str { value } => b.window_kind = value,
+            _ => zones_toml_error(mut errors, line, "window_kind must be a string"),
+        }
+    } else if key == "monitor_model" {
+        match v {
+            .Str { value } => b.monitor_model = value,
+            _ => zones_toml_error(mut errors, line, "monitor_model must be a string"),
+        }
+    } else if key == "monitor_serial" {
+        match v {
+            .Str { value } => b.monitor_serial = value,
+            _ => zones_toml_error(mut errors, line, "monitor_serial must be a string"),
+        }
+    } else if key == "monitor_device" {
+        match v {
+            .Str { value } => b.monitor_device = value,
+            _ => zones_toml_error(mut errors, line, "monitor_device must be a string"),
+        }
+    } else if key == "monitor_instance" {
+        match v {
+            .Str { value } => b.monitor_instance = value,
+            _ => zones_toml_error(mut errors, line, "monitor_instance must be a string"),
+        }
+    } else if key == "monitor_number" {
+        match v {
+            .Int { value } => b.monitor_number = value,
+            _ => zones_toml_error(mut errors, line, "monitor_number must be an integer"),
+        }
+    } else if key == "desktop" {
+        match v {
+            .Str { value } => b.desktop = value,
+            _ => zones_toml_error(mut errors, line, "desktop must be a string"),
+        }
+    } else if key == "layout_id" {
+        match v {
+            .Str { value } => b.layout_id = value,
+            _ => zones_toml_error(mut errors, line, "layout_id must be a string"),
+        }
+    } else if key == "zones" {
+        match zones_toml_parse_u64_array_value(move v) {
+            .Some(arr) => {
+                let ok = for z in arr {
+                    if z >= ZONES_MAX_ZONES {
+                        break false
+                    }
+                } else { true }
+                if ok {
+                    arr.sort_u64()
+                    let unique: Vec<u64> = Vec.with_capacity<u64>(arr.len())
+                    for z in arr {
+                        if unique.len() == 0 || z != unique[unique.len() - 1] {
+                            unique.push(z)
+                        }
+                    }
+                    b.zones = unique
+                } else {
+                    zones_toml_error(mut errors, line, "zone index out of range")
+                }
+            }
+            .None => zones_toml_error(mut errors, line, "zones must be an integer array"),
+        }
+    } else {
+        zones_toml_error(mut errors, line, "unknown app_history key")
+    }
+}
+
+priv fn zones_toml_finalize_layout(b: ZonesTomlLayoutBuilder, mut store: ZonesStore, mut errors: Vec<str>) {
+    if b.bad {
+        return
+    }
+    if store.layouts.len() >= ZONES_MAX_STORE_LAYOUTS {
+        zones_store_error_push(mut errors, "too many layout records")
+        return
+    }
+    let model: Option<ZonesModel> = if b.kind == "grid" {
+        let rows: Vec<u64> = Vec.with_capacity<u64>(b.rows.len())
+        for x in b.rows {
+            rows.push(x)
+        }
+        let cols: Vec<u64> = Vec.with_capacity<u64>(b.columns.len())
+        for x in b.columns {
+            cols.push(x)
+        }
+        let cells: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(b.cells.len())
+        for row in b.cells {
+            let one: Vec<u64> = Vec.with_capacity<u64>(row.len())
+            for x in row {
+                one.push(x)
+            }
+            cells.push(one)
+        }
+        .Some(.Grid { grid: ZonesGrid { rows, columns: cols, cells } })
+    } else if b.kind == "canvas" {
+        let zones: Vec<ZonesCanvasZone> = Vec.with_capacity<ZonesCanvasZone>(b.zones.len())
+        for z in b.zones {
+            zones.push(z)
+        }
+        .Some(.Canvas { canvas: ZonesCanvas { ref_width: b.ref_width, ref_height: b.ref_height, zones } })
+    } else {
+        .None
+    }
+    match model {
+        .None => zones_store_error_push(mut errors, "layout record is missing a valid kind"),
+        .Some(m) => {
+            let layout = ZonesLayout {
+                id: b.id.clone(),
+                name: b.name.clone(),
+                model: m,
+                show_spacing: b.show_spacing,
+                spacing: b.spacing,
+                sensitivity_radius: b.sensitivity_radius,
+            }
+            if zones_store_layout_index(store, layout.id).is_some() {
+                zones_store_error_push(mut errors, "duplicate layout id")
+                return
+            }
+            match zones_layout_error(layout) {
+                .Some(reason) => zones_store_error_push(mut errors, reason),
+                .None => store.layouts.push(layout),
+            }
+        }
+    }
+}
+
+priv fn zones_toml_finalize_assignment(b: ZonesTomlAssignmentBuilder, mut store: ZonesStore, mut errors: Vec<str>) {
+    if b.bad {
+        return
+    }
+    if store.assignments.len() >= ZONES_MAX_STORE_ASSIGNMENTS {
+        zones_store_error_push(mut errors, "too many assignment records")
+        return
+    }
+    let monitor = ZonesMonitorIdentity {
+        model: b.monitor_model.clone(),
+        serial: b.monitor_serial.clone(),
+        device_id: b.monitor_device.clone(),
+        instance_id: b.monitor_instance.clone(),
+        number: b.monitor_number,
+    }
+    let work_area: Option<ZoneRect> = match (b.work_x, b.work_y, b.work_width, b.work_height) {
+        (.Some(x), .Some(y), .Some(w), .Some(h)) => .Some(ZoneRect { x, y, width: w, height: h }),
+        (.None, .None, .None, .None) => .None,
+        _ => {
+            zones_store_error_push(mut errors, "assignment work area must have all four fields or none")
+            return
+        }
+    }
+    if !zones_assignment_fields_valid(b.layout_id, monitor, b.desktop, work_area) {
+        zones_store_error_push(mut errors, "invalid assignment record")
+        return
+    }
+    store.assignments.push(ZonesAssignment {
+        layout_id: b.layout_id.clone(),
+        monitor,
+        desktop: b.desktop.clone(),
+        work_area,
+    })
+}
+
+priv fn zones_toml_finalize_hotkey(b: ZonesTomlHotkeyBuilder, mut store: ZonesStore, mut errors: Vec<str>) {
+    if b.bad {
+        return
+    }
+    if store.hotkeys.len() >= ZONES_MAX_STORE_HOTKEYS {
+        zones_store_error_push(mut errors, "too many hotkey records")
+        return
+    }
+    let key = match b.key {
+        .Some(v) => v,
+        .None => {
+            zones_store_error_push(mut errors, "hotkey record is missing key")
+            return
+        }
+    }
+    if !zones_text_bounded(b.layout_id, ZONES_MAX_ID_BYTES) || key > 9 {
+        zones_store_error_push(mut errors, "invalid hotkey record")
+        return
+    }
+    store.hotkeys.push(ZonesHotkey { layout_id: b.layout_id.clone(), key })
+}
+
+priv fn zones_toml_finalize_history(b: ZonesTomlHistoryBuilder, mut store: ZonesStore, mut errors: Vec<str>) {
+    if b.bad {
+        return
+    }
+    let kind = match zones_window_kind_from_str(b.window_kind) {
+        .Some(k) => k,
+        .None => {
+            zones_store_error_push(mut errors, "invalid window kind")
+            return
+        }
+    }
+    let monitor = ZonesMonitorIdentity {
+        model: b.monitor_model.clone(),
+        serial: b.monitor_serial.clone(),
+        device_id: b.monitor_device.clone(),
+        instance_id: b.monitor_instance.clone(),
+        number: b.monitor_number,
+    }
+    let zones: Vec<u64> = Vec.with_capacity<u64>(b.zones.len())
+    for z in b.zones {
+        zones.push(z)
+    }
+    let entry = ZonesAppZone {
+        app: b.app.clone(),
+        window_kind: kind,
+        monitor,
+        desktop: b.desktop.clone(),
+        layout_id: b.layout_id.clone(),
+        zones,
+    }
+    if !zones_app_zone_valid(entry) {
+        zones_store_error_push(mut errors, "invalid app_history record")
+        return
+    }
+    if store.app_history.entries.len() >= ZONES_MAX_APP_HISTORY {
+        zones_store_error_push(mut errors, "too many app_history records")
+        return
+    }
+    store.app_history.entries.push(entry)
+}
+
+/// Parses the layouts.toml text. Syntax/record errors are reported and bad
+/// records skipped; valid records are kept. Empty text is an empty store.
+priv fn zones_store_parse(text: str) -> ZonesStoreParse {
+    let store = zones_store_new()
+    let errors: Vec<str> = []
+    if text.len() > ZONES_MAX_FILE_BYTES {
+        zones_store_error_push(mut errors, "file too large")
+        return ZonesStoreParse { store, errors }
+    }
+    let nl_count: u64 = 0
+    let bi: u64 = 0
+    while bi < text.len() {
+        if text.byte(bi) == 10u8 {
+            nl_count += 1
+            if nl_count > ZONES_MAX_STORE_LINES {
+                zones_store_error_push(mut errors, "too many lines")
+                return ZonesStoreParse { store, errors }
+            }
+        }
+        bi += 1
+    }
+    let section = ZonesTomlSection.None
+    let version_seen = false
+    let layout_b = zones_toml_layout_builder_new()
+    let assignment_b = zones_toml_assignment_builder_new()
+    let hotkey_b = zones_toml_hotkey_builder_new()
+    let history_b = zones_toml_history_builder_new()
+    let lines = text.split("\n")
+    let line_no: u64 = 0
+    for raw_line in lines {
+        line_no += 1
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1u64].clone() } else { raw_line.clone() }
+        if line.len() > ZONES_MAX_LINE_BYTES {
+            zones_toml_error(mut errors, line_no, "line too long")
+        } else {
+            let stripped = zones_toml_strip_comment(line)
+            let trimmed = stripped.trim()
+            if trimmed.len() > 0 {
+                if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
+                    // Finalize the section being left.
+                    match section {
+                        .Layout => zones_toml_finalize_layout(layout_b, mut store, mut errors),
+                        .Assignment => zones_toml_finalize_assignment(assignment_b, mut store, mut errors),
+                        .Hotkey => zones_toml_finalize_hotkey(hotkey_b, mut store, mut errors),
+                        .AppHistory => zones_toml_finalize_history(history_b, mut store, mut errors),
+                        _ => (),
+                    }
+                    let name = trimmed[2u64..trimmed.len() - 2u64].trim()
+                    if name == "layouts" {
+                        layout_b = zones_toml_layout_builder_new()
+                        section = .Layout
+                    } else if name == "assignments" {
+                        assignment_b = zones_toml_assignment_builder_new()
+                        section = .Assignment
+                    } else if name == "hotkeys" {
+                        hotkey_b = zones_toml_hotkey_builder_new()
+                        section = .Hotkey
+                    } else if name == "app_history" {
+                        history_b = zones_toml_history_builder_new()
+                        section = .AppHistory
+                    } else {
+                        section = .None
+                        zones_toml_error(mut errors, line_no, "unknown table")
+                    }
+                } else if trimmed.starts_with("[") && trimmed.ends_with("]") {
+                    match section {
+                        .Layout => zones_toml_finalize_layout(layout_b, mut store, mut errors),
+                        .Assignment => zones_toml_finalize_assignment(assignment_b, mut store, mut errors),
+                        .Hotkey => zones_toml_finalize_hotkey(hotkey_b, mut store, mut errors),
+                        .AppHistory => zones_toml_finalize_history(history_b, mut store, mut errors),
+                        _ => (),
+                    }
+                    let name = trimmed[1u64..trimmed.len() - 1u64].trim()
+                    if name == "defaults" {
+                        section = .Defaults
+                    } else {
+                        section = .None
+                        zones_toml_error(mut errors, line_no, "unknown table")
+                    }
+                } else {
+                    match zones_toml_parse_kv(trimmed) {
+                        .None => zones_toml_error(mut errors, line_no, "invalid line"),
+                        .Some((key, value)) => {
+                            match section {
+                                .None => {
+                                    if key == "version" {
+                                        match value {
+                                            .Int { value: v } => if v == 1 {
+                                                version_seen = true
+                                            } else {
+                                                zones_toml_error(mut errors, line_no, "unsupported version")
+                                            },
+                                            _ => zones_toml_error(mut errors, line_no, "version must be an integer"),
+                                        }
+                                    } else {
+                                        zones_toml_error(mut errors, line_no, "unknown top-level key")
+                                    }
+                                }
+                                .Defaults => {
+                                    if key == "landscape" || key == "portrait" {
+                                        match value {
+                                            .Str { value: s } => if zones_text_bounded(s, ZONES_MAX_ID_BYTES) {
+                                                if key == "landscape" {
+                                                    store.defaults.landscape = .Some(s)
+                                                } else {
+                                                    store.defaults.portrait = .Some(s)
+                                                }
+                                            } else {
+                                                zones_toml_error(mut errors, line_no, "invalid default layout id")
+                                            },
+                                            _ => zones_toml_error(mut errors, line_no, "default layout must be a string"),
+                                        }
+                                    } else {
+                                        zones_toml_error(mut errors, line_no, "unknown defaults key")
+                                    }
+                                }
+                                .Layout => {
+                                    let before = errors.len()
+                                    zones_toml_apply_layout(mut layout_b, key, move value, mut errors, line_no)
+                                    if errors.len() != before {
+                                        layout_b.bad = true
+                                    }
+                                }
+                                .Assignment => {
+                                    let before = errors.len()
+                                    zones_toml_apply_assignment(mut assignment_b, key, move value, mut errors, line_no)
+                                    if errors.len() != before {
+                                        assignment_b.bad = true
+                                    }
+                                }
+                                .Hotkey => {
+                                    let before = errors.len()
+                                    zones_toml_apply_hotkey(mut hotkey_b, key, move value, mut errors, line_no)
+                                    if errors.len() != before {
+                                        hotkey_b.bad = true
+                                    }
+                                }
+                                .AppHistory => {
+                                    let before = errors.len()
+                                    zones_toml_apply_history(mut history_b, key, move value, mut errors, line_no)
+                                    if errors.len() != before {
+                                        history_b.bad = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match section {
+        .Layout => zones_toml_finalize_layout(layout_b, mut store, mut errors),
+        .Assignment => zones_toml_finalize_assignment(assignment_b, mut store, mut errors),
+        .Hotkey => zones_toml_finalize_hotkey(hotkey_b, mut store, mut errors),
+        .AppHistory => zones_toml_finalize_history(history_b, mut store, mut errors),
+        _ => (),
+    }
+    let _ = version_seen
+    match zones_store_validate(store) {
+        .Some(reason) => zones_store_error_push(mut errors, reason),
+        .None => (),
+    }
+    ZonesStoreParse { store, errors }
+}

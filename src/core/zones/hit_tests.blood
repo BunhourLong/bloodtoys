@@ -1,0 +1,217 @@
+namespace bloodtoys
+
+// Hit testing tests: single zone, near-edge multi-zone, overlap resolution.
+
+fn zh_rects_2x2() -> Vec<ZoneRect> {
+    let r: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 500, height: 500 },
+        ZoneRect { x: 500, y: 0, width: 500, height: 500 },
+        ZoneRect { x: 0, y: 500, width: 500, height: 500 },
+        ZoneRect { x: 500, y: 500, width: 500, height: 500 },
+    ]
+    r
+}
+
+fn zh_hit_count(rects: [ZoneRect], p: ZonePoint, radius: i64, algo: ZonesOverlapAlgorithm) -> u64 {
+    zones_hit_test(rects, p, radius, algo).count
+}
+
+fn zh_at(h: ZonesHit, rank: u64) -> u64 {
+    zones_hit_at(h, rank) ?? 999
+}
+
+test "zones hit test centre returns one zone" {
+    let rects = zh_rects_2x2()
+    let h = zones_hit_test(rects, ZonePoint { x: 100, y: 100 }, 20, .Smallest)
+    assert h.count == 1
+    assert zh_at(h, 0) == 0
+    let h2 = zones_hit_test(rects, ZonePoint { x: 800, y: 700 }, 20, .Smallest)
+    assert h2.count == 1
+    assert zh_at(h2, 0) == 3
+    // Just right of the shared edge belongs to the right zone only.
+    let h3 = zones_hit_test(rects, ZonePoint { x: 501, y: 100 }, 0, .Smallest)
+    assert h3.count == 1
+    assert zh_at(h3, 0) == 1
+    // Exactly on the shared edge both adjacent zones are captured even at radius 0.
+    let edge = zones_hit_test(rects, ZonePoint { x: 500, y: 100 }, 0, .Smallest)
+    assert edge.count == 2
+    assert zh_at(edge, 0) == 0
+    assert zh_at(edge, 1) == 1
+    // Empty rect list and default radius value.
+    let empty: Vec<ZoneRect> = []
+    assert zh_hit_count(empty, ZonePoint { x: 0, y: 0 }, 20, .Smallest) == 0
+    let layout = zl_grid_layout()
+    assert layout.sensitivity_radius == ZONES_DEFAULT_SENSITIVITY_RADIUS
+    assert ZONES_DEFAULT_SENSITIVITY_RADIUS == 20
+}
+
+test "zones hit test near an edge returns two or more zones" {
+    let rects = zh_rects_2x2()
+    // 10 px inside the left zone's right edge: both left and right captured.
+    let h = zones_hit_test(rects, ZonePoint { x: 490, y: 100 }, 20, .Smallest)
+    assert h.count == 2
+    assert zh_at(h, 0) == 0
+    assert zh_at(h, 1) == 1
+    // With radius 0 only the containing zone is returned.
+    let strict = zones_hit_test(rects, ZonePoint { x: 490, y: 100 }, 0, .Smallest)
+    assert strict.count == 1
+    assert zh_at(strict, 0) == 0
+    // Near the central corner all four zones are captured.
+    let corner = zones_hit_test(rects, ZonePoint { x: 495, y: 495 }, 20, .Smallest)
+    assert corner.count == 4
+    assert zh_at(corner, 0) == 0
+    assert zh_at(corner, 1) == 1
+    assert zh_at(corner, 2) == 2
+    assert zh_at(corner, 3) == 3
+    // A point outside a lone zone within the radius is not a hit.
+    let lone: Vec<ZoneRect> = [ZoneRect { x: 0, y: 0, width: 100, height: 100 }]
+    let outside = zones_hit_test(lone, ZonePoint { x: 105, y: 50 }, 20, .Smallest)
+    assert outside.count == 0
+    // Negative radius behaves like 0.
+    let neg = zones_hit_test(rects, ZonePoint { x: 490, y: 100 }, -50, .Smallest)
+    assert neg.count == 1
+    assert zh_at(neg, 0) == 0
+}
+
+test "zones hit test uses layout sensitivity radius" {
+    let rects = zh_rects_2x2()
+    let layout = zl_grid_layout()
+    layout.sensitivity_radius = 5
+    let h = zones_hit_test_layout(layout, rects, ZonePoint { x: 490, y: 100 }, .Smallest)
+    assert h.count == 1
+    assert zh_at(h, 0) == 0
+    layout.sensitivity_radius = 20
+    let h2 = zones_hit_test_layout(layout, rects, ZonePoint { x: 490, y: 100 }, .Smallest)
+    assert h2.count == 2
+}
+
+test "zones hit test overlapping canvas zones by smallest area" {
+    let rects: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 600, height: 600 },
+        ZoneRect { x: 200, y: 200, width: 300, height: 300 },
+    ]
+    let p = ZonePoint { x: 300, y: 300 }
+    let h = zones_hit_test(rects, p, 20, .Smallest)
+    assert h.count == 1
+    assert zh_at(h, 0) == 1
+    // Tie on area picks the lower index deterministically.
+    let equal: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 300, height: 300 },
+        ZoneRect { x: 100, y: 100, width: 300, height: 300 },
+    ]
+    let tie = zones_hit_test(equal, ZonePoint { x: 200, y: 200 }, 20, .Smallest)
+    assert tie.count == 1
+    assert zh_at(tie, 0) == 0
+}
+
+test "zones hit test overlapping canvas zones by nearest centre" {
+    let rects: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 400, height: 400 },
+        ZoneRect { x: 300, y: 0, width: 300, height: 400 },
+    ]
+    // Point near zone 1's centre (450, 200) picks zone 1 despite larger zone 0.
+    let h = zones_hit_test(rects, ZonePoint { x: 450, y: 200 }, 20, .NearestCentre)
+    assert h.count == 1
+    assert zh_at(h, 0) == 1
+    // Point near zone 0's centre (200, 200) picks zone 0.
+    let h0 = zones_hit_test(rects, ZonePoint { x: 200, y: 200 }, 20, .NearestCentre)
+    assert h0.count == 1
+    assert zh_at(h0, 0) == 0
+    // Concentric zones within the 75 px tolerance prefer the smaller area.
+    let concentric: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 500, height: 500 },
+        ZoneRect { x: 150, y: 150, width: 200, height: 200 },
+    ]
+    let hc = zones_hit_test(concentric, ZonePoint { x: 250, y: 250 }, 20, .NearestCentre)
+    assert hc.count == 1
+    assert zh_at(hc, 0) == 1
+}
+
+test "zones hit test overlapping canvas zones by cursor position" {
+    // Wider than tall overlap: split horizontally; x chooses the zone.
+    let wide: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 400, height: 100 },
+        ZoneRect { x: 200, y: 0, width: 400, height: 100 },
+    ]
+    let h1 = zones_hit_test(wide, ZonePoint { x: 250, y: 50 }, 20, .CursorPosition)
+    assert h1.count == 1
+    assert zh_at(h1, 0) == 0
+    let h2 = zones_hit_test(wide, ZonePoint { x: 380, y: 50 }, 20, .CursorPosition)
+    assert h2.count == 1
+    assert zh_at(h2, 0) == 1
+    // Taller than wide overlap: split vertically; y chooses the zone.
+    let tall: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 400, height: 600 },
+        ZoneRect { x: 200, y: 0, width: 400, height: 600 },
+    ]
+    let v1 = zones_hit_test(tall, ZonePoint { x: 300, y: 150 }, 20, .CursorPosition)
+    assert v1.count == 1
+    assert zh_at(v1, 0) == 0
+    let v2 = zones_hit_test(tall, ZonePoint { x: 300, y: 500 }, 20, .CursorPosition)
+    assert v2.count == 1
+    assert zh_at(v2, 0) == 1
+}
+
+test "zones hit test cursor position uses spatial order not zone index" {
+    // Zone index 0 is the right-hand zone; index 1 is the left-hand zone.
+    let rects: Vec<ZoneRect> = [
+        ZoneRect { x: 200, y: 0, width: 400, height: 100 },
+        ZoneRect { x: 0, y: 0, width: 400, height: 100 },
+    ]
+    let right = zones_hit_test(rects.view_of(), ZonePoint { x: 380, y: 50 }, 20, .CursorPosition)
+    assert right.count == 1
+    assert zh_at(right, 0) == 0
+    let left = zones_hit_test(rects.view_of(), ZonePoint { x: 250, y: 50 }, 20, .CursorPosition)
+    assert left.count == 1
+    assert zh_at(left, 0) == 1
+    // Normal left-to-right storage gives the same geometric answers with swapped indices.
+    let normal: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 400, height: 100 },
+        ZoneRect { x: 200, y: 0, width: 400, height: 100 },
+    ]
+    let n_right = zones_hit_test(normal.view_of(), ZonePoint { x: 380, y: 50 }, 20, .CursorPosition)
+    assert zh_at(n_right, 0) == 1
+    let n_left = zones_hit_test(normal.view_of(), ZonePoint { x: 250, y: 50 }, 20, .CursorPosition)
+    assert zh_at(n_left, 0) == 0
+}
+
+test "zones hit test handles 128 zones without allocation" {
+    let layout = zones_template_layout("grid128", "Grid 128", .PriorityGrid, 128)
+    assert layout.is_some()
+    let l = layout ?? zl_grid_layout()
+    let work = ZoneRect { x: 0, y: 0, width: 1920, height: 1080 }
+    let rects = zones_rects(l, work, 96, 16, 16)
+    assert rects.len() == 128
+    let _ = zh_budget_probe(rects.view_of())
+}
+
+test "zones hit test reports every captured zone up to 128" {
+    // 128 one-pixel columns: a point in zone 64 within 20 px captures zones 43..=84 (42 zones).
+    let rects: Vec<ZoneRect> = Vec.with_capacity<ZoneRect>(128)
+    let i: u64 = 0
+    while i < 128 {
+        rects.push(ZoneRect { x: i.to_i64(), y: 0, width: 1, height: 10 })
+        i += 1
+    }
+    let h = zones_hit_test(rects.view_of(), ZonePoint { x: 64, y: 5 }, 20, .Smallest)
+    assert h.count == 42
+    assert zh_at(h, 0) == 43
+    assert zh_at(h, 41) == 84
+    assert zones_hit_has(h, 64)
+    assert !zones_hit_has(h, 42)
+    assert !zones_hit_has(h, 85)
+    assert zones_hit_at(h, 42).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+fn zh_budget_probe(rects: [ZoneRect]) -> u64 {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < 50 {
+        let p = ZonePoint { x: 100 + (i.to_i64() * 31) % 1700, y: 100 + (i.to_i64() * 17) % 800 }
+        let h = zones_hit_test(rects, p, 20, .Smallest)
+        acc = acc.wrapping_add(h.count).wrapping_add(zh_at(h, 0))
+        i += 1
+    }
+    acc.black_box()
+}

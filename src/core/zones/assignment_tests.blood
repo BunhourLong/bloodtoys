@@ -1,0 +1,168 @@
+namespace bloodtoys
+
+// Assignment tests: monitor + desktop layout matching with monitor-id changes.
+
+fn za_identity(model: str, serial: str, device: str, instance: str, number: i64) -> ZonesMonitorIdentity {
+    ZonesMonitorIdentity {
+        model: model.clone(),
+        serial: serial.clone(),
+        device_id: device.clone(),
+        instance_id: instance.clone(),
+        number,
+    }
+}
+
+fn za_work(x: i64, y: i64, width: i64, height: i64) -> ZoneRect {
+    ZoneRect { x, y, width, height }
+}
+
+test "zones assignment exact identity wins and defaults apply otherwise" {
+    let list: Vec<ZonesAssignment> = []
+    let m = za_identity("DEL40A5", "SN123", "DISPLAY#DEL40A5", "5&abc", 1)
+    let work = za_work(0, 0, 1920, 1040)
+    assert zones_assignment_set(mut list, "layout-a", m, "desktop-1", .Some(work))
+    assert list.len() == 1
+    let defaults = zones_monitor_defaults_new()
+    assert zones_monitor_defaults_set(mut defaults, .Landscape, "default-land")
+    assert zones_monitor_defaults_set(mut defaults, .Portrait, "default-port")
+    let r = zones_assignment_resolve(list.view_of(), defaults, m, "desktop-1", work, .Landscape)
+    assert r.layout_id == .Some("layout-a")
+    assert r.quality == .Exact
+    assert r.assignment_index == .Some(0)
+    // Wrong desktop falls back to the orientation default.
+    let other_desktop = zones_assignment_resolve(list.view_of(), defaults, m, "desktop-2", work, .Landscape)
+    assert other_desktop.layout_id == .Some("default-land")
+    assert other_desktop.quality == .Default
+    assert other_desktop.assignment_index.is_none()
+    // Portrait orientation picks the portrait default.
+    let portrait = zones_assignment_resolve(list.view_of(), defaults, m, "desktop-2", za_work(0, 0, 1080, 1920), .Portrait)
+    assert portrait.layout_id == .Some("default-port")
+    assert portrait.quality == .Default
+}
+
+test "zones assignment falls back through model serial then size position" {
+    let list: Vec<ZonesAssignment> = []
+    let old = za_identity("DEL40A5", "SN123", "DISPLAY#DEL40A5", "5&old", 1)
+    let work = za_work(0, 0, 1920, 1040)
+    assert zones_assignment_set(mut list, "layout-exact", old, "desktop-1", .Some(work))
+    let defaults = zones_monitor_defaults_new()
+    assert zones_monitor_defaults_set(mut defaults, .Landscape, "default-land")
+    // Changed monitor id but same model + serial: ModelSerial match.
+    let renamed = za_identity("DEL40A5", "SN123", "DISPLAY#NEW", "5&new", 2)
+    let r = zones_assignment_resolve(list.view_of(), defaults, renamed, "desktop-1", za_work(0, 0, 2560, 1440), .Landscape)
+    assert r.layout_id == .Some("layout-exact")
+    assert r.quality == .ModelSerial
+    assert r.assignment_index == .Some(0)
+    // Both identity and model+serial changed, but size and position match.
+    let replaced = za_identity("OTHER", "SN999", "DISPLAY#OTHER", "9&zzz", 3)
+    let r2 = zones_assignment_resolve(list.view_of(), defaults, replaced, "desktop-1", work, .Landscape)
+    assert r2.layout_id == .Some("layout-exact")
+    assert r2.quality == .SizePosition
+    // Nothing matches (model+serial empty or different, geometry moved): default.
+    let r3 = zones_assignment_resolve(list.view_of(), defaults, replaced, "desktop-1", za_work(100, 100, 1920, 1040), .Landscape)
+    assert r3.layout_id == .Some("default-land")
+    assert r3.quality == .Default
+    assert r3.assignment_index.is_none()
+    // Empty model or empty serial never matches as ModelSerial.
+    let list2: Vec<ZonesAssignment> = []
+    assert zones_assignment_set(mut list2, "layout-b", za_identity("DEL40A5", "", "D", "I", 1), "desktop-1", .Some(za_work(0, 0, 100, 100)))
+    let no_serial = zones_assignment_resolve(list2.view_of(), defaults, za_identity("DEL40A5", "", "D2", "I2", 2), "desktop-1", za_work(0, 0, 100, 100), .Landscape)
+    // Same size and position matches (SizePosition), not ModelSerial.
+    assert no_serial.quality == .SizePosition
+}
+
+test "zones assignment ranks exact over model-serial over size-position" {
+    let list: Vec<ZonesAssignment> = []
+    let target = za_identity("M1", "S1", "DEV-A", "I1", 1)
+    let work = za_work(0, 0, 1000, 800)
+    // Low priority record matching size/position only, inserted first.
+    assert zones_assignment_set(mut list, "layout-size", za_identity("M2", "S2", "DEV-B", "I2", 2), "desktop-1", .Some(work))
+    // Model/serial match.
+    assert zones_assignment_set(mut list, "layout-model", za_identity("M1", "S1", "DEV-OLD", "I-OLD", 9), "desktop-1", .Some(za_work(0, 0, 500, 500)))
+    // Exact match inserted last: it must still win.
+    assert zones_assignment_set(mut list, "layout-exact", target, "desktop-1", .Some(za_work(10, 10, 700, 600)))
+    let defaults = zones_monitor_defaults_new()
+    let r = zones_assignment_resolve(list.view_of(), defaults, target, "desktop-1", work, .Landscape)
+    assert r.layout_id == .Some("layout-exact")
+    assert r.quality == .Exact
+    assert r.assignment_index == .Some(2)
+    // Without the exact record, model/serial wins over size/position.
+    assert zones_assignment_remove(mut list, target, "desktop-1")
+    let r2 = zones_assignment_resolve(list.view_of(), defaults, target, "desktop-1", work, .Landscape)
+    assert r2.layout_id == .Some("layout-model")
+    assert r2.quality == .ModelSerial
+    // Without model/serial record, size/position wins.
+    let model_only = za_identity("M1", "S1", "DEV-OLD", "I-OLD", 9)
+    assert zones_assignment_remove(mut list, model_only, "desktop-1")
+    let r3 = zones_assignment_resolve(list.view_of(), defaults, target, "desktop-1", work, .Landscape)
+    assert r3.layout_id == .Some("layout-size")
+    assert r3.quality == .SizePosition
+    assert r3.assignment_index == .Some(0)
+}
+
+test "zones assignment never deletes layouts for missing monitors" {
+    let list: Vec<ZonesAssignment> = []
+    let m1 = za_identity("M1", "S1", "D1", "I1", 1)
+    let m2 = za_identity("M2", "S2", "D2", "I2", 2)
+    assert zones_assignment_set(mut list, "layout-1", m1, "desktop-1", .Some(za_work(0, 0, 1920, 1040)))
+    assert zones_assignment_set(mut list, "layout-2", m2, "desktop-1", .Some(za_work(1920, 0, 1920, 1040)))
+    // Only monitor 1 is connected: monitor 2's assignment is reported missing, not removed.
+    let present: Vec<ZonesMonitorIdentity> = [m1.clone()]
+    let missing = zones_assignment_missing(list.view_of(), present.view_of())
+    assert missing.len() == 1
+    assert missing[0] == 1
+    assert list.len() == 2
+    // Reconnecting monitor 2 resolves its layout again with exact identity.
+    let defaults = zones_monitor_defaults_new()
+    let r = zones_assignment_resolve(list.view_of(), defaults, m2, "desktop-1", za_work(1920, 0, 1920, 1040), .Landscape)
+    assert r.layout_id == .Some("layout-2")
+    assert r.quality == .Exact
+    // All present means no missing entries.
+    let all_present: Vec<ZonesMonitorIdentity> = [m1, m2]
+    assert zones_assignment_missing(list.view_of(), all_present.view_of()).len() == 0
+}
+
+test "zones assignment upsert and explicit remove" {
+    let list: Vec<ZonesAssignment> = []
+    let m = za_identity("M", "S", "D", "I", 0)
+    assert zones_assignment_set(mut list, "layout-a", m, "desktop-1", .Some(za_work(0, 0, 800, 600)))
+    assert zones_assignment_set(mut list, "layout-b", m, "desktop-1", .Some(za_work(0, 0, 1024, 768)))
+    assert list.len() == 1
+    assert list[0].layout_id == "layout-b"
+    // A different desktop is a separate assignment for the same monitor.
+    assert zones_assignment_set(mut list, "layout-c", m, "desktop-2", .Some(za_work(0, 0, 800, 600)))
+    assert list.len() == 2
+    // Remove only the requested desktop.
+    assert zones_assignment_remove(mut list, m, "desktop-2")
+    assert list.len() == 1
+    assert list[0].layout_id == "layout-b"
+    assert !zones_assignment_remove(mut list, m, "desktop-2")
+    // Remove the last record explicitly.
+    assert zones_assignment_remove(mut list, m, "desktop-1")
+    assert list.len() == 0
+}
+
+test "zones assignment validates inputs and handles no work area" {
+    let list: Vec<ZonesAssignment> = []
+    let m = za_identity("M", "S", "D", "I", 0)
+    assert !zones_assignment_set(mut list, "", m, "desktop-1", .None)
+    assert !zones_assignment_set(mut list, "layout-a", m, "", .None)
+    assert !zones_assignment_set(mut list, "layout-a", za_identity("M", "S", "", "I", 0), "desktop-1", .None)
+    assert !zones_assignment_set(mut list, "layout-a", za_identity("M", "S", "D", "I", -1), "desktop-1", .None)
+    assert !zones_assignment_set(mut list, "layout-a", m, "desktop-1", .Some(za_work(std.i64.MAX, 0, 100, 100)))
+    assert !zones_assignment_set(mut list, "layout-a", m, "desktop-1", .Some(za_work(0, 0, ZONES_MAX_WORK_DIM + 1, 100)))
+    assert list.len() == 0
+    // Imported assignments can have no geometry and still match by iteration/identity,
+    // but never by size/position.
+    assert zones_assignment_set(mut list, "layout-a", m, "desktop-1", .None)
+    let defaults = zones_monitor_defaults_new()
+    assert zones_monitor_defaults_set(mut defaults, .Landscape, "default-land")
+    let renamed = za_identity("X", "Y", "D2", "I2", 2)
+    let r = zones_assignment_resolve(list.view_of(), defaults, renamed, "desktop-1", za_work(0, 0, 800, 600), .Landscape)
+    assert r.layout_id == .Some("default-land")
+    assert r.quality == .Default
+    // Same exact identity still resolves even without stored geometry.
+    let r_exact = zones_assignment_resolve(list.view_of(), defaults, m, "desktop-1", za_work(0, 0, 800, 600), .Landscape)
+    assert r_exact.layout_id == .Some("layout-a")
+    assert r_exact.quality == .Exact
+}

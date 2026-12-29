@@ -1,0 +1,526 @@
+namespace bloodtoys
+
+// Zone moves: next/previous/by-index, spatial left/right/up/down with wrap,
+// extend over neighbours, and crossing to a neighbouring monitor. Every answer
+// is deterministic: score ties break on geometry then index (and monitor id
+// for monitors), never on iteration order of equal-scoring candidates.
+
+@derive(Copy, Eq, Show)
+priv enum ZonesMoveDir {
+    Left
+    Right
+    Up
+    Down
+}
+
+@derive(Copy, Eq, Show)
+priv struct ZonesTarget {
+    pub monitor: u64
+    pub zone: u64
+}
+
+@derive(Eq, Show)
+priv struct ZonesMonitorLayout {
+    pub monitor_id: str
+    pub work_area: ZoneRect
+    pub rects: Vec<ZoneRect>
+}
+
+priv fn zones_dir_horizontal(dir: ZonesMoveDir) -> bool {
+    dir is .Left || dir is .Right
+}
+
+/// True when `cand`'s centre lies strictly in the requested direction from `src`.
+priv fn zones_center_forward(src: ZoneRect, cand: ZoneRect, dir: ZonesMoveDir) -> bool {
+    match dir {
+        .Right => zone_rect_center_x(cand) > zone_rect_center_x(src),
+        .Left => zone_rect_center_x(cand) < zone_rect_center_x(src),
+        .Down => zone_rect_center_y(cand) > zone_rect_center_y(src),
+        .Up => zone_rect_center_y(cand) < zone_rect_center_y(src),
+    }
+}
+
+priv fn zones_orth_overlap(a: ZoneRect, b: ZoneRect, dir: ZonesMoveDir) -> bool {
+    if zones_dir_horizontal(dir) {
+        std.num.min(zone_rect_bottom(a), zone_rect_bottom(b)) > std.num.max(a.y, b.y)
+    } else {
+        std.num.min(zone_rect_right(a), zone_rect_right(b)) > std.num.max(a.x, b.x)
+    }
+}
+
+priv fn zones_edge_distance(src: ZoneRect, cand: ZoneRect, dir: ZonesMoveDir) -> i64 {
+    match dir {
+        .Right => std.num.max(0, cand.x - zone_rect_right(src)),
+        .Left => std.num.max(0, src.x - zone_rect_right(cand)),
+        .Down => std.num.max(0, cand.y - zone_rect_bottom(src)),
+        .Up => std.num.max(0, src.y - zone_rect_bottom(cand)),
+    }
+}
+
+priv fn zones_orth_center_diff(a: ZoneRect, b: ZoneRect, dir: ZonesMoveDir) -> i64 {
+    if zones_dir_horizontal(dir) {
+        let d = zone_rect_center_y(a) - zone_rect_center_y(b)
+        if d < 0 { -d } else { d }
+    } else {
+        let d = zone_rect_center_x(a) - zone_rect_center_x(b)
+        if d < 0 { -d } else { d }
+    }
+}
+
+priv fn zones_extreme_primary(r: ZoneRect, dir: ZonesMoveDir) -> i64 {
+    match dir {
+        .Right | .Left => zone_rect_center_x(r),
+        .Up | .Down => zone_rect_center_y(r),
+    }
+}
+
+/// Deterministic candidate ordering: primary score, orthogonal centre offset,
+/// rect coordinates, then index.
+priv fn zones_cand_better(
+    cand: ZoneRect,
+    cand_idx: u64,
+    cand_primary: i64,
+    cand_orth: i64,
+    best: ZoneRect,
+    best_idx: u64,
+    best_primary: i64,
+    best_orth: i64,
+    lower_primary: bool,
+) -> bool {
+    if cand_primary != best_primary {
+        if lower_primary {
+            return cand_primary < best_primary
+        }
+        return cand_primary > best_primary
+    }
+    if cand_orth != best_orth {
+        return cand_orth < best_orth
+    }
+    if cand.x != best.x {
+        return cand.x < best.x
+    }
+    if cand.y != best.y {
+        return cand.y < best.y
+    }
+    if cand.width != best.width {
+        return cand.width < best.width
+    }
+    if cand.height != best.height {
+        return cand.height < best.height
+    }
+    cand_idx < best_idx
+}
+
+priv fn zones_move_next(index: u64, count: u64, wrap: bool) -> Option<u64> {
+    if count == 0 || index >= count {
+        return .None
+    }
+    if count == 1 {
+        return .Some(0)
+    }
+    if index + 1 < count {
+        .Some(index + 1)
+    } else if wrap {
+        .Some(0)
+    } else {
+        .None
+    }
+}
+
+priv fn zones_move_previous(index: u64, count: u64, wrap: bool) -> Option<u64> {
+    if count == 0 || index >= count {
+        return .None
+    }
+    if count == 1 {
+        return .Some(0)
+    }
+    if index > 0 {
+        .Some(index - 1)
+    } else if wrap {
+        .Some(count - 1)
+    } else {
+        .None
+    }
+}
+
+priv fn zones_move_by_index(index: u64, count: u64) -> Option<u64> {
+    if index < count { .Some(index) } else { .None }
+}
+
+/// Spatial move within one layout. Prefers zones in the requested direction
+/// that overlap orthogonally; ties break deterministically. With `wrap`, an edge
+/// zone wraps to the opposite extreme (the nearest orthogonal row/column).
+priv fn zones_move_spatial(rects: [ZoneRect], from: u64, dir: ZonesMoveDir, wrap: bool) -> Option<u64> {
+    if from >= rects.len() {
+        return .None
+    }
+    let src = rects[from]
+    let has = false
+    let best_idx: u64 = 0
+    let best_rect = ZoneRect { x: 0, y: 0, width: 0, height: 0 }
+    let best_primary: i64 = 0
+    let best_orth: i64 = 0
+    let i: u64 = 0
+    while i < rects.len() {
+        if i != from && !zone_rect_is_empty(rects[i]) {
+            let cand = rects[i]
+            if zones_center_forward(src, cand, dir) && zones_orth_overlap(src, cand, dir) {
+                let primary = zones_edge_distance(src, cand, dir)
+                let orth = zones_orth_center_diff(src, cand, dir)
+                if !has || zones_cand_better(cand, i, primary, orth, best_rect, best_idx, best_primary, best_orth, true) {
+                    best_idx = i
+                    best_rect = cand
+                    best_primary = primary
+                    best_orth = orth
+                    has = true
+                }
+            }
+        }
+        i += 1
+    }
+    if has {
+        return .Some(best_idx)
+    }
+    if !wrap {
+        return .None
+    }
+    // Wrap: prefer candidates sharing the orthogonal band; if none, any zone.
+    let any_orth = false
+    let k: u64 = 0
+    while k < rects.len() {
+        if k != from && !zone_rect_is_empty(rects[k]) && zones_orth_overlap(src, rects[k], dir) {
+            any_orth = true
+            break
+        }
+        k += 1
+    }
+    let found = false
+    let w_idx: u64 = 0
+    let w_rect = ZoneRect { x: 0, y: 0, width: 0, height: 0 }
+    let w_primary: i64 = 0
+    let w_orth: i64 = 0
+    let j: u64 = 0
+    while j < rects.len() {
+        if j != from && !zone_rect_is_empty(rects[j]) {
+            let cand = rects[j]
+            if !any_orth || zones_orth_overlap(src, cand, dir) {
+                let primary = zones_extreme_primary(cand, dir)
+                let orth = zones_orth_center_diff(src, cand, dir)
+                // Right/Down wrap go to the minimum coordinate; Left/Up to the maximum.
+                let lower = dir is .Right || dir is .Down
+                if !found || zones_cand_better(cand, j, primary, orth, w_rect, w_idx, w_primary, w_orth, lower) {
+                    w_idx = j
+                    w_rect = cand
+                    w_primary = primary
+                    w_orth = orth
+                    found = true
+                }
+            }
+        }
+        j += 1
+    }
+    if found { .Some(w_idx) } else { .None }
+}
+
+/// Extends a selection over the neighbouring zones in `dir`. Adds every
+/// unselected zone that borders the selection's union box on that side at the
+/// closest distance (so a multi-zone selection extends its whole edge).
+priv fn zones_extend(rects: [ZoneRect], selection: [u64], dir: ZonesMoveDir) -> Vec<u64> {
+    let valid: Vec<u64> = Vec.with_capacity<u64>(selection.len())
+    for idx in selection {
+        if idx < rects.len() && !zone_rect_is_empty(rects[idx]) {
+            valid.push(idx)
+        }
+    }
+    if valid.len() == 0 {
+        let none: Vec<u64> = []
+        return none
+    }
+    valid.sort_u64()
+    // Dedup after sorting.
+    let unique: Vec<u64> = Vec.with_capacity<u64>(valid.len())
+    for idx in valid {
+        if unique.len() == 0 || idx != unique[unique.len() - 1] {
+            unique.push(idx)
+        }
+    }
+    let union = rects[unique[0]]
+    let i: u64 = 1
+    while i < unique.len() {
+        union = zone_rect_union(union, rects[unique[i]])
+        i += 1
+    }
+    let best_dist: i64 = 0
+    let has = false
+    let j: u64 = 0
+    while j < rects.len() {
+        if !rects_contains_index(unique.view_of(), j) && !zone_rect_is_empty(rects[j]) {
+            let cand = rects[j]
+            if zones_center_forward(union, cand, dir) && zones_orth_overlap(union, cand, dir) {
+                let dist = zones_edge_distance(union, cand, dir)
+                if !has || dist < best_dist {
+                    best_dist = dist
+                    has = true
+                }
+            }
+        }
+        j += 1
+    }
+    if !has {
+        return unique
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(unique.len() * 2)
+    for idx in unique {
+        out.push(idx)
+    }
+    let k: u64 = 0
+    while k < rects.len() {
+        if !rects_contains_index(unique.view_of(), k) && !zone_rect_is_empty(rects[k]) {
+            let cand = rects[k]
+            if zones_center_forward(union, cand, dir) && zones_orth_overlap(union, cand, dir) && zones_edge_distance(union, cand, dir) == best_dist {
+                out.push(k)
+            }
+        }
+        k += 1
+    }
+    out.sort_u64()
+    out
+}
+
+priv fn rects_contains_index(indices: [u64], idx: u64) -> bool {
+    for x in indices {
+        if x == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn zones_map_axis(pos: i64, src_origin: i64, src_span: i64, dst_origin: i64, dst_span: i64) -> i64 {
+    if src_span <= 0 || dst_span <= 0 {
+        return dst_origin + dst_span / 2
+    }
+    let rel = std.num.clamp(pos - src_origin, 0, src_span)
+    dst_origin + (rel * dst_span) / src_span
+}
+
+priv fn zones_point_rect_distance_sq(p: ZonePoint, r: ZoneRect) -> i64 {
+    let dx = if p.x < r.x {
+        r.x - p.x
+    } else if p.x >= zone_rect_right(r) {
+        p.x - zone_rect_right(r) + 1
+    } else {
+        0
+    }
+    let dy = if p.y < r.y {
+        r.y - p.y
+    } else if p.y >= zone_rect_bottom(r) {
+        p.y - zone_rect_bottom(r) + 1
+    } else {
+        0
+    }
+    dx * dx + dy * dy
+}
+
+/// Cross-monitor selection: first move spatially inside the current monitor; at
+/// an edge, cross to the adjacent monitor in that direction (or wrap to the
+/// opposite side when `wrap` is set). The destination zone is the one nearest
+/// the entering edge at the source zone's relative orthogonal position. With a
+/// single monitor, `wrap` wraps within that monitor's layout.
+priv fn zones_move_monitors(
+    monitors: [ZonesMonitorLayout],
+    from_monitor: u64,
+    from_zone: u64,
+    dir: ZonesMoveDir,
+    wrap: bool,
+) -> Option<ZonesTarget> {
+    if from_monitor >= monitors.len() {
+        return .None
+    }
+    let src = monitors[from_monitor]
+    if from_zone >= src.rects.len() {
+        return .None
+    }
+    if monitors.len() == 1 {
+        match zones_move_spatial(src.rects.view_of(), from_zone, dir, wrap) {
+            .Some(z) => return .Some(ZonesTarget { monitor: from_monitor, zone: z }),
+            .None => return .None,
+        }
+    }
+    match zones_move_spatial(src.rects.view_of(), from_zone, dir, false) {
+        .Some(z) => return .Some(ZonesTarget { monitor: from_monitor, zone: z }),
+        .None => (),
+    }
+    // Find the adjacent monitor with zones to receive the window.
+    let has = false
+    let best_m: u64 = 0
+    let best_primary: i64 = 0
+    let best_orth: i64 = 0
+    let best_work = ZoneRect { x: 0, y: 0, width: 0, height: 0 }
+    let best_id: str = ""
+    let m: u64 = 0
+    while m < monitors.len() {
+        if m != from_monitor && monitors[m].rects.len() > 0 {
+            let work = monitors[m].work_area
+            if zones_center_forward(src.work_area, work, dir) && zones_orth_overlap(src.work_area, work, dir) {
+                let primary = zones_edge_distance(src.work_area, work, dir)
+                let orth = zones_orth_center_diff(src.work_area, work, dir)
+                let better = if !has {
+                    true
+                } else if primary != best_primary {
+                    primary < best_primary
+                } else if orth != best_orth {
+                    orth < best_orth
+                } else if work.x != best_work.x {
+                    work.x < best_work.x
+                } else if work.y != best_work.y {
+                    work.y < best_work.y
+                } else if work.width != best_work.width {
+                    work.width < best_work.width
+                } else if work.height != best_work.height {
+                    work.height < best_work.height
+                } else {
+                    match std.text.cmp(monitors[m].monitor_id, best_id) {
+                        .Less => true,
+                        .Equal => m < best_m,
+                        _ => false,
+                    }
+                }
+                if better {
+                    best_m = m
+                    best_work = work
+                    best_id = monitors[m].monitor_id.clone()
+                    best_primary = primary
+                    best_orth = orth
+                    has = true
+                }
+            }
+        }
+        m += 1
+    }
+    if !has {
+        if !wrap {
+            return .None
+        }
+        let any_orth = false
+        let k: u64 = 0
+        while k < monitors.len() {
+            if k != from_monitor && monitors[k].rects.len() > 0 && zones_orth_overlap(src.work_area, monitors[k].work_area, dir) {
+                any_orth = true
+                break
+            }
+            k += 1
+        }
+        let found = false
+        let w_m: u64 = 0
+        let w_primary: i64 = 0
+        let w_orth: i64 = 0
+        let w_work = ZoneRect { x: 0, y: 0, width: 0, height: 0 }
+        let w_id: str = ""
+        let n: u64 = 0
+        while n < monitors.len() {
+            if n != from_monitor && monitors[n].rects.len() > 0 {
+                let work = monitors[n].work_area
+                if !any_orth || zones_orth_overlap(src.work_area, work, dir) {
+                    let primary = zones_extreme_primary(work, dir)
+                    let orth = zones_orth_center_diff(src.work_area, work, dir)
+                    let lower = dir is .Right || dir is .Down
+                    let better = if !found {
+                        true
+                    } else if primary != w_primary {
+                        if lower { primary < w_primary } else { primary > w_primary }
+                    } else if orth != w_orth {
+                        orth < w_orth
+                    } else if work.x != w_work.x {
+                        work.x < w_work.x
+                    } else if work.y != w_work.y {
+                        work.y < w_work.y
+                    } else if work.width != w_work.width {
+                        work.width < w_work.width
+                    } else if work.height != w_work.height {
+                        work.height < w_work.height
+                    } else {
+                        match std.text.cmp(monitors[n].monitor_id, w_id) {
+                            .Less => true,
+                            .Equal => n < w_m,
+                            _ => false,
+                        }
+                    }
+                    if better {
+                        w_m = n
+                        w_work = work
+                        w_id = monitors[n].monitor_id.clone()
+                        w_primary = primary
+                        w_orth = orth
+                        found = true
+                    }
+                }
+            }
+            n += 1
+        }
+        if !found {
+            return .None
+        }
+        best_m = w_m
+    }
+    // Map the source zone's centre into the destination monitor and pick the
+    // zone nearest the entering edge at that relative position.
+    let dest = monitors[best_m]
+    let src_rect = src.rects[from_zone]
+    let dest_work = dest.work_area
+    let entry_point = match dir {
+        .Right => ZonePoint {
+            x: dest_work.x,
+            y: zones_map_axis(zone_rect_center_y(src_rect), src.work_area.y, src.work_area.height, dest_work.y, dest_work.height),
+        },
+        .Left => ZonePoint {
+            x: zone_rect_right(dest_work) - 1,
+            y: zones_map_axis(zone_rect_center_y(src_rect), src.work_area.y, src.work_area.height, dest_work.y, dest_work.height),
+        },
+        .Down => ZonePoint {
+            x: zones_map_axis(zone_rect_center_x(src_rect), src.work_area.x, src.work_area.width, dest_work.x, dest_work.width),
+            y: dest_work.y,
+        },
+        .Up => ZonePoint {
+            x: zones_map_axis(zone_rect_center_x(src_rect), src.work_area.x, src.work_area.width, dest_work.x, dest_work.width),
+            y: zone_rect_bottom(dest_work) - 1,
+        },
+    }
+    let z_found = false
+    let z_best: u64 = 0
+    let z_best_rect = ZoneRect { x: 0, y: 0, width: 0, height: 0 }
+    let z_best_dist: i64 = 0
+    let z: u64 = 0
+    while z < dest.rects.len() {
+        if !zone_rect_is_empty(dest.rects[z]) {
+            let r = dest.rects[z]
+            let dist = zones_point_rect_distance_sq(entry_point, r)
+            let better = if !z_found {
+                true
+            } else if dist != z_best_dist {
+                dist < z_best_dist
+            } else if r.x != z_best_rect.x {
+                r.x < z_best_rect.x
+            } else if r.y != z_best_rect.y {
+                r.y < z_best_rect.y
+            } else if r.width != z_best_rect.width {
+                r.width < z_best_rect.width
+            } else if r.height != z_best_rect.height {
+                r.height < z_best_rect.height
+            } else {
+                z < z_best
+            }
+            if better {
+                z_best = z
+                z_best_rect = r
+                z_best_dist = dist
+                z_found = true
+            }
+        }
+        z += 1
+    }
+    if !z_found {
+        return .None
+    }
+    .Some(ZonesTarget { monitor: best_m, zone: z_best })
+}

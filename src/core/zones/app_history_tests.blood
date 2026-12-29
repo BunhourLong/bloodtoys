@@ -1,0 +1,152 @@
+namespace bloodtoys
+
+// App zone history tests: bounded 1000-entry recency table.
+
+fn zah_id(n: u64) -> str {
+    let s = std.text.with_capacity(16)
+    s.push("app-")
+    std.text.push_u64(mut s, n)
+    s
+}
+
+fn zah_monitor() -> ZonesMonitorIdentity {
+    ZonesMonitorIdentity {
+        model: "MODEL",
+        serial: "SER",
+        device_id: "DEV",
+        instance_id: "INST",
+        number: 1,
+    }
+}
+
+fn zah_lookup_is(
+    h: ZonesAppHistory,
+    app: str,
+    kind: ZonesWindowKind,
+    m: ZonesMonitorIdentity,
+    desktop: str,
+    layout: str,
+    want: [u64],
+) -> bool {
+    match zones_app_history_lookup(h, app, kind, m, desktop, layout) {
+        .Some(zones) => {
+            if zones.len() != want.len() {
+                return false
+            }
+            let i: u64 = 0
+            while i < want.len() {
+                if zones[i] != want[i] {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+test "zones app history records and looks up last zone per key" {
+    let h = zones_app_history_new()
+    assert zones_app_history_len(h) == 0
+    let m = zah_monitor()
+    assert zones_app_history_record(mut h, "C:/Apps/a.exe", .Normal, m, "desk-1", "layout-a", [2u64])
+    assert zones_app_history_len(h) == 1
+    match zones_app_history_lookup(h, "C:/Apps/a.exe", .Normal, m, "desk-1", "layout-a") {
+        .Some(zones) => {
+            assert zones.len() == 1
+            assert zones[0] == 2
+        }
+        .None => assert false,
+    }
+    // Updating the same key replaces the zones and does not grow the table.
+    assert zones_app_history_record(mut h, "C:/Apps/a.exe", .Normal, m, "desk-1", "layout-a", [0u64, 1u64])
+    assert zones_app_history_len(h) == 1
+    match zones_app_history_lookup(h, "C:/Apps/a.exe", .Normal, m, "desk-1", "layout-a") {
+        .Some(zones) => {
+            assert zones.len() == 2
+            assert zones[0] == 0
+            assert zones[1] == 1
+        }
+        .None => assert false,
+    }
+    // Zones are canonicalized: sorted and deduplicated.
+    assert zones_app_history_record(mut h, "C:/Apps/a.exe", .Normal, m, "desk-1", "layout-a", [4u64, 2u64, 4u64])
+    match zones_app_history_lookup(h, "C:/Apps/a.exe", .Normal, m, "desk-1", "layout-a") {
+        .Some(zones) => {
+            assert zones.len() == 2
+            assert zones[0] == 2
+            assert zones[1] == 4
+        }
+        .None => assert false,
+    }
+    // Different window kind, monitor, desktop or layout are separate keys.
+    assert zones_app_history_record(mut h, "C:/Apps/a.exe", .Dialog, m, "desk-1", "layout-a", [3u64])
+    assert zones_app_history_record(mut h, "C:/Apps/a.exe", .Normal, m, "desk-2", "layout-a", [1u64])
+    assert zones_app_history_record(mut h, "C:/Apps/a.exe", .Normal, m, "desk-1", "layout-b", [0u64])
+    let other = ZonesMonitorIdentity { model: "OTHER", serial: "SER", device_id: "DEV2", instance_id: "INST2", number: 2 }
+    assert zones_app_history_record(mut h, "C:/Apps/a.exe", .Normal, other, "desk-1", "layout-a", [5u64])
+    // Different app path.
+    assert zones_app_history_record(mut h, "C:/Apps/b.exe", .Normal, m, "desk-1", "layout-a", [7u64])
+    assert zones_app_history_len(h) == 6
+    assert zah_lookup_is(h, "C:/Apps/a.exe", .Dialog, m, "desk-1", "layout-a", [3u64])
+    assert zah_lookup_is(h, "C:/Apps/a.exe", .Normal, other, "desk-1", "layout-a", [5u64])
+    assert zah_lookup_is(h, "C:/Apps/b.exe", .Normal, m, "desk-1", "layout-a", [7u64])
+    assert zones_app_history_lookup(h, "C:/Apps/a.exe", .Popup, m, "desk-1", "layout-a").is_none()
+}
+
+test "zones app history rejects invalid records without changing state" {
+    let h = zones_app_history_new()
+    let m = zah_monitor()
+    assert !zones_app_history_record(mut h, "", .Normal, m, "desk-1", "layout-a", [0u64])
+    assert !zones_app_history_record(mut h, "app", .Normal, m, "", "layout-a", [0u64])
+    assert !zones_app_history_record(mut h, "app", .Normal, m, "desk-1", "", [0u64])
+    let empty_zones: Vec<u64> = []
+    assert !zones_app_history_record(mut h, "app", .Normal, m, "desk-1", "layout-a", empty_zones.view_of())
+    assert !zones_app_history_record(mut h, "app", .Normal, m, "desk-1", "layout-a", [128u64])
+    let bad_monitor = ZonesMonitorIdentity { model: "M", serial: "", device_id: "", instance_id: "", number: 0 }
+    assert !zones_app_history_record(mut h, "app", .Normal, bad_monitor, "desk-1", "layout-a", [0u64])
+    let long_app = std.text.repeat("x", ZONES_MAX_APP_BYTES + 1)
+    assert !zones_app_history_record(mut h, long_app, .Normal, m, "desk-1", "layout-a", [0u64])
+    assert zones_app_history_len(h) == 0
+}
+
+test "zones app history is bounded to 1000 and evicts oldest first" {
+    let h = zones_app_history_new()
+    let m = zah_monitor()
+    let i: u64 = 0
+    while i < 1_000 {
+        assert zones_app_history_record(mut h, zah_id(i), .Normal, m, "desk-1", "layout-a", [i % 4])
+        i += 1
+    }
+    assert zones_app_history_len(h) == 1_000
+    // Update entry 0 so it becomes newest; entry 1 is now the oldest.
+    assert zones_app_history_record(mut h, zah_id(0), .Normal, m, "desk-1", "layout-a", [3u64])
+    assert zones_app_history_len(h) == 1_000
+    // Adding entry 1000 evicts the oldest (entry 1), not the refreshed entry 0.
+    assert zones_app_history_record(mut h, zah_id(1_000), .Normal, m, "desk-1", "layout-a", [0u64])
+    assert zones_app_history_len(h) == 1_000
+    assert zones_app_history_lookup(h, zah_id(1), .Normal, m, "desk-1", "layout-a").is_none()
+    assert zah_lookup_is(h, zah_id(0), .Normal, m, "desk-1", "layout-a", [3u64])
+    assert zah_lookup_is(h, zah_id(1_000), .Normal, m, "desk-1", "layout-a", [0u64])
+    // Entry 2 is now the oldest; adding another evicts it.
+    assert zones_app_history_record(mut h, zah_id(1_001), .Normal, m, "desk-1", "layout-a", [1u64])
+    assert zones_app_history_len(h) == 1_000
+    assert zones_app_history_lookup(h, zah_id(2), .Normal, m, "desk-1", "layout-a").is_none()
+    assert zah_lookup_is(h, zah_id(1_001), .Normal, m, "desk-1", "layout-a", [1u64])
+    assert zones_app_history_len(h) == 1_000
+}
+
+test "zones window kind strings round-trip" {
+    let kinds: Vec<ZonesWindowKind> = [.Normal, .Dialog, .Popup, .Tool, .Other]
+    for k in kinds {
+        let s = zones_window_kind_str(k)
+        assert zones_window_kind_from_str(s) == .Some(k)
+    }
+    assert zones_window_kind_from_str("bogus").is_none()
+    assert zones_window_kind_str(.Normal) == "normal"
+    assert zones_window_kind_str(.Dialog) == "dialog"
+    assert zones_window_kind_str(.Popup) == "popup"
+    assert zones_window_kind_str(.Tool) == "tool"
+    assert zones_window_kind_str(.Other) == "other"
+}

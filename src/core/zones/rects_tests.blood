@@ -1,0 +1,245 @@
+namespace bloodtoys
+
+// Zone rectangle tests: work area, DPI scaling, outer/inner gaps and clamping.
+
+fn zr_assert_inside(rects: [ZoneRect], work: ZoneRect) {
+    for r in rects {
+        assert r.width >= 0
+        assert r.height >= 0
+        assert r.x >= work.x
+        assert r.y >= work.y
+        assert zone_rect_right(r) <= zone_rect_right(work)
+        assert zone_rect_bottom(r) <= zone_rect_bottom(work)
+    }
+}
+
+fn zr_assert_no_overlap(rects: [ZoneRect]) {
+    let i: u64 = 0
+    while i < rects.len() {
+        let j: u64 = i + 1
+        while j < rects.len() {
+            assert !zone_rect_intersects(rects[i], rects[j])
+            j += 1
+        }
+        i += 1
+    }
+}
+
+test "zones rects grid applies outer and inner gaps separately" {
+    let layout = zl_grid([5_000, 5_000], [5_000, 5_000], [[0, 1], [2, 3]])
+    let work = ZoneRect { x: 100, y: 50, width: 1_000, height: 600 }
+    let rects = zones_rects(layout, work, 96, 10, 20)
+    assert rects.len() == 4
+    zr_assert_inside(rects, work)
+    zr_assert_no_overlap(rects)
+    // Base area is work inset by 10 on every side: (110,60,980,580).
+    // Top-left zone: right/bottom shrink by half the 20 px inner gap (10).
+    assert rects[0].x == 110
+    assert rects[0].y == 60
+    assert rects[0].width == 480
+    assert rects[0].height == 280
+    // Gaps between neighbours are exactly the inner gap.
+    assert rects[1].x - zone_rect_right(rects[0]) == 20
+    assert rects[2].y - zone_rect_bottom(rects[0]) == 20
+    assert rects[3].x - zone_rect_right(rects[2]) == 20
+    // Outer margins are exactly the outer gap.
+    assert rects[0].x - work.x == 10
+    assert rects[0].y - work.y == 10
+    assert zone_rect_right(work) - zone_rect_right(rects[1]) == 10
+    assert zone_rect_bottom(work) - zone_rect_bottom(rects[3]) == 10
+}
+
+test "zones rects scale outer and inner gaps by DPI" {
+    let layout = zl_grid_layout() // two columns
+    let work = ZoneRect { x: 0, y: 0, width: 1920, height: 1080 }
+    let r96 = zones_rects(layout, work, 96, 10, 20)
+    assert r96[0].x == 10
+    assert r96[1].x - zone_rect_right(r96[0]) == 20
+    let r144 = zones_rects(layout, work, 144, 10, 20)
+    assert r144[0].x == 15
+    assert r144[1].x - zone_rect_right(r144[0]) == 30
+    // 120 DPI: 10 * 120 / 96 = 12.5 rounded to 13; 20 -> 25.
+    let r120 = zones_rects(layout, work, 120, 10, 20)
+    assert r120[0].x == 13
+    assert r120[1].x - zone_rect_right(r120[0]) == 25
+    // Sweet spot: dpi 0 behaves like 96, matching Windows' default scaling.
+    let r0 = zones_rects(layout, work, 0, 10, 20)
+    assert r0[0].x == r96[0].x
+    // Negative or huge gaps clamp to the 0..200 limit before scaling.
+    let rneg = zones_rects(layout, work, 96, -50, -50)
+    assert rneg[0].x == 0
+    assert rneg[1].x - zone_rect_right(rneg[0]) == 0
+    let rhuge = zones_rects(layout, work, 96, 999, 999)
+    let rhuge200 = zones_rects(layout, work, 96, 200, 200)
+    assert rhuge[0].x == rhuge200[0].x
+}
+
+test "zones rects grid merged cells keep exact gaps" {
+    let layout = zl_grid([5_000, 5_000], [2_500, 5_000, 2_500], [[0, 1, 2], [0, 1, 3]])
+    let work = ZoneRect { x: 0, y: 0, width: 1_000, height: 600 }
+    let rects = zones_rects(layout, work, 96, 0, 20)
+    zr_assert_inside(rects, work)
+    zr_assert_no_overlap(rects)
+    // Left column (zone 0) touches the left edge and the middle zone; its right
+    // edge is shrunk by the upper half-gap only.
+    assert rects[0].x == 0
+    assert rects[0].y == 0
+    assert rects[0].height == 600
+    assert rects[0].width == 240
+    // Middle zone spans both rows: shrunk on both left and right.
+    assert rects[1].x == 260
+    assert rects[1].width == 480
+    assert rects[1].height == 600
+    // Right column splits top and bottom.
+    assert rects[2].x == 760
+    assert rects[2].y == 0
+    assert rects[2].width == 240
+    assert rects[2].height == 290
+    assert rects[3].x == 760
+    assert rects[3].y == 310
+    assert rects[3].height == 290
+    // Every neighbouring gap is 20.
+    assert rects[2].x - zone_rect_right(rects[1]) == 20
+    assert rects[3].y - zone_rect_bottom(rects[2]) == 20
+}
+
+test "zones rects canvas scales to reference size and work area" {
+    let layout = zl_canvas_layout()
+    let work = ZoneRect { x: 0, y: 0, width: 1920, height: 1040 }
+    let rects = zones_rects(layout, work, 96, 0, 0)
+    assert rects.len() == 2
+    assert rects[0].x == 0
+    assert rects[0].y == 0
+    assert rects[0].width == 960
+    assert rects[0].height == 1040
+    assert rects[1].x == 960
+    assert rects[1].width == 960
+    // Outer gap 10 and inner gap 20: edges on the reference boundary keep the
+    // outer gap only; the shared internal edge gets the 20 px inner gap.
+    let gapped = zones_rects(layout, work, 96, 10, 20)
+    zr_assert_inside(gapped, work)
+    zr_assert_no_overlap(gapped)
+    assert gapped[0].x == 10
+    assert gapped[0].y == 10
+    assert gapped[0].width == 940
+    assert gapped[0].height == 1020
+    assert gapped[1].x == 970
+    assert gapped[1].x - zone_rect_right(gapped[0]) == 20
+    assert zone_rect_right(gapped[1]) == 1910
+    assert zone_rect_bottom(gapped[1]) == 1030
+    // A single-zone canvas has no inner gap, only the outer gap.
+    let single = zl_canvas(1920, 1080, [ZonesCanvasZone { x: 0, y: 0, width: 1920, height: 1080 }])
+    let one = zones_rects(single, work, 96, 10, 40)
+    assert one.len() == 1
+    assert one[0].x == 10
+    assert one[0].y == 10
+    assert one[0].width == 1900
+    assert one[0].height == 1020
+}
+
+test "zones rects never leave the work area on any taskbar edge or tiny area" {
+    let layout = zl_grid([5_000, 5_000], [5_000, 5_000], [[0, 1], [2, 3]])
+    // Taskbar at bottom, top, left, right; auto-hide (full work area); negative
+    // coordinates on a left monitor; portrait monitor.
+    let areas: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 1920, height: 1040 },
+        ZoneRect { x: 0, y: 48, width: 1920, height: 1032 },
+        ZoneRect { x: 60, y: 0, width: 1860, height: 1080 },
+        ZoneRect { x: 0, y: 0, width: 1860, height: 1080 },
+        ZoneRect { x: 0, y: 0, width: 1920, height: 1080 },
+        ZoneRect { x: -1920, y: -200, width: 1920, height: 1040 },
+        ZoneRect { x: -1080, y: 0, width: 1080, height: 1920 },
+        ZoneRect { x: 0, y: 0, width: 100, height: 80 },
+        ZoneRect { x: 0, y: 0, width: 0, height: 0 },
+    ]
+    for area in areas {
+        let rects = zones_rects(layout, area, 96, 10, 20)
+        assert rects.len() == 4
+        zr_assert_inside(rects, area)
+        zr_assert_no_overlap(rects)
+        // Huge gaps (200 logical = 400 physical at 192 DPI) cannot escape.
+        let huge = zones_rects(layout, area, 192, 200, 200)
+        zr_assert_inside(huge, area)
+        zr_assert_no_overlap(huge)
+        // Canvas zones are clamped too.
+        let canvas = zones_rects(zl_canvas_layout(), area, 96, 10, 20)
+        zr_assert_inside(canvas, area)
+        zr_assert_no_overlap(canvas)
+    }
+    // Work area change: calling again with the new area places zones there.
+    let first = zones_rects(layout, ZoneRect { x: 0, y: 0, width: 1920, height: 1080 }, 96, 0, 0)
+    let moved = zones_rects(layout, ZoneRect { x: 1920, y: 0, width: 1280, height: 720 }, 96, 0, 0)
+    assert moved[0].x == 1920
+    assert zone_rect_right(moved[3]) == 3200
+    assert first[0].x == 0
+}
+
+test "zones rects reject invalid layouts and fill last boundary" {
+    let work = ZoneRect { x: 0, y: 0, width: 1280, height: 720 }
+    let bad = zl_grid([10_000], [4_000, 4_000], [[0, 1]])
+    assert zones_rects(bad, work, 96, 0, 0).len() == 0
+    let odd = zl_grid([10_000], [3_333, 3_333, 3_334], [[0, 1, 2]])
+    let rects = zones_rects(odd, work, 96, 20, 30)
+    zr_assert_inside(rects, work)
+    zr_assert_no_overlap(rects)
+    assert rects[0].x == 20
+    assert zone_rect_right(rects[2]) == 1260
+    assert rects[1].x - zone_rect_right(rects[0]) == 30
+    assert rects[2].x - zone_rect_right(rects[1]) == 30
+}
+
+test "zones rects property random grids with random gaps stay inside and disjoint" (seed: u64) {
+    let state = if seed == 0 { 0x2545_f491_4f6c_dd1du64 } else { seed.wrapping_mul(0x2545_f491_4f6c_dd1du64) }
+    let trial: u64 = 0
+    while trial < 20 {
+        let s = zl_next_rand(state.wrapping_add(trial * 7919))
+        let rows = (s % 4) + 1
+        let cols = ((s / 7) % 4) + 1
+        let row_weights = zl_rand_weights(s, rows)
+        let col_weights = zl_rand_weights(s, cols)
+        let cells: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(rows)
+        let r: u64 = 0
+        while r < rows {
+            let row: Vec<u64> = Vec.with_capacity<u64>(cols)
+            let c: u64 = 0
+            while c < cols {
+                row.push(r * cols + c)
+                c += 1
+            }
+            cells.push(move row)
+            r += 1
+        }
+        let layout = ZonesLayout {
+            id: "random",
+            name: "Random",
+            model: .Grid { grid: ZonesGrid { rows: row_weights, columns: col_weights, cells } },
+        }
+        assert zones_layout_valid(layout)
+        let dpi = ((s % 3) + 1).to_u32() * 72
+        let outer = (s % 21).to_i64()
+        let inner = ((s / 3) % 31).to_i64()
+        let work = ZoneRect { x: -(s % 500).to_i64(), y: (trial % 3).to_i64() * 40, width: 800 + (trial % 5).to_i64() * 200, height: 600 + (trial % 4).to_i64() * 150 }
+        let rects = zones_rects(layout, work, dpi, outer, inner)
+        assert rects.len() == rows * cols
+        zr_assert_inside(rects, work)
+        zr_assert_no_overlap(rects)
+        let area: u64 = 0
+        for rect in rects {
+            area += zone_rect_area(rect)
+        }
+        assert area <= zone_rect_area(work)
+        trial += 1
+    }
+}
+
+test "zones rects rejects hostile work area coordinates without trapping" {
+    let layout = zl_grid_layout()
+    assert zones_rects(layout, ZoneRect { x: std.i64.MAX, y: 0, width: 1000, height: 600 }, 96, 0, 0).len() == 0
+    assert zones_rects(layout, ZoneRect { x: 0, y: std.i64.MIN, width: 1000, height: 600 }, 96, 0, 0).len() == 0
+    assert zones_rects(layout, ZoneRect { x: 0, y: 0, width: ZONES_MAX_WORK_DIM + 1, height: 600 }, 96, 0, 0).len() == 0
+    // The exact sane bounds are still accepted and stay inside the work area.
+    let edge_work = ZoneRect { x: -ZONES_MAX_WORK_ORIGIN, y: ZONES_MAX_WORK_ORIGIN, width: 1000, height: 600 }
+    let edge = zones_rects(layout, edge_work, 96, 0, 0)
+    assert edge.len() == 2
+    zr_assert_inside(edge.view_of(), edge_work)
+}

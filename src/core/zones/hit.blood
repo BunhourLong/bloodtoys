@@ -1,0 +1,295 @@
+namespace bloodtoys
+
+// Hit testing: a point selects one zone, or several captured zones when it is
+// within `radius` of shared edges. Overlapping zones (canvas layouts) resolve
+// to a single zone with the chosen algorithm. Allocation-free: the captured set
+// is two u64 bitmasks covering all 128 possible zones.
+
+@derive(Copy, Eq, Show)
+priv enum ZonesOverlapAlgorithm {
+    Smallest
+    NearestCentre
+    CursorPosition
+}
+
+@derive(Copy, Eq, Show)
+priv struct ZonesHit {
+    pub count: u64
+    pub lo: u64
+    pub hi: u64
+}
+
+priv fn zones_hit_empty() -> ZonesHit {
+    ZonesHit { count: 0, lo: 0u64, hi: 0u64 }
+}
+
+priv fn zones_hit_one(zone: u64) -> ZonesHit {
+    let h = zones_hit_empty()
+    h.count = 1
+    if zone < 64 {
+        h.lo = 1u64 << zone
+    } else {
+        h.hi = 1u64 << (zone - 64)
+    }
+    h
+}
+
+/// True when `zone` is in the captured set.
+priv fn zones_hit_has(h: ZonesHit, zone: u64) -> bool {
+    if zone < 64 {
+        (h.lo & (1u64 << zone)) != 0
+    } else if zone < ZONES_MAX_ZONES {
+        (h.hi & (1u64 << (zone - 64))) != 0
+    } else {
+        false
+    }
+}
+
+/// Captured zone at `rank` (0-based) in ascending index order.
+priv fn zones_hit_at(h: ZonesHit, rank: u64) -> Option<u64> {
+    if rank >= h.count {
+        return .None
+    }
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < 64 {
+        if (h.lo & (1u64 << i)) != 0 {
+            if seen == rank {
+                return .Some(i)
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    while i < ZONES_MAX_ZONES {
+        if (h.hi & (1u64 << (i - 64))) != 0 {
+            if seen == rank {
+                return .Some(i)
+            }
+            seen += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn zones_distance_sq(ax: i64, ay: i64, bx: i64, by: i64) -> i64 {
+    let dx = ax - bx
+    let dy = ay - by
+    dx * dx + dy * dy
+}
+
+/// True when zone `cand` should replace `best` under the nearest-centre rule.
+/// Zones whose centres are within 75 px prefer the smaller area.
+priv fn zones_closer_centre(cand: ZoneRect, best: ZoneRect, p: ZonePoint) -> bool {
+    let ccx = zone_rect_center_x(cand)
+    let ccy = zone_rect_center_y(cand)
+    let bcx = zone_rect_center_x(best)
+    let bcy = zone_rect_center_y(best)
+    let centre_gap = zones_distance_sq(ccx, ccy, bcx, bcy)
+    if centre_gap > 75 * 75 {
+        let dc = zones_distance_sq(ccx, ccy, p.x, p.y)
+        let db = zones_distance_sq(bcx, bcy, p.x, p.y)
+        dc < db
+    } else {
+        zone_rect_area(cand) < zone_rect_area(best)
+    }
+}
+
+
+/// Deterministic spatial order for cursor-position resolution: primary axis
+/// centre, secondary axis centre, geometry, then zone index.
+priv fn zones_cursor_before(ra: ZoneRect, ia: u64, rb: ZoneRect, ib: u64, vertical: bool) -> bool {
+    let pa = if vertical { zone_rect_center_y(ra) } else { zone_rect_center_x(ra) }
+    let pb = if vertical { zone_rect_center_y(rb) } else { zone_rect_center_x(rb) }
+    if pa != pb {
+        return pa < pb
+    }
+    let sa = if vertical { zone_rect_center_x(ra) } else { zone_rect_center_y(ra) }
+    let sb = if vertical { zone_rect_center_x(rb) } else { zone_rect_center_y(rb) }
+    if sa != sb {
+        return sa < sb
+    }
+    if ra.x != rb.x {
+        return ra.x < rb.x
+    }
+    if ra.y != rb.y {
+        return ra.y < rb.y
+    }
+    if ra.width != rb.width {
+        return ra.width < rb.width
+    }
+    if ra.height != rb.height {
+        return ra.height < rb.height
+    }
+    ia < ib
+}
+
+priv fn zones_pick_overlap(
+    rects: [ZoneRect],
+    hit: ZonesHit,
+    point: ZonePoint,
+    radius: i64,
+    algorithm: ZonesOverlapAlgorithm,
+) -> u64 {
+    let count = hit.count
+    match algorithm {
+        .Smallest => {
+            let chosen = zones_hit_at(hit, 0) ?? 0
+            let i: u64 = 1
+            while i < count {
+                let z = zones_hit_at(hit, i) ?? 0
+                if zone_rect_area(rects[z]) < zone_rect_area(rects[chosen]) {
+                    chosen = z
+                }
+                i += 1
+            }
+            chosen
+        }
+        .NearestCentre => {
+            let chosen = zones_hit_at(hit, 0) ?? 0
+            let i: u64 = 1
+            while i < count {
+                let z = zones_hit_at(hit, i) ?? 0
+                if zones_closer_centre(rects[z], rects[chosen], point) {
+                    chosen = z
+                }
+                i += 1
+            }
+            chosen
+        }
+        .CursorPosition => {
+            // Subregion split across the intersection of captured rects expanded
+            // by half the sensitivity radius, along the longer dimension.
+            let half = radius / 2
+            let first = rects[zones_hit_at(hit, 0) ?? 0]
+            let l = first.x - half
+            let t = first.y - half
+            let r = zone_rect_right(first) + half
+            let b = zone_rect_bottom(first) + half
+            let i: u64 = 1
+            while i < count {
+                let cur = rects[zones_hit_at(hit, i) ?? 0]
+                l = std.num.max(l, cur.x - half)
+                t = std.num.max(t, cur.y - half)
+                r = std.num.min(r, zone_rect_right(cur) + half)
+                b = std.num.min(b, zone_rect_bottom(cur) + half)
+                i += 1
+            }
+            let width = std.num.max(r - l, 1)
+            let height = std.num.max(b - t, 1)
+            let vertical = height > width
+            // Sort captured zones spatially along the split axis; index order is
+            // arbitrary for user-drawn canvas layouts.
+            let ordered: [u64; 128] = [0u64; 128]
+            let k: u64 = 0
+            while k < count {
+                ordered[k] = zones_hit_at(hit, k) ?? 0
+                k += 1
+            }
+            let a: u64 = 1
+            while a < count {
+                let v = ordered[a]
+                let j = a
+                while j > 0 && zones_cursor_before(rects[v], v, rects[ordered[j - 1]], ordered[j - 1], vertical) {
+                    ordered[j] = ordered[j - 1]
+                    j -= 1
+                }
+                ordered[j] = v
+                a += 1
+            }
+            let raw = if vertical {
+                ((point.y - t) * count.to_i64()) / height
+            } else {
+                ((point.x - l) * count.to_i64()) / width
+            }
+            let clamped = std.num.clamp(raw, 0, count.to_i64() - 1)
+            ordered[clamped.to_u64()]
+        }
+    }
+}
+
+/// Hit test `point` against `rects` (at most 128 zones). Returns:
+/// - no zone when nothing is within `radius`;
+/// - one zone when one strictly contains the point and no overlap resolution
+///   applies;
+/// - every captured zone (ascending index) near a shared edge;
+/// - one zone chosen by `algorithm` when captured zones overlap.
+priv fn zones_hit_test(
+    rects: [ZoneRect],
+    point: ZonePoint,
+    radius: i64,
+    algorithm: ZonesOverlapAlgorithm,
+) -> ZonesHit {
+    let r_eff = std.num.clamp(radius, 0, ZONES_MAX_GAP)
+    let count: u64 = 0
+    let strict_count: u64 = 0
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let first_zone: u64 = 0
+    let i: u64 = 0
+    while i < rects.len() && i < ZONES_MAX_ZONES {
+        let r = rects[i]
+        if !zone_rect_is_empty(r) {
+            let right = zone_rect_right(r)
+            let bottom = zone_rect_bottom(r)
+            let near = point.x >= r.x - r_eff && point.x <= right + r_eff && point.y >= r.y - r_eff && point.y <= bottom + r_eff
+            if near {
+                if count == 0 {
+                    first_zone = i
+                }
+                count += 1
+                if i < 64 {
+                    lo |= 1u64 << i
+                } else {
+                    hi |= 1u64 << (i - 64)
+                }
+                if zone_rect_contains(r, point) {
+                    strict_count += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if count == 0 {
+        return zones_hit_empty()
+    }
+    if count == 1 {
+        if strict_count == 0 {
+            return zones_hit_empty()
+        }
+        return zones_hit_one(first_zone)
+    }
+    let hit = ZonesHit { count, lo, hi }
+    // Overlapping captured zones resolve to one zone; disjoint captured zones
+    // near an edge stay as the multi-zone result.
+    let overlapping = false
+    let a: u64 = 0
+    while a < count && !overlapping {
+        let ia = zones_hit_at(hit, a) ?? 0
+        let b: u64 = a + 1
+        while b < count {
+            let ib = zones_hit_at(hit, b) ?? 0
+            if zone_rect_intersects(rects[ia], rects[ib]) {
+                overlapping = true
+                break
+            }
+            b += 1
+        }
+        a += 1
+    }
+    if overlapping {
+        return zones_hit_one(zones_pick_overlap(rects, hit, point, r_eff, algorithm))
+    }
+    hit
+}
+
+/// Hit test using the layout's stored sensitivity radius (20 px by default).
+priv fn zones_hit_test_layout(
+    layout: ZonesLayout,
+    rects: [ZoneRect],
+    point: ZonePoint,
+    algorithm: ZonesOverlapAlgorithm,
+) -> ZonesHit {
+    zones_hit_test(rects, point, layout.sensitivity_radius, algorithm)
+}

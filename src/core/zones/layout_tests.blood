@@ -1,0 +1,519 @@
+namespace bloodtoys
+
+// Layout model, validation, templates and orientation defaults tests.
+
+fn zl_grid_layout() -> ZonesLayout {
+    ZonesLayout {
+        id: "layout-1",
+        name: "Two columns",
+        model: .Grid {
+            grid: ZonesGrid {
+                rows: [10_000u64],
+                columns: [5_000u64, 5_000u64],
+                cells: [[0u64, 1u64]],
+            },
+        },
+    }
+}
+
+fn zl_canvas_layout() -> ZonesLayout {
+    ZonesLayout {
+        id: "layout-2",
+        name: "Canvas pair",
+        model: .Canvas {
+            canvas: ZonesCanvas {
+                ref_width: 1920,
+                ref_height: 1080,
+                zones: [
+                    ZonesCanvasZone { x: 0, y: 0, width: 960, height: 1080 },
+                    ZonesCanvasZone { x: 960, y: 0, width: 960, height: 1080 },
+                ],
+            },
+        },
+    }
+}
+
+fn zl_grid(rows: [u64], columns: [u64], cells: [[u64]]) -> ZonesLayout {
+    let row_vec: Vec<u64> = []
+    for r in rows {
+        row_vec.push(r)
+    }
+    let col_vec: Vec<u64> = []
+    for c in columns {
+        col_vec.push(c)
+    }
+    let cell_rows: Vec<Vec<u64>> = []
+    for row in cells {
+        let one: Vec<u64> = []
+        for cell in row {
+            one.push(cell)
+        }
+        cell_rows.push(move one)
+    }
+    ZonesLayout {
+        id: "layout-x",
+        name: "Test",
+        model: .Grid { grid: ZonesGrid { rows: row_vec, columns: col_vec, cells: cell_rows } },
+    }
+}
+
+fn zl_canvas(ref_width: i64, ref_height: i64, zones: [ZonesCanvasZone]) -> ZonesLayout {
+    let zs: Vec<ZonesCanvasZone> = []
+    for z in zones {
+        zs.push(z)
+    }
+    ZonesLayout {
+        id: "layout-y",
+        name: "Canvas",
+        model: .Canvas { canvas: ZonesCanvas { ref_width, ref_height, zones: zs } },
+    }
+}
+
+test "zones layout validation accepts valid grid and canvas" {
+    assert zones_layout_error(zl_grid_layout()).is_none()
+    assert zones_layout_error(zl_canvas_layout()).is_none()
+    assert zones_layout_valid(zl_grid_layout())
+    assert zones_layout_valid(zl_canvas_layout())
+    assert zones_layout_zone_count(zl_grid_layout()) == 2
+    assert zones_layout_zone_count(zl_canvas_layout()) == 2
+}
+
+test "zones layout validation enforces limits and rejects malformed models" {
+    let bad_id = zl_grid_layout()
+    bad_id.id = ""
+    assert zones_layout_error(bad_id).is_some()
+    let bad_name = zl_grid_layout()
+    bad_name.name = ""
+    assert zones_layout_error(bad_name).is_some()
+    let bad_spacing = zl_grid_layout()
+    bad_spacing.spacing = 201
+    assert zones_layout_error(bad_spacing).is_some()
+    bad_spacing.spacing = -1
+    assert zones_layout_error(bad_spacing).is_some()
+    let bad_radius = zl_grid_layout()
+    bad_radius.sensitivity_radius = 500
+    assert zones_layout_error(bad_radius).is_some()
+
+    // Weight sums must be 10000 and every weight positive.
+    assert zones_layout_error(zl_grid([10_000], [4_000, 4_000], [[0, 1]])).is_some()
+    assert zones_layout_error(zl_grid([10_000], [10_000, 0], [[0, 1]])).is_some()
+    // Cells must match rows x columns.
+    assert zones_layout_error(zl_grid([10_000], [5_000, 5_000], [[0]])).is_some()
+    // Zone ids must be contiguous 0..count-1 and non-empty.
+    assert zones_layout_error(zl_grid([10_000], [5_000, 5_000], [[0, 2]])).is_some()
+    // An L-shaped merged zone is not a rectangle.
+    assert zones_layout_error(zl_grid([5_000, 5_000], [5_000, 5_000], [[0, 1], [1, 2]])).is_some()
+    // Canvas dimensions, minimum zone size, bounds.
+    assert zones_layout_error(zl_canvas(0, 1080, [ZonesCanvasZone { x: 0, y: 0, width: 100, height: 100 }])).is_some()
+    assert zones_layout_error(zl_canvas(1920, 1080, [ZonesCanvasZone { x: 0, y: 0, width: 15, height: 100 }])).is_some()
+    assert zones_layout_error(zl_canvas(1920, 1080, [ZonesCanvasZone { x: -1, y: 0, width: 100, height: 100 }])).is_some()
+    assert zones_layout_error(zl_canvas(1920, 1080, [ZonesCanvasZone { x: 1900, y: 0, width: 100, height: 100 }])).is_some()
+    // Empty zone list and more than 128 zones.
+    let empty_canvas = zl_canvas(1920, 1080, [])
+    assert zones_layout_error(empty_canvas).is_some()
+}
+
+test "zones layout rejects more than 128 zones in grid and canvas" {
+    // 2 rows x 65 columns = 130 cells with contiguous zone ids 0..129; dimensions,
+    // weights and cell map shapes are otherwise valid, isolating the zone cap.
+    let cols: Vec<u64> = Vec.with_capacity<u64>(65)
+    let c: u64 = 0
+    while c < 65 {
+        if c < 55 {
+            cols.push(154)
+        } else {
+            cols.push(153)
+        }
+        c += 1
+    }
+    assert zones_weights_sum(cols.view_of()) == 10_000
+    let cells: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(2)
+    let idx: u64 = 0
+    let r: u64 = 0
+    while r < 2 {
+        let row: Vec<u64> = Vec.with_capacity<u64>(65)
+        let cc: u64 = 0
+        while cc < 65 {
+            row.push(idx)
+            idx += 1
+            cc += 1
+        }
+        cells.push(move row)
+        r += 1
+    }
+    let grid = ZonesLayout {
+        id: "grid-129",
+        name: "Grid 129",
+        model: .Grid { grid: ZonesGrid { rows: [5_000u64, 5_000u64], columns: cols, cells } },
+    }
+    match zones_layout_error(grid) {
+        .Some(reason) => assert reason.contains("zone index"),
+        .None => assert false,
+    }
+    // Canvas with 129 valid (overlapping) zones is rejected for zone count only;
+    // the same layout with 128 zones is valid.
+    let z129: Vec<ZonesCanvasZone> = Vec.with_capacity<ZonesCanvasZone>(129)
+    let i: u64 = 0
+    while i < 129 {
+        z129.push(ZonesCanvasZone { x: 0, y: 0, width: 16, height: 16 })
+        i += 1
+    }
+    let canvas_bad = ZonesLayout {
+        id: "canvas-129",
+        name: "Canvas 129",
+        model: .Canvas { canvas: ZonesCanvas { ref_width: 1920, ref_height: 1080, zones: z129 } },
+    }
+    match zones_layout_error(canvas_bad) {
+        .Some(reason) => assert reason.contains("zone count"),
+        .None => assert false,
+    }
+    let z128: Vec<ZonesCanvasZone> = Vec.with_capacity<ZonesCanvasZone>(128)
+    let j: u64 = 0
+    while j < 128 {
+        z128.push(ZonesCanvasZone { x: 0, y: 0, width: 16, height: 16 })
+        j += 1
+    }
+    let canvas_ok = ZonesLayout {
+        id: "canvas-128",
+        name: "Canvas 128",
+        model: .Canvas { canvas: ZonesCanvas { ref_width: 1920, ref_height: 1080, zones: z128 } },
+    }
+    assert zones_layout_error(canvas_ok).is_none()
+}
+
+test "zones layout rows, columns and grid templates are valid for counts" {
+    let counts: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 17, 32, 64, 128]
+    for n in counts {
+        for kind in [ZonesLayoutType.Columns, .Rows, .Grid, .PriorityGrid, .Focus] {
+            let model = zones_template_model(kind, n)
+            assert model.is_some()
+            let layout = zones_template_layout("template-test", "Template", kind, n)
+            match layout {
+                .Some(l) => {
+                    assert zones_layout_valid(l)
+                    assert zones_layout_zone_count(l) == n
+                    assert zones_layout_error(l).is_none()
+                }
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "zones template types and strings" {
+    assert zones_layout_type_str(.Blank) == "blank"
+    assert zones_layout_type_str(.Focus) == "focus"
+    assert zones_layout_type_str(.Columns) == "columns"
+    assert zones_layout_type_str(.Rows) == "rows"
+    assert zones_layout_type_str(.Grid) == "grid"
+    assert zones_layout_type_str(.PriorityGrid) == "priority-grid"
+    assert zones_layout_type_str(.Custom) == "custom"
+    assert zones_layout_type_from_str("blank") == .Some(ZonesLayoutType.Blank)
+    assert zones_layout_type_from_str("priority-grid") == .Some(ZonesLayoutType.PriorityGrid)
+    assert zones_layout_type_from_str("custom") == .Some(ZonesLayoutType.Custom)
+    assert zones_layout_type_from_str("unknown") == .None
+    // Blank and Custom have no generated zones; zone_count 0 or >128 is invalid.
+    assert zones_template_model(.Blank, 3).is_none()
+    assert zones_template_model(.Custom, 3).is_none()
+    assert zones_template_model(.Columns, 0).is_none()
+    assert zones_template_model(.Columns, 129).is_none()
+}
+
+test "zones priority grid templates honour zone count and rectangular merges" {
+    // 4 zones: left column and middle column span both rows, right column splits.
+    match zones_template_model(.PriorityGrid, 4) {
+        .Some(m) => match m {
+            .Grid { grid } => {
+                assert grid.rows.len() == 2
+                assert grid.columns.len() == 3
+                assert grid.rows[0] == 5000
+                assert grid.rows[1] == 5000
+                assert grid.columns[0] == 2500
+                assert grid.columns[1] == 5000
+                assert grid.columns[2] == 2500
+                assert grid.cells[0][0] == 0
+                assert grid.cells[1][0] == 0
+                assert grid.cells[0][1] == 1
+                assert grid.cells[1][1] == 1
+                assert grid.cells[0][2] == 2
+                assert grid.cells[1][2] == 3
+            }
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    // 3 zones: side / wide middle / side.
+    match zones_template_model(.PriorityGrid, 3) {
+        .Some(m) => match m {
+            .Grid { grid } => {
+                assert grid.rows.len() == 1
+                assert grid.columns.len() == 3
+                assert grid.columns[0] == 2500
+                assert grid.columns[1] == 5000
+                assert grid.columns[2] == 2500
+            }
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    // Above 11 zones priority grid uses the balanced grid template.
+    match zones_template_model(.PriorityGrid, 12) {
+        .Some(m) => match m {
+            .Grid { grid } => {
+                assert grid.rows.len() * grid.columns.len() >= 12
+            }
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "zones focus template is a valid overlapping canvas" {
+    match zones_template_model(.Focus, 3) {
+        .Some(m) => match m {
+            .Canvas { canvas } => {
+                assert canvas.zones.len() == 3
+                assert canvas.ref_width == 1920
+                assert canvas.ref_height == 1080
+                assert canvas.zones[0].x == 100
+                assert canvas.zones[0].y == 100
+                assert canvas.zones[1].x == 150
+                assert canvas.zones[1].y == 150
+                assert zone_rect_intersects(
+                    ZoneRect { x: canvas.zones[0].x, y: canvas.zones[0].y, width: canvas.zones[0].width, height: canvas.zones[0].height },
+                    ZoneRect { x: canvas.zones[1].x, y: canvas.zones[1].y, width: canvas.zones[1].width, height: canvas.zones[1].height },
+                )
+            }
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "zones grid percentage boundaries give full cover and last absorbs rounding" {
+    let layout = zl_grid([10_000], [3_333, 3_333, 3_334], [[0, 1, 2]])
+    let work = ZoneRect { x: 0, y: 0, width: 1_000, height: 500 }
+    let rects = zones_rects(layout, work, 96, 0, 0)
+    assert rects.len() == 3
+    assert rects[0].x == 0
+    assert rects[0].width == 333
+    assert rects[1].x == 333
+    assert rects[1].width == 333
+    assert rects[2].x == 666
+    assert rects[2].width == 334
+    assert zone_rect_right(rects[2]) == 1000
+    // Non-divisible weights: 1/3 each with 10000 scale still lets the last boundary absorb the rest.
+    let odd = zl_grid([10_000], [1, 1, 9_998], [[0, 1, 2]])
+    let rects2 = zones_rects(odd, work, 96, 0, 0)
+    assert zone_rect_right(rects2[2]) == 1000
+}
+
+test "zones merged grid zone rectangle spans its cells" {
+    let layout = zl_grid([5_000, 5_000], [2_500, 5_000, 2_500], [[0, 1, 2], [0, 1, 3]])
+    assert zones_layout_valid(layout)
+    let work = ZoneRect { x: 0, y: 0, width: 1000, height: 600 }
+    let rects = zones_rects(layout, work, 96, 0, 0)
+    assert rects.len() == 4
+    // zone 0: left column both rows.
+    assert rects[0].x == 0
+    assert rects[0].y == 0
+    assert rects[0].width == 250
+    assert rects[0].height == 600
+    // zone 1: middle column both rows.
+    assert rects[1].x == 250
+    assert rects[1].width == 500
+    assert rects[1].height == 600
+    // zone 2 top right, zone 3 bottom right.
+    assert rects[2].x == 750
+    assert rects[2].y == 0
+    assert rects[2].width == 250
+    assert rects[2].height == 300
+    assert rects[3].x == 750
+    assert rects[3].y == 300
+}
+
+fn zl_next_rand(state: u64) -> u64 {
+    let s = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+fn zl_rand_weights(state: u64, count: u64) -> Vec<u64> {
+    let weights: Vec<u64> = Vec.with_capacity<u64>(count)
+    if count == 0 {
+        return weights
+    }
+    if count == 1 {
+        weights.push(10_000)
+        return weights
+    }
+    // Split 10000 into `count` positive parts: pick cut points in 1..9999.
+    let cuts: Vec<u64> = Vec.with_capacity<u64>(count - 1)
+    let s = state
+    let i: u64 = 0
+    while i < count - 1 {
+        s = zl_next_rand(s)
+        cuts.push((s % 9_999) + 1)
+        i += 1
+    }
+    cuts.sort_u64()
+    // Ensure cuts are strictly increasing inside 1..=9999; collisions still
+    // yield a zero weight, so adjust by skipping duplicates and filling later.
+    let unique: Vec<u64> = Vec.with_capacity<u64>(count - 1)
+    let j: u64 = 0
+    while j < cuts.len() {
+        if unique.len() == 0 || cuts[j] > unique[unique.len() - 1] {
+            unique.push(cuts[j])
+        }
+        j += 1
+    }
+    if unique.len() == count - 1 {
+        let prev: u64 = 0
+        let k: u64 = 0
+        while k < unique.len() {
+            weights.push(unique[k] - prev)
+            prev = unique[k]
+            k += 1
+        }
+        weights.push(10_000 - prev)
+        return weights
+    }
+    // Fallback: equal-ish positive split.
+    let base = 10_000 / count
+    let rem = 10_000 % count
+    let m: u64 = 0
+    while m < count {
+        if m < rem {
+            weights.push(base + 1)
+        } else {
+            weights.push(base)
+        }
+        m += 1
+    }
+    weights
+}
+
+test "zones property random grid layouts have no overlap and full cover" (seed: u64) {
+    let state = if seed == 0 { 0x9e37_79b9_7f4a_7c15u64 } else { seed.wrapping_mul(0x9e37_79b9_7f4a_7c15u64) }
+    let work = ZoneRect { x: -1920, y: 0, width: 1920, height: 1080 }
+    let trial: u64 = 0
+    while trial < 40 {
+        let s = state.wrapping_add(trial.wrapping_mul(0x517c_c1b7_2722_0a95u64))
+        s = zl_next_rand(s)
+        let rows = (s % 5) + 1
+        s = zl_next_rand(s)
+        let cols = (s % 5) + 1
+        // Start with one zone per cell, then randomly merge horizontal neighbours
+        // in each row into rectangular zones with contiguous ids.
+        let ids: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(rows)
+        let r: u64 = 0
+        while r < rows {
+            let row: Vec<u64> = Vec.with_capacity<u64>(cols)
+            let c: u64 = 0
+            while c < cols {
+                row.push(r * cols + c)
+                c += 1
+            }
+            ids.push(move row)
+            r += 1
+        }
+        // Randomly merge adjacent cells within the same row by renaming right id to left id.
+        let rr: u64 = 0
+        while rr < rows {
+            let cc: u64 = 0
+            while cc + 1 < cols {
+                s = zl_next_rand(s)
+                if s % 3 == 0 {
+                    let from = ids[rr][cc + 1]
+                    let to = ids[rr][cc]
+                    // Only merge if `from` has not merged elsewhere in other rows? Horizontal merge only keeps rectangles.
+                    let k: u64 = cc + 1
+                    while k < cols {
+                        if ids[rr][k] == from {
+                            ids[rr][k] = to
+                        }
+                        k += 1
+                    }
+                }
+                cc += 1
+            }
+            rr += 1
+        }
+        // Compact ids into contiguous 0..zone_count-1 keeping first-appearance order.
+        let map: Map<u64, u64> = Map.new<u64, u64>()
+        let next: u64 = 0
+        let out_rows: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(rows)
+        let rr2: u64 = 0
+        while rr2 < rows {
+            let out_row: Vec<u64> = Vec.with_capacity<u64>(cols)
+            let cc2: u64 = 0
+            while cc2 < cols {
+                let old = ids[rr2][cc2]
+                let assigned = match map.lookup(old) {
+                    .Some(v) => v,
+                    .None => {
+                        let v = next
+                        next += 1
+                        map.insert(old, v)
+                        v
+                    }
+                }
+                out_row.push(assigned)
+                cc2 += 1
+            }
+            out_rows.push(move out_row)
+            rr2 += 1
+        }
+        assert next <= 128
+        let row_weights = zl_rand_weights(s, rows)
+        s = zl_next_rand(s)
+        let col_weights = zl_rand_weights(s, cols)
+        let layout = ZonesLayout {
+            id: "random",
+            name: "Random grid",
+            model: .Grid { grid: ZonesGrid { rows: row_weights, columns: col_weights, cells: out_rows } },
+        }
+        assert zones_layout_error(layout).is_none()
+        let rects = zones_rects(layout, work, 96, 0, 0)
+        assert rects.len() == next
+        let total_area: u64 = 0
+        let i: u64 = 0
+        while i < rects.len() {
+            let ri = rects[i]
+            assert ri.x >= work.x
+            assert ri.y >= work.y
+            assert zone_rect_right(ri) <= zone_rect_right(work)
+            assert zone_rect_bottom(ri) <= zone_rect_bottom(work)
+            total_area += zone_rect_area(ri)
+            let j: u64 = i + 1
+            while j < rects.len() {
+                assert !zone_rect_intersects(ri, rects[j])
+                j += 1
+            }
+            i += 1
+        }
+        assert total_area == zone_rect_area(work)
+        trial += 1
+    }
+}
+
+test "zones orientation defaults choose landscape and portrait" {
+    let d = zones_monitor_defaults_new()
+    assert zones_monitor_defaults_get(d, .Landscape).is_none()
+    assert zones_monitor_defaults_get(d, .Portrait).is_none()
+    assert zones_monitor_defaults_set(mut d, .Landscape, "land-id")
+    assert zones_monitor_defaults_set(mut d, .Portrait, "port-id")
+    assert zones_monitor_defaults_get(d, .Landscape) == .Some("land-id")
+    assert zones_monitor_defaults_get(d, .Portrait) == .Some("port-id")
+    let landscape = ZoneRect { x: 0, y: 0, width: 1920, height: 1080 }
+    let portrait = ZoneRect { x: 0, y: 0, width: 1080, height: 1920 }
+    assert zones_orientation_of(landscape) == .Landscape
+    assert zones_orientation_of(portrait) == .Portrait
+    assert zones_default_layout_for_rect(d, landscape) == .Some("land-id")
+    assert zones_default_layout_for_rect(d, portrait) == .Some("port-id")
+    let empty = zones_monitor_defaults_new()
+    assert zones_default_layout_for_rect(empty, landscape).is_none()
+    assert !zones_monitor_defaults_set(mut d, .Landscape, "")
+}

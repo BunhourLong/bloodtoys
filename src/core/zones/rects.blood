@@ -1,0 +1,180 @@
+namespace bloodtoys
+
+// Zone rectangles from a layout, work area, DPI and separate outer/inner gaps.
+// Outer gap is the margin between the work area edge and the layout; inner gap
+// separates distinct zones. Every returned rectangle is clamped inside the work
+// area, even for tiny work areas or gaps larger than the available space (E2).
+
+priv fn zones_gap_clamp(gap: i64) -> i64 {
+    std.num.clamp(gap, ZONES_MIN_GAP, ZONES_MAX_GAP)
+}
+
+/// Gaps are logical pixels at 96 DPI and scale with the monitor DPI. Rounded to
+/// the nearest physical pixel (10 logical at 120 DPI -> 13 px).
+priv fn zones_scale_gap(gap: i64, dpi: u32) -> i64 {
+    let g = zones_gap_clamp(gap)
+    if g == 0 {
+        return 0
+    }
+    let d = if dpi == 0 { 96u64 } else { std.num.min(dpi.to_u64(), 1_536u64) }
+    ((g.to_u64() * d + 48u64) / 96u64).to_i64()
+}
+
+priv fn zones_grid_boundaries(weights: [u64], origin: i64, total: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity<i64>(weights.len() + 1)
+    out.push(origin)
+    let cum: u64 = 0
+    let i: u64 = 0
+    while i < weights.len() {
+        cum += weights[i]
+        if i + 1 == weights.len() {
+            out.push(origin + total)
+        } else {
+            out.push(origin + (total * cum.to_i64()) / ZONES_PERCENT_SCALE.to_i64())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn zones_grid_rects(grid: ZonesGrid, base: ZoneRect, inner: i64, work: ZoneRect) -> Vec<ZoneRect> {
+    let rows = grid.rows.len()
+    let cols = grid.columns.len()
+    let row_bounds = zones_grid_boundaries(grid.rows.view_of(), base.y, base.height)
+    let col_bounds = zones_grid_boundaries(grid.columns.view_of(), base.x, base.width)
+    // Validated grid: ids are contiguous 0..zone_count-1.
+    let min_r: Vec<u64> = Vec.filled<u64>(zones_grid_zone_count(grid), rows)
+    let max_r: Vec<u64> = Vec.filled<u64>(zones_grid_zone_count(grid), 0u64)
+    let min_c: Vec<u64> = Vec.filled<u64>(zones_grid_zone_count(grid), cols)
+    let max_c: Vec<u64> = Vec.filled<u64>(zones_grid_zone_count(grid), 0u64)
+    let first: Vec<bool> = Vec.filled<bool>(zones_grid_zone_count(grid), true)
+    let r: u64 = 0
+    while r < rows {
+        let c: u64 = 0
+        while c < cols {
+            let id = grid.cells[r][c]
+            if first[id] || r < min_r[id] {
+                min_r[id] = r
+            }
+            if first[id] || r > max_r[id] {
+                max_r[id] = r
+            }
+            if first[id] || c < min_c[id] {
+                min_c[id] = c
+            }
+            if first[id] || c > max_c[id] {
+                max_c[id] = c
+            }
+            first[id] = false
+            c += 1
+        }
+        r += 1
+    }
+    let gap_lo = inner / 2
+    let gap_hi = inner - gap_lo
+    let out: Vec<ZoneRect> = Vec.with_capacity<ZoneRect>(min_r.len())
+    let zone: u64 = 0
+    while zone < min_r.len() {
+        let c0 = min_c[zone]
+        let c1 = max_c[zone]
+        let r0 = min_r[zone]
+        let r1 = max_r[zone]
+        let x1 = col_bounds[c0]
+        let x2 = col_bounds[c1 + 1]
+        let y1 = row_bounds[r0]
+        let y2 = row_bounds[r1 + 1]
+        let x = x1 + if c0 > 0 { gap_lo } else { 0 }
+        let right = x2 - if c1 + 1 < cols { gap_hi } else { 0 }
+        let y = y1 + if r0 > 0 { gap_lo } else { 0 }
+        let bottom = y2 - if r1 + 1 < rows { gap_hi } else { 0 }
+        let raw = ZoneRect {
+            x,
+            y,
+            width: std.num.max(0, right - x),
+            height: std.num.max(0, bottom - y),
+        }
+        out.push(zone_rect_clamp(raw, work))
+        zone += 1
+    }
+    out
+}
+
+priv fn zones_grid_zone_count(grid: ZonesGrid) -> u64 {
+    let max_id: u64 = 0
+    let found = false
+    for row in grid.cells {
+        for id in row {
+            if !found || id > max_id {
+                max_id = id
+                found = true
+            }
+        }
+    }
+    if found { max_id + 1 } else { 0 }
+}
+
+priv fn zones_canvas_rects(canvas: ZonesCanvas, base: ZoneRect, inner: i64, work: ZoneRect) -> Vec<ZoneRect> {
+    let gap_lo = inner / 2
+    let gap_hi = inner - gap_lo
+    let out: Vec<ZoneRect> = Vec.with_capacity<ZoneRect>(canvas.zones.len())
+    for z in canvas.zones {
+        let ref_w = canvas.ref_width
+        let ref_h = canvas.ref_height
+        let raw_x1 = base.x + (base.width * z.x) / ref_w
+        let raw_x2 = base.x + (base.width * (z.x + z.width)) / ref_w
+        let raw_y1 = base.y + (base.height * z.y) / ref_h
+        let raw_y2 = base.y + (base.height * (z.y + z.height)) / ref_h
+        let on_left = z.x == 0
+        let on_top = z.y == 0
+        let on_right = z.x + z.width == ref_w
+        let on_bottom = z.y + z.height == ref_h
+        let x = raw_x1 + if on_left { 0 } else { gap_lo }
+        let right = raw_x2 - if on_right { 0 } else { gap_hi }
+        let y = raw_y1 + if on_top { 0 } else { gap_lo }
+        let bottom = raw_y2 - if on_bottom { 0 } else { gap_hi }
+        let raw = ZoneRect {
+            x,
+            y,
+            width: std.num.max(0, right - x),
+            height: std.num.max(0, bottom - y),
+        }
+        // Canvas zones are clamped to the base area inset by the outer gap so
+        // they can never escape the work area.
+        out.push(zone_rect_clamp(raw, base))
+    }
+    out
+}
+
+/// Zone rectangles in zone-index order. Invalid layouts return an empty list.
+/// Work areas with negative coordinates work; zero-sized work areas yield
+/// zero-sized rects on their origin. `dpi` scales both gaps (96 DPI = 1x).
+priv fn zones_rects(
+    layout: ZonesLayout,
+    work_area: ZoneRect,
+    dpi: u32,
+    outer_gap: i64,
+    inner_gap: i64,
+) -> Vec<ZoneRect> {
+    let out: Vec<ZoneRect> = []
+    if !zones_layout_valid(layout) || !zones_rect_sane(work_area) {
+        // Reject hostile/corrupt geometry instead of overflowing arithmetic.
+        return out
+    }
+    let work = work_area
+    let work_w = work.width
+    let work_h = work.height
+    let outer = zones_scale_gap(outer_gap, dpi)
+    let inner = zones_scale_gap(inner_gap, dpi)
+    let ox = std.num.min(outer, work_w / 2)
+    let oy = std.num.min(outer, work_h / 2)
+    let base = ZoneRect {
+        x: work.x + ox,
+        y: work.y + oy,
+        width: work_w - 2 * ox,
+        height: work_h - 2 * oy,
+    }
+    match layout.model {
+        .Grid { grid } => zones_grid_rects(grid, base, inner, work),
+        .Canvas { canvas } => zones_canvas_rects(canvas, base, inner, work),
+    }
+}

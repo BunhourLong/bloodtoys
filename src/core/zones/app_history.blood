@@ -1,0 +1,201 @@
+namespace bloodtoys
+
+// Bounded per-app zone history: last zone (or joined zone selection) for an
+// app, window kind, monitor, desktop and layout. Entries are kept in recency
+// order (oldest first); recording an existing key moves it to the newest slot,
+// and once 1,000 entries exist the oldest entry is evicted first.
+
+@derive(Copy, Eq, Show)
+priv enum ZonesWindowKind {
+    Normal
+    Dialog
+    Popup
+    Tool
+    Other
+}
+
+@derive(Eq, Show)
+priv struct ZonesAppZone {
+    pub app: str
+    pub window_kind: ZonesWindowKind
+    pub monitor: ZonesMonitorIdentity
+    pub desktop: str
+    pub layout_id: str
+    pub zones: Vec<u64>
+}
+
+@derive(Eq, Show)
+priv struct ZonesAppHistory {
+    pub entries: Vec<ZonesAppZone>
+}
+
+priv fn zones_window_kind_str(kind: ZonesWindowKind) -> str {
+    match kind {
+        .Normal => "normal",
+        .Dialog => "dialog",
+        .Popup => "popup",
+        .Tool => "tool",
+        .Other => "other",
+    }
+}
+
+priv fn zones_window_kind_from_str(s: str) -> Option<ZonesWindowKind> {
+    if s == "normal" {
+        return .Some(.Normal)
+    }
+    if s == "dialog" {
+        return .Some(.Dialog)
+    }
+    if s == "popup" {
+        return .Some(.Popup)
+    }
+    if s == "tool" {
+        return .Some(.Tool)
+    }
+    if s == "other" {
+        return .Some(.Other)
+    }
+    .None
+}
+
+priv fn zones_app_history_new() -> ZonesAppHistory {
+    ZonesAppHistory { entries: Vec.new<ZonesAppZone>() }
+}
+
+priv fn zones_app_history_len(h: ZonesAppHistory) -> u64 {
+    h.entries.len()
+}
+
+priv fn zones_app_zone_same_key(
+    e: ZonesAppZone,
+    app: str,
+    window_kind: ZonesWindowKind,
+    monitor: ZonesMonitorIdentity,
+    desktop: str,
+    layout_id: str,
+) -> bool {
+    e.app == app && e.window_kind == window_kind && e.monitor == monitor && e.desktop == desktop && e.layout_id == layout_id
+}
+
+priv fn zones_app_zone_within(monitor: ZonesMonitorIdentity, app: str, desktop: str, layout_id: str, zones: [u64]) -> bool {
+    if !zones_text_bounded(app, ZONES_MAX_APP_BYTES) {
+        return false
+    }
+    if !zones_monitor_identity_valid(monitor) {
+        return false
+    }
+    if !zones_text_bounded(desktop, ZONES_MAX_DESKTOP_BYTES) {
+        return false
+    }
+    if !zones_text_bounded(layout_id, ZONES_MAX_ID_BYTES) {
+        return false
+    }
+    if zones.len() < ZONES_MIN_ZONES || zones.len() > ZONES_MAX_ZONES {
+        return false
+    }
+    for z in zones {
+        if z >= ZONES_MAX_ZONES {
+            return false
+        }
+    }
+    true
+}
+
+priv fn zones_app_zone_valid(e: ZonesAppZone) -> bool {
+    if !zones_app_zone_within(e.monitor, e.app, e.desktop, e.layout_id, e.zones.view_of()) {
+        return false
+    }
+    let i: u64 = 1
+    while i < e.zones.len() {
+        if e.zones[i] <= e.zones[i - 1] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Records the last zone selection for a key. Returns false (state unchanged)
+/// when the record is invalid. Evicts the oldest entry when full.
+priv fn zones_app_history_record(
+    mut h: ZonesAppHistory,
+    app: str,
+    window_kind: ZonesWindowKind,
+    monitor: ZonesMonitorIdentity,
+    desktop: str,
+    layout_id: str,
+    zones: [u64],
+) -> bool {
+    if !zones_app_zone_within(monitor, app, desktop, layout_id, zones) {
+        return false
+    }
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(zones.len())
+    for z in zones {
+        sorted.push(z)
+    }
+    sorted.sort_u64()
+    let unique: Vec<u64> = Vec.with_capacity<u64>(sorted.len())
+    for z in sorted {
+        if unique.len() == 0 || z != unique[unique.len() - 1] {
+            unique.push(z)
+        }
+    }
+    let fresh = ZonesAppZone {
+        app: app.clone(),
+        window_kind,
+        monitor: monitor.clone(),
+        desktop: desktop.clone(),
+        layout_id: layout_id.clone(),
+        zones: unique,
+    }
+    let existing = false
+    let kept: Vec<ZonesAppZone> = Vec.with_capacity<ZonesAppZone>(h.entries.len() + 1)
+    let i: u64 = 0
+    while i < h.entries.len() {
+        let e = h.entries[i]
+        if zones_app_zone_same_key(e, app, window_kind, monitor, desktop, layout_id) {
+            existing = true
+        } else {
+            kept.push(e.clone())
+        }
+        i += 1
+    }
+    h.entries = kept
+    if !existing && h.entries.len() >= ZONES_MAX_APP_HISTORY {
+        // Evict the oldest entry (front of the recency-ordered list).
+        let trim: Vec<ZonesAppZone> = Vec.with_capacity<ZonesAppZone>(h.entries.len() - 1)
+        let j: u64 = 1
+        while j < h.entries.len() {
+            trim.push(h.entries[j].clone())
+            j += 1
+        }
+        h.entries = trim
+    }
+    if h.entries.len() < ZONES_MAX_APP_HISTORY || existing {
+        h.entries.push(fresh)
+    }
+    true
+}
+
+priv fn zones_app_history_lookup(
+    h: ZonesAppHistory,
+    app: str,
+    window_kind: ZonesWindowKind,
+    monitor: ZonesMonitorIdentity,
+    desktop: str,
+    layout_id: str,
+) -> Option<Vec<u64>> {
+    let i: u64 = 0
+    while i < h.entries.len() {
+        let e = h.entries[i]
+        if zones_app_zone_same_key(e, app, window_kind, monitor, desktop, layout_id) {
+            let out: Vec<u64> = Vec.with_capacity<u64>(e.zones.len())
+            for z in e.zones {
+                out.push(z)
+            }
+            return .Some(out)
+        }
+        i += 1
+    }
+    .None
+}

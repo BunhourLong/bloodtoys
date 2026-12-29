@@ -1,0 +1,222 @@
+namespace bloodtoys
+
+// Layout assignment to monitor + desktop. When Windows changes a monitor id,
+// resolution falls back in a fixed order: exact identity -> same model and
+// serial -> same work-area size and position -> orientation default. A layout
+// assignment is never removed just because a monitor is absent.
+
+@derive(Eq, Show)
+priv struct ZonesMonitorIdentity {
+    pub model: str
+    pub serial: str
+    pub device_id: str
+    pub instance_id: str
+    pub number: i64
+}
+
+@derive(Eq, Show)
+priv struct ZonesAssignment {
+    pub layout_id: str
+    pub monitor: ZonesMonitorIdentity
+    pub desktop: str
+    pub work_area: Option<ZoneRect>
+}
+
+@derive(Copy, Eq, Show)
+priv enum ZonesMatchQuality {
+    Default
+    SizePosition
+    ModelSerial
+    Exact
+}
+
+@derive(Eq, Show)
+priv struct ZonesResolvedAssignment {
+    pub layout_id: Option<str>
+    pub quality: ZonesMatchQuality
+    pub assignment_index: Option<u64>
+}
+
+priv fn zones_monitor_identity_valid(m: ZonesMonitorIdentity) -> bool {
+    if !zones_text_bounded(m.device_id, ZONES_MAX_MONITOR_FIELD_BYTES) {
+        return false
+    }
+    if m.instance_id.len() > ZONES_MAX_MONITOR_FIELD_BYTES || !zones_text_clean(m.instance_id) {
+        return false
+    }
+    if m.serial.len() > ZONES_MAX_MONITOR_FIELD_BYTES || !zones_text_clean(m.serial) {
+        return false
+    }
+    if m.model.len() > ZONES_MAX_MONITOR_FIELD_BYTES || !zones_text_clean(m.model) {
+        return false
+    }
+    m.number >= 0
+}
+
+priv fn zones_assignment_work_area_valid(work_area: Option<ZoneRect>) -> bool {
+    match work_area {
+        .None => true,
+        .Some(r) => zones_rect_sane(r),
+    }
+}
+
+priv fn zones_assignment_fields_valid(
+    layout_id: str,
+    monitor: ZonesMonitorIdentity,
+    desktop: str,
+    work_area: Option<ZoneRect>,
+) -> bool {
+    if !zones_text_bounded(layout_id, ZONES_MAX_ID_BYTES) {
+        return false
+    }
+    if !zones_text_bounded(desktop, ZONES_MAX_DESKTOP_BYTES) {
+        return false
+    }
+    if !zones_monitor_identity_valid(monitor) {
+        return false
+    }
+    zones_assignment_work_area_valid(work_area)
+}
+
+priv fn zones_assignment_set(
+    mut assignments: Vec<ZonesAssignment>,
+    layout_id: str,
+    monitor: ZonesMonitorIdentity,
+    desktop: str,
+    work_area: Option<ZoneRect>,
+) -> bool {
+    if !zones_assignment_fields_valid(layout_id, monitor, desktop, work_area) {
+        return false
+    }
+    let i: u64 = 0
+    while i < assignments.len() {
+        if assignments[i].monitor == monitor && assignments[i].desktop == desktop {
+            assignments[i] = ZonesAssignment {
+                layout_id: layout_id.clone(),
+                monitor: monitor.clone(),
+                desktop: desktop.clone(),
+                work_area,
+            }
+            return true
+        }
+        i += 1
+    }
+    assignments.push(ZonesAssignment {
+        layout_id: layout_id.clone(),
+        monitor: monitor.clone(),
+        desktop: desktop.clone(),
+        work_area,
+    })
+    true
+}
+
+priv fn zones_assignment_remove(mut assignments: Vec<ZonesAssignment>, monitor: ZonesMonitorIdentity, desktop: str) -> bool {
+    let kept: Vec<ZonesAssignment> = Vec.with_capacity<ZonesAssignment>(assignments.len())
+    let removed = false
+    let i: u64 = 0
+    while i < assignments.len() {
+        let a = assignments[i]
+        if a.monitor == monitor && a.desktop == desktop {
+            removed = true
+        } else {
+            kept.push(a.clone())
+        }
+        i += 1
+    }
+    assignments = kept
+    removed
+}
+
+priv fn zones_model_serial_match(a: ZonesMonitorIdentity, b: ZonesMonitorIdentity) -> bool {
+    a.model.len() > 0 && b.model.len() > 0 && a.model == b.model && a.serial.len() > 0 && b.serial.len() > 0 && a.serial == b.serial
+}
+
+priv fn zones_size_position_match(stored: Option<ZoneRect>, current: ZoneRect) -> bool {
+    if current.width <= 0 || current.height <= 0 {
+        return false
+    }
+    match stored {
+        .Some(r) => r.width > 0 && r.height > 0 && r.x == current.x && r.y == current.y && r.width == current.width && r.height == current.height,
+        .None => false,
+    }
+}
+
+/// Resolves the layout for `monitor`/`desktop`/`work_area`, falling back to the
+/// default for `orientation` when no assignment record matches.
+priv fn zones_assignment_resolve(
+    assignments: [ZonesAssignment],
+    defaults: ZonesMonitorDefaults,
+    monitor: ZonesMonitorIdentity,
+    desktop: str,
+    work_area: ZoneRect,
+    orientation: ZonesOrientation,
+) -> ZonesResolvedAssignment {
+    let best_rank: u64 = 0
+    let best_idx: u64 = 0
+    let i: u64 = 0
+    while i < assignments.len() {
+        let a = assignments[i]
+        if a.desktop == desktop {
+            let rank: u64 = if a.monitor == monitor {
+                3
+            } else if zones_model_serial_match(a.monitor, monitor) {
+                2
+            } else if zones_size_position_match(a.work_area, work_area) {
+                1
+            } else {
+                0
+            }
+            if rank > best_rank {
+                best_rank = rank
+                best_idx = i
+            }
+        }
+        i += 1
+    }
+    if best_rank == 3 {
+        return ZonesResolvedAssignment {
+            layout_id: .Some(assignments[best_idx].layout_id.clone()),
+            quality: .Exact,
+            assignment_index: .Some(best_idx),
+        }
+    }
+    if best_rank == 2 {
+        return ZonesResolvedAssignment {
+            layout_id: .Some(assignments[best_idx].layout_id.clone()),
+            quality: .ModelSerial,
+            assignment_index: .Some(best_idx),
+        }
+    }
+    if best_rank == 1 {
+        return ZonesResolvedAssignment {
+            layout_id: .Some(assignments[best_idx].layout_id.clone()),
+            quality: .SizePosition,
+            assignment_index: .Some(best_idx),
+        }
+    }
+    ZonesResolvedAssignment {
+        layout_id: zones_monitor_defaults_get(defaults, orientation),
+        quality: .Default,
+        assignment_index: .None,
+    }
+}
+
+/// Indices of assignment records whose monitor is not in `present`. These
+/// records stay untouched (a monitor may be temporarily disconnected).
+priv fn zones_assignment_missing(assignments: [ZonesAssignment], present: [ZonesMonitorIdentity]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(assignments.len())
+    let i: u64 = 0
+    while i < assignments.len() {
+        let a = assignments[i]
+        let found = for p in present {
+            if a.monitor == p {
+                break true
+            }
+        } else { false }
+        if !found {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}

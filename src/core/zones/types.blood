@@ -1,0 +1,203 @@
+namespace bloodtoys
+
+// Pure zones engine geometry primitives and shared limits. No IO, no Win32,
+// no UI: everything under src/core/zones is deterministic and host-free except
+// the small portable layout-file helpers in store_file.blood.
+
+priv const ZONES_MIN_ZONES: u64 = 1
+priv const ZONES_MAX_ZONES: u64 = 128
+priv const ZONES_PERCENT_SCALE: u64 = 10_000
+priv const ZONES_MIN_GAP: i64 = 0
+priv const ZONES_MAX_GAP: i64 = 200
+priv const ZONES_DEFAULT_SENSITIVITY_RADIUS: i64 = 20
+priv const ZONES_MIN_ZONE_SIZE: i64 = 16
+priv const ZONES_MAX_CANVAS_REF: i64 = 65_535
+priv const ZONES_MAX_GRID_DIM: u64 = 128
+priv const ZONES_MAX_GRID_CELLS: u64 = 4_096
+priv const ZONES_DEFAULT_SPACING: i64 = 16
+priv const ZONES_DEFAULT_ZONE_COUNT: u64 = 3
+priv const ZONES_MAX_APP_HISTORY: u64 = 1_000
+priv const ZONES_MAX_TILING_LEAVES: u64 = 128
+priv const ZONES_MAX_FILE_BYTES: u64 = 8_388_608
+priv const ZONES_MAX_LINE_BYTES: u64 = 1_048_576
+priv const ZONES_MAX_NAME_BYTES: u64 = 256
+priv const ZONES_MAX_ID_BYTES: u64 = 128
+priv const ZONES_MAX_APP_BYTES: u64 = 2_048
+priv const ZONES_MAX_MONITOR_FIELD_BYTES: u64 = 512
+priv const ZONES_MAX_DESKTOP_BYTES: u64 = 128
+// Generous screen-sanity bounds used by geometry math so hostile coordinates
+// cannot overflow i64 arithmetic while real monitor layouts fit easily.
+priv const ZONES_MAX_WORK_DIM: i64 = 10_000_000
+priv const ZONES_MAX_WORK_ORIGIN: i64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+priv struct ZonePoint {
+    pub x: i64
+    pub y: i64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ZoneSize {
+    pub width: i64
+    pub height: i64
+}
+
+@derive(Copy, Eq, Show)
+priv struct ZoneRect {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+}
+
+@derive(Eq, Show)
+priv struct ZonesHotkey {
+    pub layout_id: str
+    pub key: u64
+}
+
+priv fn zones_rect_sane(r: ZoneRect) -> bool {
+    r.width >= 0 && r.height >= 0 && r.width <= ZONES_MAX_WORK_DIM && r.height <= ZONES_MAX_WORK_DIM && r.x >= -ZONES_MAX_WORK_ORIGIN && r.x <= ZONES_MAX_WORK_ORIGIN && r.y >= -ZONES_MAX_WORK_ORIGIN && r.y <= ZONES_MAX_WORK_ORIGIN
+}
+
+priv fn zone_rect_right(r: ZoneRect) -> i64 {
+    r.x.saturating_add(r.width)
+}
+
+priv fn zone_rect_bottom(r: ZoneRect) -> i64 {
+    r.y.saturating_add(r.height)
+}
+
+priv fn zone_rect_center_x(r: ZoneRect) -> i64 {
+    r.x.saturating_add(r.width / 2)
+}
+
+priv fn zone_rect_center_y(r: ZoneRect) -> i64 {
+    r.y.saturating_add(r.height / 2)
+}
+
+/// Area in square pixels; degenerate/empty rects have area 0. Widths are
+/// clamped to sane screen limits by callers, so the u64 product cannot overflow.
+priv fn zone_rect_area(r: ZoneRect) -> u64 {
+    if r.width <= 0 || r.height <= 0 {
+        return 0
+    }
+    let w = if r.width > 1_000_000_000 { 1_000_000_000 } else { r.width }
+    let h = if r.height > 1_000_000_000 { 1_000_000_000 } else { r.height }
+    w.to_u64() * h.to_u64()
+}
+
+priv fn zone_rect_is_empty(r: ZoneRect) -> bool {
+    r.width <= 0 || r.height <= 0
+}
+
+/// Half-open containment: [left, right) x [top, bottom).
+priv fn zone_rect_contains(r: ZoneRect, p: ZonePoint) -> bool {
+    p.x >= r.x && p.x < zone_rect_right(r) && p.y >= r.y && p.y < zone_rect_bottom(r)
+}
+
+/// True when the open interiors intersect with positive area. Touching edges
+/// do not count as overlap.
+priv fn zone_rect_intersects(a: ZoneRect, b: ZoneRect) -> bool {
+    if zone_rect_is_empty(a) || zone_rect_is_empty(b) {
+        return false
+    }
+    let left = std.num.max(a.x, b.x)
+    let top = std.num.max(a.y, b.y)
+    let right = std.num.min(zone_rect_right(a), zone_rect_right(b))
+    let bottom = std.num.min(zone_rect_bottom(a), zone_rect_bottom(b))
+    right > left && bottom > top
+}
+
+priv fn zone_rect_intersection(a: ZoneRect, b: ZoneRect) -> Option<ZoneRect> {
+    let left = std.num.max(a.x, b.x)
+    let top = std.num.max(a.y, b.y)
+    let right = std.num.min(zone_rect_right(a), zone_rect_right(b))
+    let bottom = std.num.min(zone_rect_bottom(a), zone_rect_bottom(b))
+    if right <= left || bottom <= top {
+        return .None
+    }
+    .Some(ZoneRect { x: left, y: top, width: right - left, height: bottom - top })
+}
+
+priv fn zone_rect_union(a: ZoneRect, b: ZoneRect) -> ZoneRect {
+    let left = std.num.min(a.x, b.x)
+    let top = std.num.min(a.y, b.y)
+    let right = std.num.max(zone_rect_right(a), zone_rect_right(b))
+    let bottom = std.num.max(zone_rect_bottom(a), zone_rect_bottom(b))
+    ZoneRect { x: left, y: top, width: std.num.max(0, right - left), height: std.num.max(0, bottom - top) }
+}
+
+/// Intersects `r` with `bounds` and clamps every edge into the bounds; a rect
+/// outside the bounds becomes a zero-size rect on the nearest boundary.
+priv fn zone_rect_clamp(r: ZoneRect, bounds: ZoneRect) -> ZoneRect {
+    let bx1 = bounds.x
+    let by1 = bounds.y
+    let bx2 = zone_rect_right(bounds)
+    let by2 = zone_rect_bottom(bounds)
+    if bx2 < bx1 {
+        return ZoneRect { x: bx1, y: by1, width: 0, height: 0 }
+    }
+    if by2 < by1 {
+        return ZoneRect { x: bx1, y: by1, width: 0, height: 0 }
+    }
+    let x1 = std.num.clamp(r.x, bx1, bx2)
+    let y1 = std.num.clamp(r.y, by1, by2)
+    let r_x2 = r.x.saturating_add(std.num.max(0, r.width))
+    let r_y2 = r.y.saturating_add(std.num.max(0, r.height))
+    let x2 = std.num.clamp(r_x2, bx1, bx2)
+    let y2 = std.num.clamp(r_y2, by1, by2)
+    let w = std.num.max(0, x2 - x1)
+    let h = std.num.max(0, y2 - y1)
+    ZoneRect { x: x1, y: y1, width: w, height: h }
+}
+
+/// Strings we persist must not contain NUL bytes and must be valid UTF-8.
+priv fn zones_text_clean(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return false
+        }
+        i += 1
+    }
+    if std.text.is_ascii(s) {
+        return true
+    }
+    let bytes = std.bytes.of_str(s)
+    std.bytes.is_valid_utf8(bytes.view_of())
+}
+
+priv fn zones_text_bounded(s: str, max_bytes: u64) -> bool {
+    s.len() > 0 && s.len() <= max_bytes && zones_text_clean(s)
+}
+
+priv fn zones_is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// Canonical 8-4-4-4-12 hex UUID, case-insensitive. Both the plain form and
+/// the braced form written by PowerToys' StringFromCLSID are accepted; the
+/// original string is preserved when storing it.
+priv fn zones_uuid_valid(s: str) -> bool {
+    let core = s
+    if s.len() == 38 && s.byte(0) == 123u8 && s.byte(37) == 125u8 {
+        core = s[1u64..37u64]
+    }
+    if core.len() != 36 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 36 {
+        let b = core.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45u8 {
+                return false
+            }
+        } else if !zones_is_hex_digit(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}

@@ -1,0 +1,345 @@
+namespace bloodtoys
+
+// Tiling tree tests: split, remove, resize, balance and rect layout proofs.
+
+fn zt_find_window(rects: [ZonesTileRect], window: str) -> Option<ZoneRect> {
+    for r in rects {
+        if r.window == window {
+            return .Some(r.rect)
+        }
+    }
+    .None
+}
+
+test "zones tiling split directions and window order" {
+    let t = zones_tiling_new("w0")
+    assert zones_tiling_leaf_count(t) == 1
+    assert zones_tiling_contains(t, "w0")
+    assert !zones_tiling_contains(t, "w1")
+    assert zones_tiling_split(mut t, "w0", "w1", .Right)
+    assert zones_tiling_leaf_count(t) == 2
+    let w = zones_tiling_windows(t)
+    assert w.len() == 2
+    assert w[0] == "w0"
+    assert w[1] == "w1"
+    // Splitting left puts the new window first (left).
+    let t2 = zones_tiling_new("a")
+    assert zones_tiling_split(mut t2, "a", "b", .Left)
+    let w2 = zones_tiling_windows(t2)
+    assert w2[0] == "b"
+    assert w2[1] == "a"
+    // Down/Up are row splits with the same first/second convention.
+    let t3 = zones_tiling_new("top")
+    assert zones_tiling_split(mut t3, "top", "bottom", .Down)
+    let r3 = zones_tiling_rects(t3, ZoneRect { x: 0, y: 0, width: 1000, height: 600 }, 0)
+    assert r3.len() == 2
+    let top = zt_find_window(r3.view_of(), "top")
+    let bottom = zt_find_window(r3.view_of(), "bottom")
+    match top {
+        .Some(r) => {
+            assert r.y == 0
+            assert r.height == 300
+        }
+        .None => assert false,
+    }
+    match bottom {
+        .Some(r) => {
+            assert r.y == 300
+            assert r.height == 300
+        }
+        .None => assert false,
+    }
+    let t4 = zones_tiling_new("bottom")
+    assert zones_tiling_split(mut t4, "bottom", "top", .Up)
+    let w4 = zones_tiling_windows(t4)
+    assert w4[0] == "top"
+    assert w4[1] == "bottom"
+    // Duplicate windows and invalid inputs are rejected.
+    assert !zones_tiling_split(mut t, "w0", "w1", .Right)
+    assert !zones_tiling_split(mut t, "missing", "w2", .Right)
+    assert !zones_tiling_split(mut t, "w1", "", .Right)
+}
+
+test "zones tiling split respects the 128-leaf limit" {
+    let t = zones_tiling_new("w0")
+    let i: u64 = 1
+    while i < 128 {
+        let name = std.text.with_capacity(8)
+        name.push("w")
+        std.text.push_u64(mut name, i)
+        let prev = std.text.with_capacity(8)
+        prev.push("w")
+        std.text.push_u64(mut prev, i - 1)
+        assert zones_tiling_split(mut t, prev, name, .Right)
+        i += 1
+    }
+    assert zones_tiling_leaf_count(t) == 128
+    assert !zones_tiling_split(mut t, "w0", "w128", .Right)
+}
+
+test "zones tiling remove collapses parent and prunes nodes" {
+    let t = zones_tiling_new("a")
+    assert zones_tiling_split(mut t, "a", "b", .Right)
+    assert zones_tiling_split(mut t, "a", "c", .Down)
+    // Root Columns(first=a-subtree, second=b); a-subtree Rows(a, c).
+    assert zones_tiling_leaf_count(t) == 3
+    let area = ZoneRect { x: 0, y: 0, width: 1000, height: 600 }
+    let rects = zones_tiling_rects(t, area, 0)
+    assert rects.len() == 3
+    // Remove c: a-subtree collapses to leaf a, still inside root.
+    assert zones_tiling_remove(mut t, "c")
+    assert zones_tiling_leaf_count(t) == 2
+    assert !zones_tiling_contains(t, "c")
+    let w = zones_tiling_windows(t)
+    assert w[0] == "a"
+    assert w[1] == "b"
+    let r2 = zones_tiling_rects(t, area, 0)
+    assert r2.len() == 2
+    assert zt_find_window(r2.view_of(), "a").is_some()
+    assert zt_find_window(r2.view_of(), "b").is_some()
+    // Remove a: b takes over the full area.
+    assert zones_tiling_remove(mut t, "a")
+    assert zones_tiling_leaf_count(t) == 1
+    let r1 = zones_tiling_rects(t, area, 0)
+    assert r1.len() == 1
+    assert r1[0].window == "b"
+    assert r1[0].rect.x == 0
+    assert r1[0].rect.width == 1000
+    assert r1[0].rect.height == 600
+    // Remove the last leaf: empty tree.
+    assert zones_tiling_remove(mut t, "b")
+    assert zones_tiling_leaf_count(t) == 0
+    assert zones_tiling_rects(t, area, 0).len() == 0
+    assert zones_tiling_windows(t).len() == 0
+    assert !zones_tiling_remove(mut t, "b")
+    assert !zones_tiling_contains(t, "missing")
+}
+
+test "zones tiling resize moves the nearest matching split and clamps" {
+    let t = zones_tiling_new("a")
+    assert zones_tiling_split(mut t, "a", "b", .Right)
+    let area = ZoneRect { x: 0, y: 0, width: 1000, height: 600 }
+    // Move the columns boundary right by +1000 (10%): a gets 600, b 400.
+    assert zones_tiling_resize(mut t, "a", .Right, 1000)
+    let r = zones_tiling_rects(t, area, 0)
+    match zt_find_window(r.view_of(), "a") {
+        .Some(ra) => assert ra.width == 600,
+        .None => assert false,
+    }
+    // Moving the same boundary left by 1000 restores 5000.
+    assert zones_tiling_resize(mut t, "b", .Left, 1000)
+    let r2 = zones_tiling_rects(t, area, 0)
+    match zt_find_window(r2.view_of(), "a") {
+        .Some(ra) => assert ra.width == 500,
+        .None => assert false,
+    }
+    // No matching ancestor axis: Up/Down on a Columns-only tree does nothing.
+    assert !zones_tiling_resize(mut t, "a", .Up, 500)
+    // Clamp to 5%..95%.
+    assert zones_tiling_resize(mut t, "a", .Right, 9000)
+    let r3 = zones_tiling_rects(t, area, 0)
+    match zt_find_window(r3.view_of(), "a") {
+        .Some(ra) => assert ra.width == 950,
+        .None => assert false,
+    }
+    assert zones_tiling_resize(mut t, "a", .Left, 9000)
+    let r4 = zones_tiling_rects(t, area, 0)
+    match zt_find_window(r4.view_of(), "a") {
+        .Some(ra) => assert ra.width == 50,
+        .None => assert false,
+    }
+    // Invalid window.
+    assert !zones_tiling_resize(mut t, "missing", .Right, 100)
+}
+
+test "zones tiling balance splits space equally per leaf" {
+    let t = zones_tiling_new("a")
+    assert zones_tiling_split(mut t, "a", "b", .Right)
+    assert zones_tiling_split(mut t, "b", "c", .Right)
+    // Skew the ratios before balancing.
+    assert zones_tiling_resize(mut t, "a", .Right, 3000)
+    assert zones_tiling_resize(mut t, "b", .Right, 3000)
+    assert zones_tiling_balance(mut t)
+    let area = ZoneRect { x: 0, y: 0, width: 999, height: 600 }
+    let rects = zones_tiling_rects(t, area, 0)
+    assert rects.len() == 3
+    // Every leaf gets roughly a third of the width; the last boundary absorbs rounding.
+    match zt_find_window(rects.view_of(), "a") {
+        .Some(ra) => assert ra.width == 332,
+        .None => assert false,
+    }
+    let total: u64 = 0
+    for rr in rects {
+        total += zone_rect_area(rr.rect)
+        assert rr.rect.x >= 0
+        assert rr.rect.y >= 0
+        assert zone_rect_right(rr.rect) <= 999
+        assert zone_rect_bottom(rr.rect) <= 600
+    }
+    assert total == zone_rect_area(area)
+    // Balance on an empty tree is a no-op returning false.
+    let empty = zones_tiling_empty()
+    assert !zones_tiling_balance(mut empty)
+}
+
+test "zones tiling rects honour gaps and never leave the area" {
+    let t = zones_tiling_new("a")
+    assert zones_tiling_split(mut t, "a", "b", .Right)
+    assert zones_tiling_split(mut t, "a", "c", .Down)
+    let area = ZoneRect { x: -100, y: 40, width: 1000, height: 600 }
+    let r = zones_tiling_rects(t, area, 20)
+    assert r.len() == 3
+    let i: u64 = 0
+    while i < r.len() {
+        let ri = r[i].rect
+        assert ri.x >= area.x
+        assert ri.y >= area.y
+        assert zone_rect_right(ri) <= zone_rect_right(area)
+        assert zone_rect_bottom(ri) <= zone_rect_bottom(area)
+        let j: u64 = i + 1
+        while j < r.len() {
+            assert !zone_rect_intersects(ri, r[j].rect)
+            j += 1
+        }
+        i += 1
+    }
+    // The gap between a and b is 20, and between a and c is 20.
+    let ra = zt_find_window(r.view_of(), "a") ?? area
+    let rb = zt_find_window(r.view_of(), "b") ?? area
+    let rc = zt_find_window(r.view_of(), "c") ?? area
+    assert rb.x - zone_rect_right(ra) == 20
+    assert rc.y - zone_rect_bottom(ra) == 20
+}
+
+fn zt_next_rand(state: u64) -> u64 {
+    let s = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+test "zones tiling property random split remove resize balance keeps leaves and coverage" (seed: u64) {
+    let state = if seed == 0 { 0x1234_5678_9abc_def1u64 } else { seed.wrapping_mul(0x1234_5678_9abc_def1u64) }
+    let area = ZoneRect { x: 0, y: 0, width: 1920, height: 1080 }
+    let mut_s = state
+    let t = zones_tiling_new("w0")
+    let next_id: u64 = 1
+    let op: u64 = 0
+    while op < 80 {
+        mut_s = zt_next_rand(mut_s)
+        let choice = mut_s % 100
+        if choice < 45 {
+            // Split a random existing window if below the leaf cap.
+            if zones_tiling_leaf_count(t) < 128 {
+                let wins = zones_tiling_windows(t)
+                if wins.len() > 0 {
+                    let target = wins[(mut_s / 7) % wins.len()].clone()
+                    let name = std.text.with_capacity(8)
+                    name.push("w")
+                    std.text.push_u64(mut name, next_id)
+                    let dir: ZonesMoveDir = match (mut_s / 13) % 4 {
+                        0 => .Left,
+                        1 => .Right,
+                        2 => .Up,
+                        _ => .Down,
+                    }
+                    assert zones_tiling_split(mut t, target, name, dir)
+                    next_id += 1
+                }
+            }
+        } else if choice < 65 {
+            // Remove a random window.
+            let wins = zones_tiling_windows(t)
+            if wins.len() > 0 {
+                let target = wins[(mut_s / 11) % wins.len()].clone()
+                assert zones_tiling_remove(mut t, target)
+            }
+        } else if choice < 90 {
+            // Resize a random window in a random direction.
+            let wins = zones_tiling_windows(t)
+            if wins.len() > 0 {
+                let target = wins[(mut_s / 17) % wins.len()].clone()
+                let dir: ZonesMoveDir = match (mut_s / 19) % 4 {
+                    0 => .Left,
+                    1 => .Right,
+                    2 => .Up,
+                    _ => .Down,
+                }
+                let delta = ((mut_s / 23) % 30).to_i64() * 100 - 1500
+                let _ = zones_tiling_resize(mut t, target, dir, delta)
+            }
+        } else {
+            if zones_tiling_leaf_count(t) > 0 {
+                assert zones_tiling_balance(mut t)
+            }
+        }
+        // Invariants after every operation.
+        let wins = zones_tiling_windows(t)
+        let count = zones_tiling_leaf_count(t)
+        assert count == wins.len()
+        // Unique windows.
+        let i: u64 = 0
+        while i < wins.len() {
+            let j: u64 = i + 1
+            while j < wins.len() {
+                assert wins[i] != wins[j]
+                j += 1
+            }
+            i += 1
+        }
+        // Rects cover the area without overlap (gap 0).
+        let rects = zones_tiling_rects(t, area, 0)
+        assert rects.len() == count
+        let total: u64 = 0
+        let a: u64 = 0
+        while a < rects.len() {
+            let ra = rects[a].rect
+            assert ra.x >= area.x
+            assert ra.y >= area.y
+            assert zone_rect_right(ra) <= zone_rect_right(area)
+            assert zone_rect_bottom(ra) <= zone_rect_bottom(area)
+            assert ra.width >= 0
+            assert ra.height >= 0
+            total += zone_rect_area(ra)
+            let b: u64 = a + 1
+            while b < rects.len() {
+                assert !zone_rect_intersects(ra, rects[b].rect)
+                b += 1
+            }
+            a += 1
+        }
+        if count > 0 {
+            assert total == zone_rect_area(area)
+        } else {
+            assert total == 0
+        }
+        if count == 0 {
+            // Restart a fresh tree occasionally.
+            t = zones_tiling_new("restart")
+        }
+        op += 1
+    }
+}
+
+test "zones tiling resize clamps extreme deltas and rejects hostile area" {
+    let t = zones_tiling_new("a")
+    assert zones_tiling_split(mut t, "a", "b", .Right)
+    let area = ZoneRect { x: 0, y: 0, width: 1000, height: 600 }
+    // i64::MIN/MAX must not trap in negation or addition; they clamp to 5%..95%.
+    assert zones_tiling_resize(mut t, "a", .Right, std.i64.MIN)
+    let r1 = zones_tiling_rects(t, area, 0)
+    match zt_find_window(r1.view_of(), "a") {
+        .Some(ra) => assert ra.width == 50,
+        .None => assert false,
+    }
+    assert zones_tiling_resize(mut t, "a", .Right, std.i64.MAX)
+    let r2 = zones_tiling_rects(t, area, 0)
+    match zt_find_window(r2.view_of(), "a") {
+        .Some(ra) => assert ra.width == 950,
+        .None => assert false,
+    }
+    // Hostile work-area geometry returns no rects instead of overflowing.
+    let hostile = ZoneRect { x: std.i64.MAX, y: 0, width: 100, height: 100 }
+    assert zones_tiling_rects(t, hostile, 0).len() == 0
+}

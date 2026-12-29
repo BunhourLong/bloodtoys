@@ -1,0 +1,45 @@
+namespace bloodtoys
+
+// Zones engine benchmarks: `blood bench -k zones` runs the two hit-test shapes
+// over 128 zones. Setup (template validation, rectangle generation and point
+// selection) happens before the first b.step(); the loop itself is the
+// allocation-free hot path tested by the @budget probe in hit_tests.blood.
+
+priv fn zones_bench_rects_128() -> Vec<ZoneRect> {
+    let layout = zones_template_layout("bench-128", "Bench 128", .PriorityGrid, 128)
+    match layout {
+        .Some(l) => zones_rects(l, ZoneRect { x: 0, y: 0, width: 1920, height: 1080 }, 96, 16, 16),
+        .None => {
+            let empty: Vec<ZoneRect> = []
+            empty
+        }
+    }
+}
+
+pub fn bench_zones_hit_test_128(mut b: std.perf.Bencher) -> u64 {
+    let rects = zones_bench_rects_128()
+    assert rects.len() == 128
+    let internal = rects[0]
+    let point = ZonePoint { x: zone_rect_center_x(internal), y: zone_rect_center_y(internal) }
+    let acc: u64 = 0
+    while b.step() {
+        let hit = zones_hit_test(rects.view_of(), point, ZONES_DEFAULT_SENSITIVITY_RADIUS, .Smallest)
+        acc = acc.wrapping_add(hit.count).wrapping_add((zones_hit_at(hit, 0) ?? 0))
+    }
+    acc
+}
+
+pub fn bench_zones_hit_test_edge_128(mut b: std.perf.Bencher) -> u64 {
+    let rects = zones_bench_rects_128()
+    assert rects.len() == 128
+    let internal = rects[0]
+    // Point just inside the right edge of zone 0, within the 20 px radius of
+    // the neighbour in the next column.
+    let point = ZonePoint { x: zone_rect_right(internal) - 4, y: zone_rect_center_y(internal) }
+    let acc: u64 = 0
+    while b.step() {
+        let hit = zones_hit_test(rects.view_of(), point, ZONES_DEFAULT_SENSITIVITY_RADIUS, .Smallest)
+        acc = acc.wrapping_add(hit.count).wrapping_add((zones_hit_at(hit, 0) ?? 0))
+    }
+    acc
+}

@@ -1,0 +1,187 @@
+namespace bloodtoys
+
+// Portable persistence for the zones store (C3): %APPDATA%\BloodToys\zones\
+// layouts.toml with atomic writes and a last-good .bak. Uses std.sys.Fs/Env only
+// (no Win32 FFI); BLOODTOYS_ZONES_FILE overrides the path for dev and tests.
+
+@derive(Copy, Eq, Show)
+priv enum ZonesLoadStatus {
+    Missing
+    Ok
+    RecoveredFromBackup
+    Corrupt
+}
+
+@derive(Eq, Show)
+priv struct ZonesStoreLoad {
+    pub store: ZonesStore
+    pub status: ZonesLoadStatus
+    pub can_save: bool
+    pub errors: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+priv enum ZonesReadStatus {
+    Missing
+    Ok
+    Unreadable
+}
+
+/// Pure path selection: explicit override wins; on Windows the file lives in
+/// %APPDATA%\BloodToys\zones\layouts.toml; elsewhere under the temp dir (or
+/// home dotdir fallback).
+priv fn zones_store_path_from(
+    override: Option<str>,
+    app_data: Option<str>,
+    tmp_dir: Option<str>,
+    home: Option<str>,
+    windows: bool,
+) -> str {
+    match override {
+        .Some(p) => p.clone(),
+        .None => if windows {
+            match app_data {
+                .Some(d) => "$d/BloodToys/zones/layouts.toml",
+                .None => "BloodToys/zones/layouts.toml",
+            }
+        } else {
+            match tmp_dir {
+                .Some(t) => "$t/bloodtoys/zones/layouts.toml",
+                .None => match home {
+                    .Some(h) => "$h/.bloodtoys/zones/layouts.toml",
+                    .None => "bloodtoys/zones/layouts.toml",
+                },
+            }
+        },
+    }
+}
+
+priv fn default_zones_path() -> str needs { std.sys.Env } {
+    let override = std.sys.Env.var("BLOODTOYS_ZONES_FILE")
+    let app = std.sys.Env.var("APPDATA")
+    let tmp = std.sys.Env.var("TMPDIR")
+    let home = std.sys.Env.var("HOME")
+    zones_store_path_from(override, app, tmp, home, std.os.target() is .Windows)
+}
+
+priv fn zones_read_text(path: str) -> (ZonesReadStatus, str) needs { std.sys.Fs } {
+    let res: Option<(ZonesReadStatus, str)> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, ZONES_MAX_FILE_BYTES)?
+        let text = std.text.from_utf8_slice(bytes.view_of())?
+        .Some((.Ok, text))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            .Some((.Missing, ""))
+        } else {
+            .None
+        },
+        std.Malformed { .. } => .None,
+    }
+    match res {
+        .Some((st, text)) => (st, text),
+        .None => (.Unreadable, ""),
+    }
+}
+
+/// Loads the zones store. Missing files are an empty store safe to save; a
+/// corrupt main file falls back to a valid `.bak` (status RecoveredFromBackup)
+/// or returns the valid records parsed so far (Corrupt). Both corrupt cases set
+/// can_save=false so callers never silently overwrite an invalid file.
+priv fn zones_file_load(path: str) -> ZonesStoreLoad needs { std.sys.Fs } {
+    let (st, text) = zones_read_text(path)
+    if st is .Missing {
+        return ZonesStoreLoad {
+            store: zones_store_new(),
+            status: .Missing,
+            can_save: true,
+            errors: Vec.new<str>(),
+        }
+    }
+    if st is .Ok {
+        let parsed = zones_store_parse(text)
+        if parsed.errors.len() == 0 {
+            return ZonesStoreLoad {
+                store: parsed.store,
+                status: .Ok,
+                can_save: true,
+                errors: Vec.new<str>(),
+            }
+        }
+        let bak_path = std.text.concat(path, ".bak")
+        let (bst, btext) = zones_read_text(bak_path)
+        if bst is .Ok {
+            let bparsed = zones_store_parse(btext)
+            if bparsed.errors.len() == 0 {
+                return ZonesStoreLoad {
+                    store: bparsed.store,
+                    status: .RecoveredFromBackup,
+                    can_save: false,
+                    errors: parsed.errors,
+                }
+            }
+        }
+        return ZonesStoreLoad {
+            store: parsed.store,
+            status: .Corrupt,
+            can_save: false,
+            errors: parsed.errors,
+        }
+    }
+    let errs: Vec<str> = ["zones file could not be read"]
+    let bak_path = std.text.concat(path, ".bak")
+    let (bst, btext) = zones_read_text(bak_path)
+    if bst is .Ok {
+        let bparsed = zones_store_parse(btext)
+        if bparsed.errors.len() == 0 {
+            return ZonesStoreLoad {
+                store: bparsed.store,
+                status: .RecoveredFromBackup,
+                can_save: false,
+                errors: errs,
+            }
+        }
+    }
+    ZonesStoreLoad { store: zones_store_new(), status: .Corrupt, can_save: false, errors: errs }
+}
+
+/// Atomically saves a valid store, first copying the previous valid main file
+/// to `<path>.bak` (a corrupt main never replaces the last-good backup). Returns
+/// false on invalid store, oversized text or IO error, leaving prior files intact.
+priv fn zones_file_save(path: str, store: ZonesStore) -> bool needs { std.sys.Fs } {
+    match zones_store_validate(store) {
+        .Some(_) => return false,
+        .None => (),
+    }
+    let text = zones_store_serialize(store)
+    if text.len() > ZONES_MAX_FILE_BYTES {
+        return false
+    }
+    let ok = try {
+        let parent: Option<str> = try {
+            .Some(std.path.parent(path)?.clone())
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match parent {
+            .Some(p) => if p.len() > 0u64 {
+                std.sys.Fs.make_dir_all(p)?
+            },
+            .None => (),
+        }
+        let (st, existing) = zones_read_text(path)
+        if st is .Ok {
+            let parsed = zones_store_parse(existing)
+            if parsed.errors.len() == 0 {
+                let bak = std.text.concat(path, ".bak")
+                let old_bytes = std.bytes.of_str(existing)
+                std.sys.Fs.write_atomic(bak, old_bytes)?
+            }
+        }
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}

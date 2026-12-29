@@ -1,0 +1,229 @@
+namespace bloodtoys
+
+// Keyboard / move selection tests: next/previous/index, spatial moves, wrap,
+// extend and crossing monitors.
+
+fn zm_grid_rects() -> Vec<ZoneRect> {
+    // 3 columns x 2 rows, 100 px each, 10 px gaps between zones.
+    let out: Vec<ZoneRect> = Vec.with_capacity<ZoneRect>(6)
+    let r: u64 = 0
+    while r < 2 {
+        let c: u64 = 0
+        while c < 3 {
+            out.push(ZoneRect { x: c.to_i64() * 110, y: r.to_i64() * 110, width: 100, height: 100 })
+            c += 1
+        }
+        r += 1
+    }
+    out
+}
+
+fn zm_monitors() -> Vec<ZonesMonitorLayout> {
+    // Two side-by-side 1000x800 monitors with a 2x2 layout each; second is portrait-ish.
+    let m1_rects: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 500, height: 400 },
+        ZoneRect { x: 500, y: 0, width: 500, height: 400 },
+        ZoneRect { x: 0, y: 400, width: 500, height: 400 },
+        ZoneRect { x: 500, y: 400, width: 500, height: 400 },
+    ]
+    let m2_rects: Vec<ZoneRect> = [
+        ZoneRect { x: 1000, y: 0, width: 1000, height: 800 },
+    ]
+    let out: Vec<ZonesMonitorLayout> = [
+        ZonesMonitorLayout { monitor_id: "left", work_area: ZoneRect { x: 0, y: 0, width: 1000, height: 800 }, rects: m1_rects },
+        ZonesMonitorLayout { monitor_id: "right", work_area: ZoneRect { x: 1000, y: 0, width: 1000, height: 800 }, rects: m2_rects },
+    ]
+    out
+}
+
+test "zones move next previous and by index with wrap setting" {
+    assert zones_move_next(0, 4, false) == .Some(1)
+    assert zones_move_next(2, 4, false) == .Some(3)
+    assert zones_move_next(3, 4, false).is_none()
+    assert zones_move_next(3, 4, true) == .Some(0)
+    assert zones_move_previous(1, 4, false) == .Some(0)
+    assert zones_move_previous(0, 4, false).is_none()
+    assert zones_move_previous(0, 4, true) == .Some(3)
+    assert zones_move_next(0, 1, false) == .Some(0)
+    assert zones_move_next(0, 1, true) == .Some(0)
+    assert zones_move_next(0, 0, true).is_none()
+    assert zones_move_next(4, 4, true).is_none()
+    // Direct index (0-based) must be in range; invalid indices return None.
+    assert zones_move_by_index(0, 4) == .Some(0)
+    assert zones_move_by_index(3, 4) == .Some(3)
+    assert zones_move_by_index(4, 4).is_none()
+    assert zones_move_by_index(0, 0).is_none()
+}
+
+test "zones move spatial directions pick the nearest neighbour" {
+    let rects = zm_grid_rects()
+    // Index layout: row0 = 0,1,2; row1 = 3,4,5.
+    assert zones_move_spatial(rects.view_of(), 0, .Right, false) == .Some(1)
+    assert zones_move_spatial(rects.view_of(), 1, .Right, false) == .Some(2)
+    assert zones_move_spatial(rects.view_of(), 0, .Down, false) == .Some(3)
+    assert zones_move_spatial(rects.view_of(), 4, .Up, false) == .Some(1)
+    assert zones_move_spatial(rects.view_of(), 4, .Left, false) == .Some(3)
+    // No zone in that direction without wrap.
+    assert zones_move_spatial(rects.view_of(), 2, .Right, false).is_none()
+    assert zones_move_spatial(rects.view_of(), 3, .Left, false).is_none()
+    assert zones_move_spatial(rects.view_of(), 0, .Up, false).is_none()
+    assert zones_move_spatial(rects.view_of(), 2, .Down, false) == .Some(5)
+    // Invalid source or empty layout.
+    assert zones_move_spatial(rects.view_of(), 6, .Right, false).is_none()
+    let empty: Vec<ZoneRect> = []
+    assert zones_move_spatial(empty.view_of(), 0, .Right, false).is_none()
+}
+
+test "zones move spatial wraps within the layout" {
+    let rects = zm_grid_rects()
+    assert zones_move_spatial(rects.view_of(), 2, .Right, true) == .Some(0)
+    assert zones_move_spatial(rects.view_of(), 3, .Left, true) == .Some(5)
+    assert zones_move_spatial(rects.view_of(), 0, .Up, true) == .Some(3)
+    assert zones_move_spatial(rects.view_of(), 5, .Down, true) == .Some(2)
+}
+
+test "zones move spatial handles merged zones and wrapping deterministically" {
+    // One tall zone on the left (index 0), two stacked on the right (1, 2).
+    let rects: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: 0, width: 100, height: 200 },
+        ZoneRect { x: 110, y: 0, width: 100, height: 95 },
+        ZoneRect { x: 110, y: 105, width: 100, height: 95 },
+    ]
+    let a = zones_move_spatial(rects.view_of(), 0, .Right, false)
+    assert a == .Some(2)
+    let b = zones_move_spatial(rects.view_of(), 1, .Left, false)
+    assert b == .Some(0)
+    let c = zones_move_spatial(rects.view_of(), 2, .Left, false)
+    assert c == .Some(0)
+    // Repeated calls return the same answer.
+    let first = zones_move_spatial(rects.view_of(), 0, .Right, true)
+    let second = zones_move_spatial(rects.view_of(), 0, .Right, true)
+    assert first == second
+    // Permuting the input order (with indices remapped) yields the same geometry:
+    // the bottom-right zone is index 0 in the permuted list.
+    let permuted: Vec<ZoneRect> = [rects[2], rects[0], rects[1]]
+    let target = zones_move_spatial(permuted.view_of(), 1, .Right, false)
+    assert target == .Some(0)
+}
+
+test "zones extend adds neighbouring zones in a direction" {
+    let rects = zm_grid_rects()
+    // Extend right from zone 0 adds zone 1.
+    let r = zones_extend(rects.view_of(), [0u64], .Right)
+    assert r.len() == 2
+    assert r[0] == 0
+    assert r[1] == 1
+    // Extending the same selection again adds zone 2.
+    let r2 = zones_extend(rects.view_of(), [0u64, 1u64], .Right)
+    assert r2.len() == 3
+    assert r2[0] == 0
+    assert r2[1] == 1
+    assert r2[2] == 2
+    // Extend down from the top row adds the bottom row neighbours under the selection span.
+    let d = zones_extend(rects.view_of(), [0u64, 1u64], .Down)
+    assert d.len() == 4
+    assert d[0] == 0
+    assert d[1] == 1
+    assert d[2] == 3
+    assert d[3] == 4
+    // No neighbour in that direction leaves the selection unchanged.
+    let none = zones_extend(rects.view_of(), [2u64], .Right)
+    assert none.len() == 1
+    assert none[0] == 2
+    let empty_sel: Vec<u64> = []
+    let e = zones_extend(rects.view_of(), empty_sel.view_of(), .Left)
+    assert e.len() == 0
+    // Invalid indices are ignored safely.
+    let bad = zones_extend(rects.view_of(), [99u64], .Right)
+    assert bad.len() == 0
+}
+
+test "zones move across monitors moves inside first then crosses at the edge" {
+    let monitors = zm_monitors()
+    // Inside monitor 0, moving right from zone 3 (bottom-left) goes to zone 4? Wait layout 2x2:
+    // index 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right.
+    assert zones_move_monitors(monitors.view_of(), 0, 0, .Right, false) == .Some(ZonesTarget { monitor: 0, zone: 1 })
+    assert zones_move_monitors(monitors.view_of(), 0, 0, .Down, false) == .Some(ZonesTarget { monitor: 0, zone: 2 })
+    // Right edge of monitor 0 crosses to the only zone on monitor 1.
+    assert zones_move_monitors(monitors.view_of(), 0, 1, .Right, false) == .Some(ZonesTarget { monitor: 1, zone: 0 })
+    assert zones_move_monitors(monitors.view_of(), 0, 3, .Right, false) == .Some(ZonesTarget { monitor: 1, zone: 0 })
+    // Monitor 1 has one zone; moving right at its edge fails without wrap and crosses back with wrap.
+    assert zones_move_monitors(monitors.view_of(), 1, 0, .Right, false).is_none()
+    let wrapped = zones_move_monitors(monitors.view_of(), 1, 0, .Right, true)
+    assert wrapped.is_some()
+    match wrapped {
+        .Some(t) => {
+            assert t.monitor == 0
+            assert t.zone < 4
+        }
+        .None => assert false,
+    }
+    // Moving left from monitor 1 crosses to monitor 0 at the nearest vertical position.
+    // The mapped y is the row boundary (400); the half-open lower row wins.
+    let left = zones_move_monitors(monitors.view_of(), 1, 0, .Left, false)
+    match left {
+        .Some(t) => {
+            assert t.monitor == 0
+            assert t.zone == 3
+        }
+        .None => assert false,
+    }
+}
+
+test "zones move across negative coordinate and portrait monitors deterministically" {
+    // Two monitors with mixed geometry: left monitor negative x and portrait,
+    // right monitor landscape higher up.
+    let left_rects: Vec<ZoneRect> = [
+        ZoneRect { x: -1080, y: 0, width: 1080, height: 960 },
+        ZoneRect { x: -1080, y: 960, width: 1080, height: 960 },
+    ]
+    let right_rects: Vec<ZoneRect> = [
+        ZoneRect { x: 0, y: -200, width: 960, height: 1280 },
+        ZoneRect { x: 960, y: -200, width: 960, height: 1280 },
+    ]
+    let monitors: Vec<ZonesMonitorLayout> = [
+        ZonesMonitorLayout { monitor_id: "left", work_area: ZoneRect { x: -1080, y: 0, width: 1080, height: 1920 }, rects: left_rects },
+        ZonesMonitorLayout { monitor_id: "right", work_area: ZoneRect { x: 0, y: -200, width: 1920, height: 1280 }, rects: right_rects },
+    ]
+    let cross = zones_move_monitors(monitors.view_of(), 0, 1, .Right, false)
+    match cross {
+        .Some(t) => {
+            assert t.monitor == 1
+            // Source zone is bottom half of left monitor; mapped y enters the
+            // left zone of the right monitor.
+            assert t.zone == 0
+        }
+        .None => assert false,
+    }
+    // Repeatably identical.
+    let again = zones_move_monitors(monitors.view_of(), 0, 1, .Right, false)
+    assert cross == again
+    // Permuting monitor order with remapped source returns the same monitor id.
+    let permuted: Vec<ZonesMonitorLayout> = [monitors[1].clone(), monitors[0].clone()]
+    let p = zones_move_monitors(permuted.view_of(), 1, 1, .Right, false)
+    match p {
+        .Some(t) => assert permuted[t.monitor].monitor_id == "right",
+        .None => assert false,
+    }
+    // Wrapping left from the left monitor goes to the right monitor.
+    let wrap_left = zones_move_monitors(monitors.view_of(), 0, 0, .Left, true)
+    match wrap_left {
+        .Some(t) => assert t.monitor == 1,
+        .None => assert false,
+    }
+    // No wrap left from left monitor.
+    assert zones_move_monitors(monitors.view_of(), 0, 0, .Left, false).is_none()
+    // Invalid indices.
+    assert zones_move_monitors(monitors.view_of(), 2, 0, .Right, false).is_none()
+    assert zones_move_monitors(monitors.view_of(), 0, 2, .Right, false).is_none()
+}
+
+test "zones move single monitor wraps inside layout" {
+    let rects = zm_grid_rects()
+    let monitors: Vec<ZonesMonitorLayout> = [
+        ZonesMonitorLayout { monitor_id: "only", work_area: ZoneRect { x: 0, y: 0, width: 330, height: 220 }, rects },
+    ]
+    assert zones_move_monitors(monitors.view_of(), 0, 2, .Right, true) == .Some(ZonesTarget { monitor: 0, zone: 0 })
+    assert zones_move_monitors(monitors.view_of(), 0, 2, .Right, false).is_none()
+    assert zones_move_monitors(monitors.view_of(), 0, 0, .Up, true) == .Some(ZonesTarget { monitor: 0, zone: 3 })
+}
