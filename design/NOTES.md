@@ -53,3 +53,75 @@ Shared interactions in all three (same sample data, same 680 × 420 frame):
 ## Status
 
 Waiting on the user's pick (A, B, C, or a named mix). Once chosen, record the decision in `design/direction-approved.md` and the concrete tokens in `plan/spec.md` → `## Chosen design`; task 02 then implements the spike panel with those tokens.
+
+---
+
+# Suite shell & shared overlays — task 22 (design review, waiting for approval)
+
+The suite shell design is the gate for Settings, tray, first run, About and every overlay tool (spec A12/A12a). Nothing under `src/` changed for it.
+
+## Open this first
+
+- **`design/review-suite.html`** — the one review page: links every prototype, shows every screen/state screenshot, lists the decision and the six open A/B questions.
+- Interactive prototypes: `design/prototypes/suite-a.html`, `suite-b.html`, `suite-overlays.html`. Each is one self-contained HTML file (fonts are embedded data URIs; no network).
+- Screenshots: 51 files in `design/screens/suite-*.png` — 16 per direction (32) + 6 overlay components × 3 themes (18) + the dark overlay board (1).
+- Approvals: 13 new rows in `design/approvals.md`, all `waiting`.
+
+## Two directions, same journey and sample data
+
+Both directions carry the same 40 tools in the same eight groups (Windows, Mouse, Keyboard, Screen, Clipboard, Files, System, Sharing) plus Launch as Core, the same initial state (6 on; Zones off; Screen Recorder failed because the selected microphone is disconnected; Hosts Editor needs admin; PowerToys running; config backup example with 2 problems). Tokens are the approved Fluent ones: 8px frame, 4px controls, `#60CDFF` accent, 24px gradient glyph tiles, Segoe UI Variable (Selawik preview) and Cascadia Mono; light uses `#0067C0`; high contrast is black/white/`#FFFF00`.
+
+### A · Switchboard (`suite-a.html`)
+
+- **Optimises for:** glanceable state and confidence. Home is a grouped switchboard of cards with switches directly on them, one line of description and status badges; clicking a card pushes a full tool page. Search replaces the page with ranked Tools / Settings / Actions rows. Hotkey recorder is a modal dialog. First run is a centred welcome with pick cards; tray flyout is a mini switchboard.
+- **Tradeoff:** with 40 tools Home is a long scroll and larger targets show fewer tools per screen; search and group headings carry navigation. The grid is three columns at 960 and 720 × 520 (narrower cards), two columns at 200% text on the 960 window, and one column at 720 × 520 with 200% text. The modal recorder covers the tool page while recording and traps focus until closed.
+
+### B · Index (`suite-b.html`)
+
+- **Optimises for:** search-first keyboard speed and density. The left rail is the grouped switchboard (dense rows, inline switches, sticky headings and counts); the right pane is Home on launch and becomes a tool inspector or search-result preview. Hotkey recorder expands inline under the hotkey row. First run splits into an intro and three numbered steps; tray flyout is a compact command list.
+- **Tradeoff:** tighter hit targets and less description room; the switchboard is a long scroll after ~15 rows. Below 840 px or at 200% text the split collapses to one pane (list or inspector, with a Back button), so you never see both at once.
+
+### Shared journey (both, keyboard-only)
+
+Open Settings → <kbd>Ctrl</kbd>+<kbd>K</kbd> → type `zones` → <kbd>Enter</kbd> opens Zones with focus on its switch → <kbd>Space</kbd> turns it on → <kbd>Tab</kbd> once reaches <kbd>Change</kbd> for the Layout picker (`Win + Alt + Z`) → <kbd>Enter</kbd> opens the recorder → record `Win + Shift + \`` → conflict with **PowerToys · FancyZones** (PowerToys is running) and Save is disabled → <kbd>Enter</kbd> accepts the free suggestion `Win + Ctrl + Z` → <kbd>Enter</kbd> saves, the row updates and a toast confirms. `Alt + Space` in the recorder shows an internal conflict with Launch; both recorders also expose clickable/keyboard-focusable example chords.
+
+### States shown in both
+
+- PowerToys running → conflict banner on Home (Review overlaps expands the FancyZones / Keyboard Manager overlap list; Dismiss hides it).
+- Failed tool → Screen Recorder card/row badge and tool page banner with the disconnected microphone reason, Retry and Open log.
+- Needs admin → Hosts Editor (plus File Locksmith, Environment Editor, Registry Preview) explains BloodToys stays non-elevated and asks Windows once; `Continue with admin` button.
+- Invalid config with backup → red banner lists 2 problems (`line 12 outer_gap`, `line 21 [tools.zonez]`), says the edited config.toml was left untouched and values come from config.toml.bak (14:32), with See problems / Open config folder / Keep backup.
+- Empty search → `xyzzy` shows suggestions; A centres one empty panel, B keeps a short rail message plus search tips in the inspector.
+- Themes/scale/size: Dark, Light, High contrast; 100% and 200% text; 960 × 660 and the 720 × 520 minimum window.
+
+## Shared overlay look (`suite-overlays.html`)
+
+One Fluent set for every overlay task: **toast, on-screen label, pill toolbar, selection rectangle, countdown, border**, each shown in dark and light (and high contrast via the Preview toggle; all three theme variants are also in `design/screens/suite-overlay-*-*.png`). Interactive: toolbar tool buttons switch active state, Replay toast re-triggers the 140ms fade, Replay countdown runs 3-2-1 with the ring, text scale 100%/200%, high-contrast preview.
+
+Tokens: toast `#2D2D2D`/`#FFFFFF`/`#000` 6px radius max 340px, 12px/11px text, 2.2s info / 4s with action; label `#1D1D1D`/`#FFFFFF`/`#000` 4px radius, 11px with Cascadia Mono numbers; pill toolbar 44px tall, 34px round buttons, 999px radius, one accent Done; selection 2px accent border, 8px handles, mono size tag, dim outside; countdown 104px plate, 3px ring, 1s steps, Esc cancels; border 2px accent + 4px corner ticks. Rules: click-through except toolbar buttons, never steal focus, no blur/glow, no idle motion, reduced motion swaps instantly, hide in full-screen games (task 27).
+
+## Keyboard-only verification and slow steps
+
+A scripted Chrome 159 headless run (CDP `Input.dispatchKeyEvent` only, no mouse) walked the whole journey in both directions:
+
+| Direction | Steps | Physical key presses | Total (incl. automation round-trips) | Result |
+| --- | --- | --- | --- | --- |
+| A · Switchboard | 10 | 16 | ≈ 270–285 ms | passed; 0 console errors |
+| B · Index | 10 | 16 | ≈ 270–285 ms | passed; 0 console errors |
+
+Exact keys: `Meta+K` (2 keys), `z o n e s`, `Enter`, `Space`, `Tab`, `Enter`, `Meta+Shift+Backquote` (3 keys), `Enter`, `Enter` — 10 steps, 16 physical key presses. Every step answered in under 40 ms across repeated runs (slowest observed: 34 ms A / 28 ms B; typing 5 letters took 21–30 ms).
+
+Slow or awkward steps to know:
+
+1. **Recording the conflict chord on macOS.** The browser maps Win to Cmd, and macOS may keep `Cmd+Shift+\` for itself, so the real chord may not reach the page. Both recorders put an example chip one Tab stop after the capture pad (`Win + Shift + \``), and Enter triggers the same conflict; that path adds two key presses. In the headless test the chord itself arrived and worked.
+2. **First Tab after switching Zones on** lands directly on the first hotkey's Change button (1 Tab), in both directions; the second hotkey is one more button only if wanted.
+3. **B at 720×520 or 200% text** replaces the list with the inspector; going back to the switchboard is a Back button (one extra step). This is the deliberate B tradeoff, not a bug. A at the same sizes needs scrolling to reach later groups.
+4. The Stop at the end of the modal/inline recorder is a single Escape; focus returns to the Change button.
+
+Follow-up review fixes verified by scripted checks: in A the modal recorder traps Tab/Shift+Tab inside the dialog so the background page cannot be reached or changed; in B opening another tool (or any screen/state change) clears the inline recorder, the review-bar chip unpresses, and Ctrl+K works again. Both re-checked with 0 console errors.
+
+Also checked by scripted DOM/mouse-style clicks in both directions (all passed, 0 console errors): review-bar theme/scale/size switches, all state chips, search → setting row jump + option stepper, home switch toggle, recorder example → suggestion → save, option toggle/reset, first-run picks/import/start, tray switch/close/open/settings link, About, compact 720 navigation (B), Escape closes recorder. Overlay scripted check passed: 6 components, toolbar active tool, countdown 3→2→1→reset, toast Undo, high contrast view, 200% scale.
+
+## Status
+
+Task 22 is `needs user approval` in `plan/PLAN.md`; all 13 rows in `design/approvals.md` are `waiting`; `plan/spec.md` has not been edited because no user words exist yet. When the user answers in the chat, record their exact words in `design/approvals.md`, record the chosen direction and tokens in `plan/spec.md` → `## Chosen design`, and only then mark task 22 `done`.
