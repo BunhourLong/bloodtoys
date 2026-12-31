@@ -1,0 +1,340 @@
+namespace bloodtoys
+
+// The pure half of the hook callback (spec A15, S1): fixed-size data, bounded
+// loops, no allocation, no trapping arithmetic, no services.
+
+/// `dwExtraInfo` tag of every event BloodToys injects.
+pub const INPUT_OUR_TAG: u64 = 0x0000_B100_D701_5A17u64
+pub const INPUT_DEV_KEYBOARD: u8 = 0u8
+pub const INPUT_DEV_MOUSE: u8 = 1u8
+pub const INPUT_MAX_SLOTS: u64 = 128u64
+pub const INPUT_RING_LEN: u64 = 256u64
+/// Scan code of the Left Ctrl Windows synthesizes for AltGr.
+pub const INPUT_ALTGR_SCAN: u32 = 0x21Du32
+/// A held key auto-repeats within this (the longest repeat delay is 1 s), so a
+/// later key-down of a swallowed key is a new press whose key-up was lost.
+// shortcut: Filter Keys can delay repeats longer; read the system setting if reported.
+pub const INPUT_REPEAT_MS: u32 = 1500u32
+
+pub const MOD_BIT_ALT: u8 = 1u8
+pub const MOD_BIT_CTRL: u8 = 2u8
+pub const MOD_BIT_SHIFT: u8 = 4u8
+pub const MOD_BIT_WIN: u8 = 8u8
+
+/// One low-level hook event. Mouse buttons use their virtual-key codes (1, 2, 4, 5, 6).
+@derive(Copy, Eq, Show)
+pub struct InputEvent {
+    pub device: u8 = 0u8
+    pub vk: u32 = 0u32
+    pub scan: u32 = 0u32
+    pub extended: bool = false
+    pub down: bool = false
+    pub injected: bool = false
+    pub extra: u64 = 0u64
+    pub time_ms: u32 = 0u32
+}
+
+/// One swallow rule of the compiled table. `sub` is the subscription's key.
+@derive(Copy, Eq, Show)
+pub struct InputSlot {
+    pub vk: u32 = 0u32
+    pub sub: u32 = 0u32
+    pub mods: u8 = 0u8
+    pub device: u8 = 0u8
+    pub any_key: bool = false
+    pub allow_altgr: bool = false
+}
+
+/// The immutable table the callback reads; slots are in priority order.
+pub struct InputTable {
+    pub len: u64 = 0u64
+    pub handle_injected: bool = false
+    /// Diagnostic only: install the callback that times itself.
+    pub timing: bool = false
+    pub slots: [InputSlot; 128] = [InputSlot {}; 128]
+}
+
+/// Key state owned by the input thread. Bitsets are indexed by virtual key.
+pub struct HookState {
+    /// Keys held by a device, and by other programs' injection: one source's
+    /// key-up never ends the other's press.
+    pub down: [u64; 4] = [0u64; 4]
+    pub down_injected: [u64; 4] = [0u64; 4]
+    pub swallowed: [u64; 4] = [0u64; 4]
+    pub swallowed_injected: [u64; 4] = [0u64; 4]
+    /// Physical downs the hook passed that raw input has not confirmed yet.
+    pub seen: [u8; 256] = [0u8; 256]
+    /// Per swallowed press, indexed by virtual key (+256 when injected): who
+    /// got the key-down, and when it last went down.
+    pub owner: [u32; 512] = [0u32; 512]
+    pub down_ms: [u32; 512] = [0u32; 512]
+    pub altgr_ctrl: bool = false
+    /// Events passed because the ring had no room.
+    pub drops: u64 = 0u64
+}
+
+/// One queued (swallowed) event.
+@derive(Copy, Eq, Show)
+pub struct RingItem {
+    pub vk: u32 = 0u32
+    pub sub: u32 = 0u32
+    pub time_ms: u32 = 0u32
+    pub mods: u8 = 0u8
+    pub device: u8 = 0u8
+    pub down: bool = false
+    pub repeat: bool = false
+    pub injected: bool = false
+    /// When the timed callback took it (`--input-soak`), else 0.
+    pub stamp_ns: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputDecision {
+    pub swallow: bool = false
+    pub queue: bool = false
+    pub item: RingItem = RingItem {}
+}
+
+pub fn input_bit(set: [u64; 4], vk: u32) -> bool {
+    (set[((vk >> 6u32) & 3u32).to_u64()] & (1u64 << (vk & 63u32).to_u64())) != 0u64
+}
+
+pub fn input_bit_put(mut set: [u64; 4], vk: u32, on: bool) {
+    let i = ((vk >> 6u32) & 3u32).to_u64()
+    let b = 1u64 << (vk & 63u32).to_u64()
+    set[i] = if on { set[i] | b } else { set[i] & (0xFFFF_FFFF_FFFF_FFFFu64 ^ b) }
+}
+
+pub fn input_bit_count(set: [u64; 4]) -> u64 {
+    let n = 0u64
+    for w in 0u64..4u64 {
+        let x = set[w]
+        while x != 0u64 {
+            x &= x.wrapping_sub(1u64)
+            n = n.wrapping_add(1u64)
+        }
+    }
+    n
+}
+
+/// Swallowed keys still waiting for their key-up.
+pub fn input_outstanding(st: HookState) -> u64 {
+    input_bit_count(st.swallowed).wrapping_add(input_bit_count(st.swallowed_injected))
+}
+
+/// Left/right virtual key for the generic Shift, Ctrl and Alt codes.
+pub fn input_normalize_vk(vk: u32, scan: u32, extended: bool) -> u32 {
+    if vk == 0x10u32 {
+        if scan == 0x36u32 { 0xA1u32 } else { 0xA0u32 }
+    } else if vk == 0x11u32 {
+        if extended { 0xA3u32 } else { 0xA2u32 }
+    } else if vk == 0x12u32 {
+        if extended { 0xA5u32 } else { 0xA4u32 }
+    } else {
+        vk & 255u32
+    }
+}
+
+pub fn input_is_modifier(vk: u32) -> bool {
+    (vk >= 0xA0u32 && vk <= 0xA5u32) || vk == 0x5Bu32 || vk == 0x5Cu32
+}
+
+/// Keys that count for matching: injected ones only when the policy handles them.
+priv fn input_held(st: HookState, handle_injected: bool) -> [u64; 4] {
+    let held = st.down
+    if handle_injected {
+        for w in 0u64..4u64 {
+            held[w] |= st.down_injected[w]
+        }
+    }
+    held
+}
+
+/// Modifiers among `keys`, not counting `except` itself.
+pub fn input_mods(keys: [u64; 4], except: u32) -> u8 {
+    let held = keys
+    input_bit_put(mut held, except, false)
+    let m = 0u8
+    if input_bit(held, 0xA4u32) || input_bit(held, 0xA5u32) { m |= MOD_BIT_ALT }
+    if input_bit(held, 0xA2u32) || input_bit(held, 0xA3u32) { m |= MOD_BIT_CTRL }
+    if input_bit(held, 0xA0u32) || input_bit(held, 0xA1u32) { m |= MOD_BIT_SHIFT }
+    if input_bit(held, 0x5Bu32) || input_bit(held, 0x5Cu32) { m |= MOD_BIT_WIN }
+    m
+}
+
+/// Ctrl+Alt that is really AltGr: the synthetic Left Ctrl with Right Alt.
+priv fn input_altgr(st: HookState, held: [u64; 4]) -> bool {
+    st.altgr_ctrl && input_bit(held, 0xA5u32) && !input_bit(held, 0xA3u32)
+}
+
+/// Win+L and Ctrl+Alt+Del are never swallowed.
+priv fn input_reserved_chord(vk: u32, mods: u8) -> bool {
+    (vk == 0x4Cu32 && mods == MOD_BIT_WIN) || (vk == 0x2Eu32 && (mods & (MOD_BIT_CTRL | MOD_BIT_ALT)) == (MOD_BIT_CTRL | MOD_BIT_ALT))
+}
+
+/// Decides one event. `free` is the room left in the ring. A new key-down is
+/// swallowed only when the ring keeps room for it and for every pending key-up,
+/// so the key-up of a swallowed key can always be queued.
+pub fn input_decide(mut st: HookState, table: InputTable, ev: InputEvent, free: u64) -> InputDecision {
+    let pass = InputDecision {}
+    if ev.extra == INPUT_OUR_TAG {
+        return pass
+    }
+    let vk = input_normalize_vk(ev.vk, ev.scan, ev.extended)
+    let slot = (vk & 255u32).to_u64().wrapping_add(if ev.injected { 256u64 } else { 0u64 })
+    let held_back = if ev.injected { input_bit(st.swallowed_injected, vk) } else { input_bit(st.swallowed, vk) }
+    let was_down = if ev.injected { input_bit(st.down_injected, vk) } else { input_bit(st.down, vk) }
+    // Buttons never auto-repeat, so any new down of a swallowed one is new.
+    if held_back && ev.down && (ev.device == INPUT_DEV_MOUSE || ev.time_ms.wrapping_sub(st.down_ms[slot]) > INPUT_REPEAT_MS) {
+        held_back = false
+        was_down = false
+        if ev.injected {
+            input_bit_put(mut st.swallowed_injected, vk, false)
+        } else {
+            input_bit_put(mut st.swallowed, vk, false)
+        }
+    }
+    if ev.injected {
+        input_bit_put(mut st.down_injected, vk, ev.down)
+    } else {
+        input_bit_put(mut st.down, vk, ev.down)
+    }
+    // The policy stops new injected events, never the key-up of one already swallowed.
+    if ev.injected && !table.handle_injected && !held_back {
+        return pass
+    }
+    if vk == 0xA2u32 {
+        st.altgr_ctrl = ev.down && (ev.scan == INPUT_ALTGR_SCAN || (st.altgr_ctrl && was_down))
+    }
+    let held = input_held(st, table.handle_injected)
+    let mods = input_mods(held, vk)
+    let item = RingItem { vk, time_ms: ev.time_ms, mods, device: ev.device, down: ev.down, injected: ev.injected }
+    if held_back {
+        // Key-up or auto-repeat of a swallowed press: follow the press, whatever the table says now.
+        if ev.injected {
+            input_bit_put(mut st.swallowed_injected, vk, ev.down)
+        } else {
+            input_bit_put(mut st.swallowed, vk, ev.down)
+        }
+        item.sub = st.owner[slot]
+        item.repeat = ev.down
+        if ev.down {
+            st.down_ms[slot] = ev.time_ms
+            input_mark_seen(mut st, ev)
+        }
+        let room = if ev.down { free > input_outstanding(st) } else { free > 0u64 }
+        if !room {
+            st.drops = st.drops.wrapping_add(1u64)
+        }
+        return InputDecision { swallow: true, queue: room, item }
+    }
+    // A press that already passed stays passed until its key-up.
+    if ev.down && !was_down && !input_reserved_chord(vk, mods) {
+        if input_match(input_altgr(st, held), table, ev.device, vk, mods) is .Some(sub) {
+            if free >= input_outstanding(st).wrapping_add(2u64) {
+                if ev.injected {
+                    input_bit_put(mut st.swallowed_injected, vk, true)
+                } else {
+                    input_bit_put(mut st.swallowed, vk, true)
+                }
+                item.sub = sub
+                st.owner[slot] = sub
+                st.down_ms[slot] = ev.time_ms
+                input_mark_seen(mut st, ev)
+                return InputDecision { swallow: true, queue: true, item }
+            }
+            st.drops = st.drops.wrapping_add(1u64)
+        }
+    }
+    if ev.down && !ev.injected {
+        let i = (vk & 255u32).to_u64()
+        if st.seen[i] < 255u8 {
+            st.seen[i] = st.seen[i].wrapping_add(1u8)
+        }
+    }
+    pass
+}
+
+/// A swallowed key-down counts as seen by the hook, without adding up: raw
+/// input is (assumed) not to report it, and the count must be right if it does.
+priv fn input_mark_seen(mut st: HookState, ev: InputEvent) {
+    let n = (input_normalize_vk(ev.vk, ev.scan, ev.extended) & 255u32).to_u64()
+    if !ev.injected && st.seen[n] == 0u8 {
+        st.seen[n] = 1u8
+    }
+}
+
+/// True when the hook saw a physical key-down of `vk`; consumes it.
+pub fn input_take_seen(mut st: HookState, vk: u32) -> bool {
+    let i = (vk & 255u32).to_u64()
+    if st.seen[i] == 0u8 {
+        return false
+    }
+    st.seen[i] = st.seen[i].wrapping_sub(1u8)
+    true
+}
+
+/// A key-up raw input saw and the hook may have lost. A swallowed press is left alone.
+pub fn input_state_forget(mut st: HookState, vk: u32) {
+    if !input_bit(st.swallowed, vk) && !input_bit(st.swallowed_injected, vk) {
+        input_bit_put(mut st.down, vk, false)
+    }
+}
+
+/// Why key state is being lined up with `GetAsyncKeyState`.
+@derive(Copy, Eq, Show)
+pub enum SyncReason {
+    /// The hook stayed on and saw everything; only the foreground changed.
+    Foreground
+    /// A hook was installed or reinstalled and may have missed events.
+    Install
+    /// Lock, sleep or session: events were certainly lost.
+    Resync
+}
+
+/// Lines the state up with `GetAsyncKeyState` (`real`). A swallowed key is
+/// (assumed) to read as up there, so its press is only dropped on `Resync`;
+/// otherwise `INPUT_REPEAT_MS` retires it. A foreground change sets only
+/// modifiers and keeps the seen marks: the hook tracks the rest, a key-up in
+/// flight would leave a false bit, and queued raw input still needs the marks.
+pub fn input_state_sync(mut st: HookState, real: [u64; 4], why: SyncReason) {
+    for vk in 1u32..255u32 {
+        let down = input_bit(real, vk)
+        if why == .Resync && !down {
+            input_bit_put(mut st.swallowed, vk, false)
+            input_bit_put(mut st.swallowed_injected, vk, false)
+        }
+        if !down && !input_bit(st.swallowed_injected, vk) {
+            input_bit_put(mut st.down_injected, vk, false)
+        }
+        if !input_bit(st.swallowed, vk) {
+            // Above 6 are the keyboard keys; buttons never auto-repeat.
+            let held = input_is_modifier(vk) || (why != .Foreground && vk > 6u32)
+            if !down {
+                input_bit_put(mut st.down, vk, false)
+            } else if held && !input_bit(st.down_injected, vk) {
+                input_bit_put(mut st.down, vk, true)
+            }
+        }
+    }
+    if why != .Foreground {
+        st.seen = [0u8; 256]
+    }
+    if !input_bit(st.down, 0xA2u32) {
+        st.altgr_ctrl = false
+    }
+}
+
+/// First matching slot in priority order.
+priv fn input_match(altgr: bool, table: InputTable, device: u8, vk: u32, mods: u8) -> Option<u32> {
+    let n = if table.len < INPUT_MAX_SLOTS { table.len } else { INPUT_MAX_SLOTS }
+    for i in 0u64..n {
+        let slot = table.slots[i]
+        let key = if slot.any_key { !input_is_modifier(vk) } else { slot.vk == vk && slot.mods == mods }
+        let chord = (mods & (MOD_BIT_CTRL | MOD_BIT_ALT)) == (MOD_BIT_CTRL | MOD_BIT_ALT)
+        if slot.device == device && key && (slot.any_key || slot.allow_altgr || !(altgr && chord)) {
+            return .Some(slot.sub)
+        }
+    }
+    .None
+}

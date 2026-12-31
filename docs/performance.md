@@ -208,6 +208,18 @@ in a future config task and record it).
 - It is informational and never replaces the manual real-desktop check or the real-hardware
   `--bench --gate` baseline.
 
+## Input hooks (task 25)
+
+| ID | Metric | Target | Hard gate | Measured |
+|---|---|---|---|---|
+| S1 | Hook callback time, p99 / max | ≤ 50 µs / ≤ 0.5 ms | max ≤ 5 ms | not measured (needs Windows) |
+
+Measure on a real desktop: `BloodToys.exe --input-soak 300 --report soak.txt`, then run
+`src/perf/input-soak.ps1` in another PowerShell window. `callback p99 us` and `callback max us`
+in `soak.txt` are the S1 numbers, and `longest delivery us` is the longest wait from callback to
+the input loop for the swallowed Pause key. The clock is read only in this diagnostic. The table
+and hook state (about 6 KB together) are copied on every event, so S1 has to prove that cost.
+
 ## Gaps and follow-ups
 
 | Gap / miss | Owner | How it closes |

@@ -1,0 +1,44 @@
+namespace bloodtoys
+
+const PT_GENERAL: str = "{\"enabled\":{\"FancyZones\":true,\"ColorPicker\":false,\"..\\\\evil\":true,\"a/b\":true}}"
+const PT_MODULE: str = "{\"properties\":{\"ActivationShortcut\":{\"win\":true,\"ctrl\":false,\"alt\":true,\"shift\":false,\"code\":90,\"key\":\"\"}},\"other\":[{\"win\":false,\"ctrl\":true,\"alt\":true,\"shift\":true,\"code\":65}]}"
+
+test "enabled modules skip disabled and unsafe names" {
+    let names = powertoys_enabled(PT_GENERAL)
+    assert names.len() == 1u64 && names[0] == "FancyZones"
+}
+
+test "hotkey objects are found and matched against ours" {
+    let found = powertoys_hotkeys(PT_MODULE)
+    assert found.len() == 2u64
+    let .Ok(mine) = parse_combo("Win+Alt+Z") else {
+        assert false
+        return
+    }
+    let .Ok(other) = parse_combo("Win+Alt+X") else {
+        assert false
+        return
+    }
+    let got = powertoys_conflicts([OwnedCombo { tool: "zones", combo: mine }, OwnedCombo { tool: "x", combo: other }], "FancyZones", PT_MODULE)
+    assert got.len() == 1u64 && got[0].tool == "zones" && got[0].module == "FancyZones"
+}
+
+test "bad, huge or deeply nested JSON gives no finding" {
+    assert powertoys_hotkeys("{not json").len() == 0u64
+    assert powertoys_enabled("").len() == 0u64
+    let deep = std.text.with_capacity(20_000u64)
+    for i in 0u64..5000u64 {
+        deep.push("[")
+    }
+    for i in 0u64..5000u64 {
+        deep.push("]")
+    }
+    assert powertoys_hotkeys(deep).len() == 0u64
+    let huge = std.text.with_capacity(POWERTOYS_MAX_BYTES + 100u64)
+    huge.push("{\"a\":\"")
+    while huge.len() <= POWERTOYS_MAX_BYTES {
+        huge.push("xxxxxxxxxxxxxxxx")
+    }
+    huge.push("\",\"h\":{\"win\":true,\"code\":65}}")
+    assert powertoys_hotkeys(huge).len() == 0u64
+}

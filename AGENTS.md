@@ -30,7 +30,7 @@ Open-source native Windows power tools written in Blood: the complete PowerToys-
 - Follow `plan/spec.md`: decisions, performance budgets, safety rules, assumptions. Never loosen a hard budget without a recorded measurement and reason in `spec.md`.
 - Never block the UI thread on disk, network, process spawns or indexing; no periodic timers while hidden; no blank frame on hotkey show.
 - TDD: tests first for behaviour; headless UI tests (`ui.FakeShell` / `Window.headless`) for UI logic; a real check through the normal entry point.
-- Win32 hooks/injection: never react to our own injected input; the hook callback only queues and returns; pass through when unsure.
+- Win32 hooks/injection: never react to our own injected input; the hook callback decides only by a bounded lookup in an immutable table and calls nothing but `CallNextHookEx` (spec A15), all effects are queued to a worker; pass through when unsure.
 - Config writes are atomic with a last-good backup; never lose the user's `config.toml`. Tool settings live in `[tools.ID]`; disabled means zero hooks, hotkeys, threads, windows, timers or verbs (C2).
 - Tool commands appear in the launcher and as `BloodToys tool ID COMMAND [--json]` (exit 0 ok, 1 failed, 2 usage, 3 tool off); child request data goes over a private pipe, never a shared temp file.
 - No telemetry; no network calls except explicit user actions (web search or URI opens); no secrets in the repo.

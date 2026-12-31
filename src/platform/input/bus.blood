@@ -1,0 +1,683 @@
+namespace bloodtoys
+
+// The input bus: everything the input thread decides, over `InputOs`.
+
+pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003u32
+pub const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020u32
+pub const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800Bu32
+
+@derive(Eq, Show)
+pub struct BusHotkey {
+    pub tool: str
+    pub id: str
+    pub combo: Combo
+    pub status: HotkeyStatus = .Ok
+    pub reg_id: u32 = 0u32
+    pub registered: bool = false
+}
+
+/// What the bus tells the rest of the app.
+@derive(Eq, Show)
+pub enum BusEvent {
+    Hotkey { tool: str, id: str }
+    Key { tool: str, id: str, device: u8, vk: u32, mods: u8, down: bool, repeat: bool }
+    Status { tool: str, id: str, status: HotkeyStatus }
+    Paused
+    Resumed
+    Reinstalled { count: u64 }
+    Unavailable
+    PowerToys { tool: str, combo: str, module: str }
+}
+
+/// Requests from other threads; the input thread applies them.
+@derive(Eq, Show)
+pub enum BusCommand {
+    Subscribe(Subscription)
+    RemoveTool(str)
+    SetHotkey { tool: str, id: str, combo: Combo }
+    ClearHotkey { tool: str, id: str }
+    Inject { owner: str, keys: Vec<InjectKey> }
+    /// A tool stopped or its worker failed: release what it holds.
+    ReleaseOwner(str)
+}
+
+/// Session, power, desktop and window changes.
+@derive(Copy, Eq, Show)
+pub enum SystemEvent {
+    Lock
+    Unlock
+    Suspend
+    Resume
+    SessionConnect
+    DesktopSwitch
+    Foreground
+    Moved
+}
+
+/// Counters for the `--input-soak` report.
+@derive(Eq, Show)
+pub struct BusStats {
+    pub downs: u64 = 0u64
+    pub ups: u64 = 0u64
+    pub held: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub reinstalls: u64 = 0u64
+    pub drops: u64 = 0u64
+    pub p99_us: u64 = 0u64
+    pub max_us: u64 = 0u64
+    /// Swallowed presses the input loop delivered, and the longest wait for one.
+    pub delivered: u64 = 0u64
+    pub max_delivery_us: u64 = 0u64
+    /// Raw input also reported a key the hook swallowed.
+    pub raw_swallowed: bool = false
+    pub unavailable: bool = false
+}
+
+pub struct Bus {
+    pub settings: InputSettings = InputSettings {}
+    pub subs: Vec<Subscription> = []
+    /// `subs` plus hook-delivered hotkeys; the table's `sub` indexes this.
+    pub compiled: Vec<Subscription> = []
+    pub hotkeys: Vec<BusHotkey> = []
+    pub next_reg_id: u32 = 1u32
+    pub timing: bool = false
+    pub panicked: bool = false
+    pub panic: PanicTracker = PanicTracker {}
+    pub ledger: InjectLedger = InjectLedger {}
+    pub kbd_health: HookHealth = HookHealth {}
+    pub mouse_health: HookHealth = HookHealth {}
+    pub raw_down: [u64; 4] = [0u64; 4]
+    pub fg_exe: str = ""
+    pub fullscreen: bool = false
+    pub unavailable: bool = false
+    pub page: bool = false
+    pub window: u64 = 0u64
+    pub kbd_hook: u64 = 0u64
+    pub mouse_hook: u64 = 0u64
+    pub raw_kbd: bool = false
+    pub raw_mouse: bool = false
+    pub desktop_event: u64 = 0u64
+    pub foreground_event: u64 = 0u64
+    pub location_event: u64 = 0u64
+    pub stats: BusStats = BusStats {}
+    pub events: Vec<BusEvent> = []
+    pub worker: u64 = 0u64
+    pub location_pid: u32 = 0u32
+    /// A hook is on only for the key-ups it still owes.
+    pub owed_hook: bool = false
+    /// Keys taken from the hook ring, and keys raw input reported (`--input-soak`).
+    pub swallowed_vks: [u64; 4] = [0u64; 4]
+    pub raw_vks: [u64; 4] = [0u64; 4]
+}
+
+pub fn bus_new(move settings: InputSettings) -> Bus {
+    Bus { settings }
+}
+
+priv fn bus_paused(bus: Bus) -> bool {
+    bus.panicked || (bus.settings.game_mode && bus.fullscreen)
+}
+
+priv fn bus_excluded(bus: Bus, tool: str) -> bool {
+    let apps = input_excluded_apps(bus.settings, tool)
+    input_app_excluded(apps.view_of(), bus.fg_exe)
+}
+
+/// Moves swallowed events from the hook ring into `events`.
+priv fn bus_take_ring(mut bus: Bus) needs { InputOs } {
+    if bus.kbd_hook == 0u64 && bus.mouse_hook == 0u64 {
+        return
+    }
+    let now_ns = std.perf.now_ns()
+    for item in InputOs.take_ring() {
+        input_bit_put(mut bus.swallowed_vks, item.vk, true)
+        // A hook may keep a key from raw input, so the panic gesture listens here too.
+        if item.device == INPUT_DEV_KEYBOARD && !item.injected && bus.settings.panic_key {
+            panic_key(mut bus.panic, item.vk, item.down, now_ns / 1_000_000u64)
+        }
+        if item.down && !item.repeat {
+            bus.stats.delivered += 1u64
+        }
+        if item.stamp_ns != 0u64 {
+            bus.stats.max_delivery_us = std.num.max(bus.stats.max_delivery_us, now_ns.saturating_sub(item.stamp_ns) / 1000u64)
+        }
+        // By key, not position: the table may have been rebuilt since the press.
+        for s in bus.compiled {
+            if s.key != item.sub {
+                continue
+            }
+            if s.class == .Hotkey && bus_find_hotkey(bus, s.tool, s.id) is .Some(_) {
+                if item.down && !item.repeat {
+                    bus.events.push(BusEvent.Hotkey { tool: s.tool.clone(), id: s.id.clone() })
+                }
+            } else {
+                bus.events.push(BusEvent.Key { tool: s.tool.clone(), id: s.id.clone(), device: item.device, vk: item.vk, mods: item.mods, down: item.down, repeat: item.repeat })
+            }
+            break
+        }
+    }
+}
+
+priv fn bus_find_hotkey(bus: Bus, tool: str, id: str) -> Option<u64> {
+    for i in 0u64..bus.hotkeys.len() {
+        if bus.hotkeys[i].tool == tool && bus.hotkeys[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Makes hotkeys, the table, hooks, raw input and notifications match the
+/// current subscriptions and state. Installs only what is needed (C2).
+pub fn bus_apply(mut bus: Bus) needs { InputOs } {
+    bus_take_ring(mut bus)
+    let watch_window = (bus.settings.game_mode || bus.settings.excluded.len() > 0u64) && (bus.hotkeys.len() > 0u64 || bus.subs.len() > 0u64)
+    if watch_window {
+        bus.fg_exe = InputOs.foreground_exe()
+        bus.fullscreen = bus.settings.game_mode && InputOs.fullscreen()
+    }
+    let paused = bus_paused(bus)
+
+    let ctrl_alt = false
+    for h in bus.hotkeys {
+        if h.combo.ctrl && h.combo.alt {
+            ctrl_alt = true
+        }
+    }
+    let altgr = ctrl_alt && InputOs.altgr_layout()
+
+    let compiled: Vec<Subscription> = []
+    for s in bus.subs {
+        let c = s.clone()
+        for app in input_excluded_apps(bus.settings, s.tool) {
+            c.excluded_apps.push(app.clone())
+        }
+        compiled.push(c)
+    }
+    for i in 0u64..bus.hotkeys.len() {
+        let h = bus.hotkeys[i]
+        let by_hook = hotkey_needs_hook(h.combo, altgr, bus.settings.altgr_hotkeys)
+        let blocked = h.status == .Reserved
+        let want = !paused && !blocked && !by_hook && !bus_excluded(bus, h.tool)
+        if by_hook && !blocked && h.status != .Taken {
+            compiled.push(Subscription { key: h.reg_id, tool: h.tool.clone(), id: h.id.clone(), class: .Hotkey, vk: combo_vk(h.combo), mods: combo_input_mods(h.combo), effect: .Swallow, excluded_apps: input_excluded_apps(bus.settings, h.tool) })
+        }
+        if want && !h.registered {
+            let ok = InputOs.register(h.reg_id, combo_register_mods(h.combo), combo_vk(h.combo))
+            let status = status_from_register(ok)
+            if status != h.status {
+                bus.events.push(BusEvent.Status { tool: h.tool.clone(), id: h.id.clone(), status })
+            }
+            bus.hotkeys[i].status = status
+            bus.hotkeys[i].registered = ok
+        } else if !want && bus.hotkeys[i].registered {
+            InputOs.unregister(bus.hotkeys[i].reg_id)
+            bus.hotkeys[i].registered = false
+        }
+    }
+    bus.compiled = compiled
+
+    let kbd_swallow = false
+    let mouse_swallow = false
+    let kbd_watch = false
+    let mouse_watch = false
+    for s in bus.compiled {
+        let kbd = s.device == INPUT_DEV_KEYBOARD
+        if s.effect == .Swallow {
+            if kbd { kbd_swallow = true } else { mouse_swallow = true }
+        } else if kbd {
+            kbd_watch = true
+        } else {
+            mouse_watch = true
+        }
+    }
+    // An installed hook stays, whatever table now applies, until every key-up it
+    // owes was swallowed. It is never installed for that alone.
+    // shortcut: a lost key-up keeps an unneeded hook until that key's next press
+    // or a resync; a timer would be needed to do better.
+    let hooked = bus.kbd_hook != 0u64 || bus.mouse_hook != 0u64
+    let owed = !bus.panicked && hooked && input_outstanding(InputOs.load_state()) > 0u64
+    let kbd_wanted = !bus.panicked && !paused && kbd_swallow
+    let mouse_wanted = !bus.panicked && !paused && mouse_swallow
+    let kbd_hook = kbd_wanted || (owed && bus.kbd_hook != 0u64)
+    let mouse_hook = mouse_wanted || (owed && bus.mouse_hook != 0u64)
+    bus.owed_hook = (kbd_hook && !kbd_wanted) || (mouse_hook && !mouse_wanted)
+    if (kbd_hook || mouse_hook) && !bus.page {
+        bus.page = InputOs.reserve_page()
+        if !bus.page {
+            bus_unavailable(mut bus)
+        }
+    }
+    kbd_hook = kbd_hook && bus.page
+    mouse_hook = mouse_hook && bus.page
+    // Any hook needs raw keyboard for the panic gesture. While panicked it is on
+    // exactly while there is something the gesture can resume.
+    let raw_kbd = if bus.panicked { bus.subs.len() > 0u64 || bus.hotkeys.len() > 0u64 } else { kbd_hook || mouse_hook || (kbd_watch && !paused) }
+    let raw_mouse = !bus.panicked && (mouse_hook || (mouse_watch && !paused))
+    let window = kbd_hook || mouse_hook || raw_kbd || raw_mouse
+    if window && bus.window == 0u64 {
+        bus.window = InputOs.set_window(0u64, true)
+        if bus.window == 0u64 {
+            bus_unavailable(mut bus)
+        }
+    }
+    let installing = (kbd_hook && bus.kbd_hook == 0u64) || (mouse_hook && bus.mouse_hook == 0u64) || (raw_kbd && !bus.raw_kbd)
+    if kbd_hook || mouse_hook {
+        InputOs.publish_table(input_compile(bus.compiled.view_of(), bus.fg_exe, paused, bus.settings.handle_injected, bus.timing))
+        if !hooked {
+            let drops = InputOs.load_state().drops
+            InputOs.store_state(HookState { drops })
+        }
+    }
+    bus_set_hooks(mut bus, kbd_hook, mouse_hook)
+    if raw_kbd != bus.raw_kbd {
+        bus.raw_kbd = bus_set_raw(mut bus, INPUT_DEV_KEYBOARD, raw_kbd)
+        bus.raw_down = [0u64; 4]
+        if !raw_kbd {
+            // Nothing feeds the gesture tracker any more.
+            bus.panic = PanicTracker {}
+        }
+    }
+    if raw_mouse != bus.raw_mouse {
+        bus.raw_mouse = bus_set_raw(mut bus, INPUT_DEV_MOUSE, raw_mouse)
+    }
+    if installing {
+        bus_sync(mut bus, .Install)
+    }
+    bus.desktop_event = InputOs.set_winevent(bus.desktop_event, EVENT_SYSTEM_DESKTOPSWITCH, 0u32, window)
+    // Foreground changes resync key state while anything is installed.
+    bus.foreground_event = InputOs.set_winevent(bus.foreground_event, EVENT_SYSTEM_FOREGROUND, 0u32, (window || watch_window) && !bus.panicked)
+    let location = watch_window && !bus.panicked && bus.settings.game_mode
+    let pid = if location { InputOs.foreground_pid() } else { 0u32 }
+    if pid != bus.location_pid {
+        bus.location_event = InputOs.set_winevent(bus.location_event, EVENT_OBJECT_LOCATIONCHANGE, 0u32, false)
+        bus.location_pid = pid
+    }
+    bus.location_event = InputOs.set_winevent(bus.location_event, EVENT_OBJECT_LOCATIONCHANGE, pid, pid != 0u32)
+    if !window && bus.window != 0u64 {
+        bus.window = InputOs.set_window(bus.window, false)
+    }
+}
+
+priv fn bus_set_raw(mut bus: Bus, device: u8, on: bool) -> bool needs { InputOs } {
+    let ok = InputOs.set_raw(bus.window, device, on)
+    if on && !ok {
+        bus_unavailable(mut bus)
+    }
+    on && ok
+}
+
+/// Lines key state up with what Windows reports (`GetAsyncKeyState`).
+priv fn bus_sync(mut bus: Bus, why: SyncReason) needs { InputOs } {
+    let hooked = bus.kbd_hook != 0u64 || bus.mouse_hook != 0u64
+    if !hooked && !bus.raw_kbd && !bus.raw_mouse {
+        return
+    }
+    let real = [0u64; 4]
+    for vk in 1u32..255u32 {
+        input_bit_put(mut real, vk, InputOs.real_down(vk))
+    }
+    // Keys we are injecting read as down but were never typed.
+    let typed = real
+    for h in bus.ledger.held {
+        input_bit_put(mut typed, h.vk, input_bit(bus.raw_down, h.vk))
+    }
+    if hooked {
+        let state = InputOs.load_state()
+        let kept = typed
+        for h in bus.ledger.held {
+            input_bit_put(mut kept, h.vk, input_bit(state.down, h.vk))
+        }
+        input_state_sync(mut state, kept, why)
+        InputOs.store_state(state)
+    }
+    for vk in 1u32..255u32 {
+        if !input_bit(typed, vk) {
+            input_bit_put(mut bus.raw_down, vk, false)
+        } else if input_is_modifier(vk) && bus.raw_kbd {
+            input_bit_put(mut bus.raw_down, vk, true)
+        }
+    }
+}
+
+priv fn bus_unavailable(mut bus: Bus) {
+    if !bus.unavailable {
+        bus.unavailable = true
+        bus.events.push(BusEvent.Unavailable)
+    }
+}
+
+priv fn bus_set_hooks(mut bus: Bus, kbd: bool, mouse: bool) needs { InputOs } {
+    if kbd != (bus.kbd_hook != 0u64) {
+        bus.kbd_hook = InputOs.set_hook(INPUT_DEV_KEYBOARD, bus.kbd_hook, kbd, bus.timing)
+        if kbd && bus.kbd_hook == 0u64 {
+            bus_unavailable(mut bus)
+        }
+    }
+    if mouse != (bus.mouse_hook != 0u64) {
+        bus.mouse_hook = InputOs.set_hook(INPUT_DEV_MOUSE, bus.mouse_hook, mouse, bus.timing)
+        if mouse && bus.mouse_hook == 0u64 {
+            bus_unavailable(mut bus)
+        }
+    }
+}
+
+/// Removes and installs the hooks again, then resyncs key state.
+priv fn bus_reinstall(mut bus: Bus, why: SyncReason) needs { InputOs } {
+    let kbd = bus.kbd_hook != 0u64
+    let mouse = bus.mouse_hook != 0u64
+    if !kbd && !mouse {
+        bus_sync(mut bus, why)
+        return
+    }
+    bus_take_ring(mut bus)
+    bus_set_hooks(mut bus, false, false)
+    bus_set_hooks(mut bus, kbd, mouse)
+    bus_sync(mut bus, why)
+    bus.stats.reinstalls += 1u64
+    bus.events.push(BusEvent.Reinstalled { count: bus.stats.reinstalls })
+}
+
+/// Registers or changes one hotkey and reports whether it is ours now.
+pub fn bus_set_hotkey(mut bus: Bus, tool: str, id: str, combo: Combo) -> HotkeyStatus needs { InputOs } {
+    bus_clear_hotkey(mut bus, tool, id)
+    let status: HotkeyStatus = if hotkey_reserved(combo) { .Reserved } else { .Ok }
+    for h in bus.hotkeys {
+        if status == .Ok && h.combo == combo && h.status != .Reserved {
+            status = .Taken
+        }
+    }
+    let ours_twice = status == .Taken
+    let reg_id = bus.next_reg_id
+    bus.next_reg_id += 1u64.to_u32()
+    // The hook can deliver a combination another program owns: ask Windows first.
+    if status == .Ok && hotkey_needs_hook(combo, InputOs.altgr_layout(), bus.settings.altgr_hotkeys) {
+        if InputOs.register(reg_id, combo_register_mods(combo), combo_vk(combo)) {
+            InputOs.unregister(reg_id)
+        } else {
+            status = .Taken
+        }
+    }
+    if ours_twice {
+        return status
+    }
+    bus.hotkeys.push(BusHotkey { tool: tool.clone(), id: id.clone(), combo, status, reg_id })
+    bus_apply(mut bus)
+    match bus_find_hotkey(bus, tool, id) {
+        .Some(i) => {
+            let h = bus.hotkeys[i]
+            // Not registered and not refused: the hook was meant to deliver it.
+            if h.status == .Ok && !h.registered && !bus_paused(bus) && bus.unavailable { .Unsupported } else { h.status }
+        }
+        .None => .Unsupported,
+    }
+}
+
+priv fn bus_drop_hotkey(mut bus: Bus, i: u64) needs { InputOs } {
+    if bus.hotkeys[i].registered {
+        InputOs.unregister(bus.hotkeys[i].reg_id)
+    }
+    let reg_id = bus.hotkeys[i].reg_id
+    bus.hotkeys.retain { h => h.reg_id != reg_id }
+}
+
+pub fn bus_clear_hotkey(mut bus: Bus, tool: str, id: str) needs { InputOs } {
+    if bus_find_hotkey(bus, tool, id) is .Some(i) {
+        bus_drop_hotkey(mut bus, i)
+        bus_apply(mut bus)
+    }
+}
+
+pub fn bus_subscribe(mut bus: Bus, move sub: Subscription) needs { InputOs } {
+    bus_take_ring(mut bus)
+    let keyed = sub
+    keyed.key = bus.next_reg_id
+    bus.next_reg_id += 1u64.to_u32()
+    bus.subs.push(keyed)
+    bus_apply(mut bus)
+}
+
+pub fn bus_remove_tool(mut bus: Bus, tool: str) needs { InputOs } {
+    bus_take_ring(mut bus)
+    bus_release_owner(mut bus, tool)
+    bus.subs.retain { s => s.tool != tool }
+    let i = bus.hotkeys.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bus.hotkeys[i].tool == tool {
+            bus_drop_hotkey(mut bus, i)
+        }
+    }
+    bus_apply(mut bus)
+}
+
+/// Queues keys for `owner` as one batch. Refused, and not recorded, while the
+/// panic key has paused input tools or when the batch cannot be queued.
+pub fn bus_inject(mut bus: Bus, owner: str, keys: [InjectKey]) -> bool needs { InputOs } {
+    if bus.panicked || !bus_send(mut bus, keys) {
+        return false
+    }
+    ledger_record(mut bus.ledger, owner, keys)
+    true
+}
+
+priv fn bus_send(mut bus: Bus, keys: [InjectKey]) -> bool needs { InputOs } {
+    if keys.len() == 0u64 {
+        return true
+    }
+    if bus.worker == 0u64 {
+        bus.worker = InputOs.worker_start()
+    }
+    bus.worker != 0u64 && InputOs.inject(bus.worker, keys)
+}
+
+priv fn bus_queue_ups(mut bus: Bus, ups: Vec<InjectKey>) needs { InputOs } {
+    if !bus_send(mut bus, ups.view_of()) {
+        // Not sent: the stuck-key guard retries at the next resync.
+        for k in ups {
+            bus.ledger.unsure.push(k.vk)
+        }
+    }
+}
+
+pub fn bus_release_owner(mut bus: Bus, owner: str) needs { InputOs } {
+    let ups = ledger_release(mut bus.ledger, .Some(owner.clone()), false)
+    bus_queue_ups(mut bus, ups)
+}
+
+/// Releases everything when input may be refused (lock screen, UAC, sleep).
+priv fn bus_release_blind(mut bus: Bus) needs { InputOs } {
+    let ups = ledger_release(mut bus.ledger, .None, true)
+    bus_queue_ups(mut bus, ups)
+}
+
+/// Stuck-key guard: release only keys we injected that Windows still reports down.
+priv fn bus_stuck_guard(mut bus: Bus) needs { InputOs } {
+    let down = [0u64; 4]
+    for h in bus.ledger.held {
+        input_bit_put(mut down, h.vk, InputOs.real_down(h.vk))
+    }
+    for vk in bus.ledger.unsure {
+        input_bit_put(mut down, vk, InputOs.real_down(vk))
+    }
+    let ups = ledger_stuck(mut bus.ledger, down)
+    bus_queue_ups(mut bus, ups)
+}
+
+pub fn bus_command(mut bus: Bus, move command: BusCommand) needs { InputOs } {
+    match move command {
+        .Subscribe(sub) => bus_subscribe(mut bus, sub),
+        .RemoveTool(tool) => bus_remove_tool(mut bus, tool),
+        .SetHotkey { tool, id, combo } => {
+            let status = bus_set_hotkey(mut bus, tool, id, combo)
+            bus.events.push(BusEvent.Status { tool, id, status })
+        }
+        .ClearHotkey { tool, id } => bus_clear_hotkey(mut bus, tool, id),
+        .Inject { owner, keys } => {
+            let _ = bus_inject(mut bus, owner, keys.view_of())
+        }
+        .ReleaseOwner(owner) => bus_release_owner(mut bus, owner),
+    }
+}
+
+/// `WM_HOTKEY`.
+pub fn bus_on_hotkey(mut bus: Bus, reg_id: u32) {
+    for h in bus.hotkeys {
+        if h.reg_id == reg_id && h.registered {
+            bus.events.push(BusEvent.Hotkey { tool: h.tool.clone(), id: h.id.clone() })
+        }
+    }
+}
+
+/// After the input thread woke: deliver what the hooks queued.
+pub fn bus_drain(mut bus: Bus) needs { InputOs } {
+    bus_take_ring(mut bus)
+    if bus.owed_hook && input_outstanding(InputOs.load_state()) == 0u64 {
+        bus_apply(mut bus)
+    }
+}
+
+/// One raw input event. `physical` means it came from a device (`hDevice != 0`).
+pub fn bus_on_raw(mut bus: Bus, ev: InputEvent, physical: bool, now_ms: u64) needs { InputOs } {
+    let ours = ev.extra == INPUT_OUR_TAG
+    if ours || (!physical && !bus.settings.handle_injected) {
+        return
+    }
+    let vk = input_normalize_vk(ev.vk, ev.scan, ev.extended)
+    let kbd = ev.device == INPUT_DEV_KEYBOARD
+    let hooked = if kbd { bus.kbd_hook != 0u64 } else { bus.mouse_hook != 0u64 }
+    input_bit_put(mut bus.raw_vks, vk, true)
+    if physical && hooked {
+        if ev.down {
+            let state = InputOs.load_state()
+            // Raw input names the physical button, the hook (assumed) the swapped one.
+            let seen = input_take_seen(mut state, vk) || (!kbd && (vk == 1u32 || vk == 2u32) && input_take_seen(mut state, vk ^ 3u32))
+            InputOs.store_state(state)
+            let reinstall = if kbd {
+                if !seen { bus.stats.misses += 1u64 }
+                health_raw_down(mut bus.kbd_health, seen, ev.time_ms)
+            } else {
+                if !seen { bus.stats.misses += 1u64 }
+                health_raw_down(mut bus.mouse_health, seen, ev.time_ms)
+            }
+            if reinstall {
+                bus_reinstall(mut bus, .Install)
+            }
+        } else if !InputOs.real_down(vk) {
+            // Raw input runs behind the hook: the key may be down again already.
+            let state = InputOs.load_state()
+            input_state_forget(mut state, vk)
+            InputOs.store_state(state)
+        }
+    }
+    if physical && kbd && bus.settings.panic_key {
+        panic_key(mut bus.panic, vk, ev.down, now_ms)
+    }
+    let mods = input_mods(bus.raw_down, vk)
+    let was_down = input_bit(bus.raw_down, vk)
+    input_bit_put(mut bus.raw_down, vk, ev.down)
+    if ev.down {
+        bus.stats.downs += 1u64
+    } else {
+        bus.stats.ups += 1u64
+    }
+    if bus_paused(bus) {
+        return
+    }
+    for i in input_observers(bus.compiled.view_of(), bus.fg_exe, ev.device, vk, mods) {
+        let s = bus.compiled[i]
+        bus.events.push(BusEvent.Key { tool: s.tool.clone(), id: s.id.clone(), device: ev.device, vk, mods, down: ev.down, repeat: ev.down && was_down })
+    }
+}
+
+pub fn bus_on_system(mut bus: Bus, event: SystemEvent) needs { InputOs } {
+    match event {
+        .Lock | .Suspend => bus_release_blind(mut bus),
+        .DesktopSwitch => if InputOs.desktop_ours() {
+            bus_resync(mut bus)
+        } else {
+            bus_release_blind(mut bus)
+        },
+        .Unlock | .Resume | .SessionConnect => bus_resync(mut bus),
+        .Foreground => {
+            bus_sync(mut bus, .Foreground)
+            bus_apply(mut bus)
+        }
+        .Moved => if bus.settings.game_mode && InputOs.fullscreen() != bus.fullscreen {
+            bus_apply(mut bus)
+        },
+    }
+}
+
+/// Back from a state where events were lost: guard, forget, reinstall, recheck.
+priv fn bus_resync(mut bus: Bus) needs { InputOs } {
+    bus_stuck_guard(mut bus)
+    bus.raw_down = [0u64; 4]
+    bus.panic = PanicTracker {}
+    bus_reinstall(mut bus, .Resync)
+    bus_apply(mut bus)
+}
+
+/// Milliseconds clock of the pending panic deadline, `.None` when nothing is timed.
+pub fn bus_deadline(bus: Bus) -> Option<u64> {
+    bus.panic.deadline_ms
+}
+
+/// Toggles the panic pause once the four keys were held long enough.
+pub fn bus_tick(mut bus: Bus, now_ms: u64) needs { InputOs } {
+    if !panic_due(mut bus.panic, now_ms) {
+        return
+    }
+    if bus.panicked {
+        bus.panicked = false
+        bus_apply(mut bus)
+        bus.events.push(BusEvent.Resumed)
+        return
+    }
+    bus.panicked = true
+    if bus.worker != 0u64 {
+        InputOs.inject_flush(bus.worker)
+    }
+    let ups = ledger_release(mut bus.ledger, .None, false)
+    bus_queue_ups(mut bus, ups)
+    bus_apply(mut bus)
+    bus.events.push(BusEvent.Paused)
+}
+
+/// Releases injected keys and removes everything the bus installed.
+pub fn bus_stop(mut bus: Bus) needs { InputOs } {
+    bus_take_ring(mut bus)
+    let ups = ledger_release(mut bus.ledger, .None, false)
+    bus_queue_ups(mut bus, ups)
+    bus.subs.clear()
+    for h in bus.hotkeys {
+        if h.registered {
+            InputOs.unregister(h.reg_id)
+        }
+    }
+    bus.hotkeys.clear()
+    bus.panicked = false
+    // Stopping owes nobody a key-up.
+    bus_set_hooks(mut bus, false, false)
+    bus_apply(mut bus)
+    if bus.worker != 0u64 {
+        InputOs.worker_stop(bus.worker)
+        bus.worker = 0u64
+    }
+}
+
+pub fn bus_stats(bus: Bus) -> BusStats needs { InputOs } {
+    let out = bus.stats.clone()
+    out.held = input_bit_count(bus.raw_down)
+    out.unavailable = bus.unavailable
+    for w in 0u64..4u64 {
+        out.raw_swallowed = out.raw_swallowed || (bus.raw_vks[w] & bus.swallowed_vks[w]) != 0u64
+    }
+    if bus.page {
+        out.drops = InputOs.load_state().drops
+        let (p99, max) = InputOs.callback_timing()
+        out.p99_us = p99
+        out.max_us = max
+    }
+    out
+}

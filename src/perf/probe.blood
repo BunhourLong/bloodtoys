@@ -148,10 +148,10 @@ pub fn perf_run_probes(exe: str, tmp_dir: str, starts: u64) -> ProbeSuiteOutcome
 }
 
 /// Fresh probe process entry: open and pre-warm the hidden panel, register the real Alt+Space
-/// hotkey on its dedicated listener thread, record the warmed timestamp, then build the 5,000
+/// hotkey on the input thread, record the warmed timestamp, then build the 5,000
 /// entry fixture (P6 placeholder until task 08) and record that timestamp too.
 pub fn run_bench_probe(path: str, entry_ns: u64) -> u8 needs {
-    ui.WindowHost, WinMonitors, WinHotkey, UiInbox, std.sys.Env, std.sys.Fs, std.tasks.Tasks
+    ui.WindowHost, WinMonitors, WinHotkey, UiInbox, WinInput, WinInputSyms, WinFullscreen, std.Unsafe, std.sys.Env, std.sys.Fs, std.tasks.Tasks
 } {
     let result = ProbeResult {}
     if std.os.target() is .Windows {
@@ -169,18 +169,14 @@ pub fn run_bench_probe(path: str, entry_ns: u64) -> u8 needs {
             let origin = panel_screen_origin(host)
             state.origin_x = origin.x
             state.origin_y = origin.y
-            let status = std.sync.Shared.new_atomic<u32>(0u32)
-            let tid = std.sync.Shared.new_atomic<u32>(0u32)
-            let stop = std.sync.Shared.new_atomic<bool>(false)
+            let io = bus_io_new(host)
             scope(max_concurrency = 2) {
-                let task = fork { run_hotkey_listener(host, status, tid, stop, arrival) }
-                let st = wait_hotkey_status(status)
-                if st is .Ok {
-                    result.hotkey = "ok"
-                } else if st is .Taken {
-                    result.hotkey = "taken"
-                } else {
-                    result.hotkey = "unsupported"
+                let setup = BusSetup { hotkeys: [BusHotkeyRequest { tool: "launch", id: "launch.show", combo: default_combo() }] }
+                let task = fork { run_input_thread(setup, io) }
+                result.hotkey = match input_thread_status(io) {
+                    .Ok => "ok",
+                    .Taken => "taken",
+                    .Reserved | .Unsupported => "unsupported",
                 }
                 result.warmed_ns = std.perf.now_ns().saturating_sub(entry_ns)
                 // P6 placeholder: prepare the 5,000-entry fixture index until task 08 lands.
@@ -189,12 +185,10 @@ pub fn run_bench_probe(path: str, entry_ns: u64) -> u8 needs {
                 let rows = prepared_batch_query(batch, "fire", ctx)
                 perf_results_checksum(rows).black_box()
                 result.index_ns = std.perf.now_ns().saturating_sub(entry_ns)
-                stop_hotkey_listener(tid, status, stop)
+                input_thread_stop(io)
                 let _ = task.join_ok()
             }
-            status.release_atomic()
-            tid.release_atomic()
-            stop.release_atomic()
+            bus_io_release(move io)
         }
         arrival.release_atomic()
         runner.close()

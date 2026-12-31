@@ -305,3 +305,33 @@ test "legacy diagnostic commands tolerate --config FILE and strip it before disp
     }
     assert parse_error_text(e2) == "missing value for --config"
 }
+
+test "hotkey check reports a reserved combination with exit code 6 without asking Windows" {
+    provide { FakeHotkeys(.Ok), std.sys.Stdio.Capture, std.sys.MemFs } {
+        assert run_hotkey_check_with(flags_combo("Ctrl+F12"), .None) == 6
+        assert std.sys.Stdio.Capture.stdout_text()? == "hotkey Ctrl+F12: reserved\n"
+    }
+    assert hotkey_failure_notice(.Reserved, true) is .Some(.HotkeyUnavailable)
+}
+
+test "input soak flag takes a bounded number of seconds" {
+    let .Ok(.Run(soak)) = parse_app_args(["--input-soak", "300", "--report", "soak.txt"], true) else {
+        assert false
+        return
+    }
+    assert soak.mode is .InputSoak && soak.soak_seconds == 300u64 && !soak.use_hotkey
+    for bad in ["0", "3601", "x", "-1"] {
+        assert parse_app_args(["--input-soak", bad.clone()], true) is .Err(.BadSoakSeconds)
+    }
+    assert parse_app_args(["--input-soak"], true) is .Err(.BadSoakSeconds)
+}
+
+test "R13: config check reports bad input settings and excluded apps" {
+    for source in ["schema = 1\n[input]\ngame_mode = \"yes\"\n", "schema = 1\n[tools.launch]\nexcluded_apps = 3\n"] {
+        provide { LiveFsAtomic, std.sys.Stdio.Capture, std.sys.MemFs } {
+            std.sys.write_text("c.toml", source)?
+            assert run_config_check("c.toml", .None) == 1u8
+            assert std.sys.Stdio.Capture.stdout_text()?.starts_with("config: invalid (c.toml): ")
+        }
+    }
+}

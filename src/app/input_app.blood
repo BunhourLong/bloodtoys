@@ -1,0 +1,27 @@
+namespace bloodtoys
+
+/// Applies one input bus event on the UI thread: panic toasts and diagnostic
+/// log lines. Never logs keys (C9).
+priv fn bus_event_apply(mut rt: ToolHostRuntime, move event: BusEvent, now_ms: u64) needs { ToastOverlay, FullscreenProbe } {
+    match move event {
+        .Paused => runtime_show_toast(mut rt, "launch", strings_text("input.panic.paused"), .Info, now_ms),
+        .Resumed => runtime_show_toast(mut rt, "launch", strings_text("input.panic.resumed"), .Info, now_ms),
+        .Reinstalled { count } => rt.logs.push("bloodtoys input: hook reinstalled ($count)"),
+        .Unavailable => rt.logs.push("bloodtoys input: hooks unavailable"),
+        .Status { tool, id, status } => rt.logs.push("bloodtoys input: hotkey $tool/$id: $status"),
+        .PowerToys { tool, combo, module } => rt.logs.push("bloodtoys input: hotkey $combo of $tool is also used by PowerToys $module"),
+        // No resident tool consumes these yet; each tool task connects its own.
+        .Hotkey { .. } | .Key { .. } => (),
+    }
+}
+
+/// `[input]` settings of a loaded config; a bad section logs and uses the defaults.
+pub fn input_settings_or_default(source: Option<str>) -> InputSettings needs { std.sys.Env, std.sys.Fs } {
+    match input_settings_resolve(source) {
+        .Ok(s) => s,
+        .Err(e) => {
+            log("bloodtoys start: ${config_error_text(e)}")
+            InputSettings {}
+        }
+    }
+}

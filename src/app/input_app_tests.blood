@@ -1,0 +1,20 @@
+namespace bloodtoys
+
+test "panic pause and resume are shown through the toast queue" {
+    provide { SilentToastOverlay, FakeFullscreenProbe(false) } {
+        let rt = tool_host_runtime_new(tool_registry(), [])
+        bus_event_apply(mut rt, BusEvent.Paused, 0u64)
+        let .Some(first) = toast_visible(rt.toasts) else {
+            assert false
+            return
+        }
+        assert first.message == "Input tools are paused. Hold both Ctrl and both Shift for 3 seconds to turn them back on."
+        bus_event_apply(mut rt, BusEvent.Resumed, 10_000u64)
+        let _ = toast_tick(mut rt.toasts, 10_000u64)
+        let .Some(second) = toast_visible(rt.toasts) else {
+            assert false
+            return
+        }
+        assert second.message == "Input tools are back on."
+    }
+}

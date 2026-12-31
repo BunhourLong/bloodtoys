@@ -1,0 +1,410 @@
+namespace bloodtoys
+
+const T_LCTRL: u32 = 0xA2u32
+const T_RCTRL: u32 = 0xA3u32
+const T_LSHIFT: u32 = 0xA0u32
+const T_LALT: u32 = 0xA4u32
+const T_RALT: u32 = 0xA5u32
+const T_LWIN: u32 = 0x5Bu32
+const T_A: u32 = 0x41u32
+const T_K: u32 = 0x4Bu32
+const T_L: u32 = 0x4Cu32
+const T_DEL: u32 = 0x2Eu32
+
+priv fn t_key(vk: u32, down: bool) -> InputEvent {
+    InputEvent { vk, down, scan: if vk == T_LCTRL { 0x1Du32 } else { 0u32 }, extended: vk == T_RCTRL || vk == T_RALT }
+}
+
+priv fn t_sub(class: InputClass, vk: u32, mods: u8, tool: str) -> Subscription {
+    Subscription { tool: tool.clone(), class, vk, mods, effect: .Swallow }
+}
+
+priv fn t_table(subs: [Subscription]) -> InputTable {
+    // The bus gives every subscription a key; here it is the position.
+    let keyed: Vec<Subscription> = []
+    for i in 0u64..subs.len() {
+        let s = subs[i].clone()
+        s.key = i.to_u32()
+        keyed.push(s)
+    }
+    input_compile(keyed.view_of(), "", false, false, false)
+}
+
+priv fn t_feed(mut st: HookState, table: InputTable, vk: u32, down: bool) -> InputDecision {
+    input_decide(mut st, table, t_key(vk, down), INPUT_RING_LEN)
+}
+
+test "class order is the fixed table, not registration order" {
+    assert INPUT_CLASS_ORDER[0] == .Recorder
+    assert INPUT_CLASS_ORDER[1] == .Safety
+    assert INPUT_CLASS_ORDER[2] == .Remap
+    assert INPUT_CLASS_ORDER[3] == .Hold
+    assert INPUT_CLASS_ORDER[4] == .Hotkey
+    assert INPUT_CLASS_ORDER[5] == .Watcher
+    // Registered lowest first; the table still asks them highest first.
+    let subs = [t_sub(.Hotkey, T_K, 0u8, "hot"), t_sub(.Hold, T_K, 0u8, "hold"), t_sub(.Remap, T_K, 0u8, "remap"), t_sub(.Safety, T_K, 0u8, "safe"), t_sub(.Recorder, T_K, 0u8, "rec")]
+    let table = t_table(subs)
+    assert table.len == 5u64
+    for i in 0u64..5u64 {
+        assert subs[table.slots[i].sub.to_u64()].class == INPUT_CLASS_ORDER[i]
+    }
+    let st = HookState {}
+    let d = t_feed(mut st, table, T_K, true)
+    assert d.swallow && subs[d.item.sub.to_u64()].tool == "rec"
+}
+
+test "exact modifiers, and the key-up follows its key-down across table swaps and pause" {
+    let subs = [t_sub(.Hotkey, T_K, MOD_BIT_CTRL, "a")]
+    let table = t_table(subs)
+    let empty = input_compile(subs, "", true, false, false)
+    assert empty.len == 0u64
+    let st = HookState {}
+    // Ctrl+Shift+K is not Ctrl+K.
+    let _ = t_feed(mut st, table, T_LCTRL, true)
+    let _ = t_feed(mut st, table, T_LSHIFT, true)
+    assert !t_feed(mut st, table, T_K, true).swallow
+    // Releasing Shift while K is held never starts swallowing it.
+    let _ = t_feed(mut st, table, T_LSHIFT, false)
+    assert !t_feed(mut st, table, T_K, true).swallow
+    assert !t_feed(mut st, empty, T_K, false).swallow
+    // Swallowed down: repeat and up stay swallowed after the table is replaced.
+    let d = t_feed(mut st, table, T_K, true)
+    assert d.swallow && d.queue && !d.item.repeat && d.item.mods == MOD_BIT_CTRL
+    let r = t_feed(mut st, empty, T_K, true)
+    assert r.swallow && r.item.repeat
+    let u = t_feed(mut st, empty, T_K, false)
+    assert u.swallow && u.queue && !u.item.down
+    assert input_outstanding(st) == 0u64
+    // And a passed down keeps its up after a subscription appears.
+    assert !t_feed(mut st, empty, T_K, true).swallow
+    assert !t_feed(mut st, table, T_K, false).swallow
+}
+
+test "Win+L and Ctrl+Alt+Del are never swallowed, by the recorder either" {
+    let subs = [Subscription { tool: "rec", class: .Recorder, any_key: true, effect: .Swallow }, t_sub(.Remap, T_L, MOD_BIT_WIN, "r")]
+    let table = t_table(subs)
+    let st = HookState {}
+    // The recorder passes modifiers so Windows still sees these chords.
+    assert !t_feed(mut st, table, T_LWIN, true).swallow
+    assert !t_feed(mut st, table, T_L, true).swallow
+    assert !t_feed(mut st, table, T_L, false).swallow
+    assert !t_feed(mut st, table, T_LWIN, false).swallow
+    assert !t_feed(mut st, table, T_LCTRL, true).swallow
+    assert !t_feed(mut st, table, T_LALT, true).swallow
+    assert !t_feed(mut st, table, T_DEL, true).swallow
+    assert !t_feed(mut st, table, T_DEL, false).swallow
+    assert t_feed(mut st, table, T_K, true).swallow
+}
+
+test "AltGr never fires a Ctrl+Alt shortcut unless allowed" {
+    let both = MOD_BIT_CTRL | MOD_BIT_ALT
+    let strict = [t_sub(.Hotkey, T_K, both, "a")]
+    let allowed = [Subscription { tool: "a", class: .Hotkey, vk: T_K, mods: both, effect: .Swallow, allow_altgr: true }]
+    // AltGr: Left Ctrl with scan 0x21D, then Right Alt.
+    let st = HookState {}
+    let fake = InputEvent { vk: T_LCTRL, down: true, scan: INPUT_ALTGR_SCAN }
+    let _ = input_decide(mut st, t_table(strict), fake, 8u64)
+    let _ = t_feed(mut st, t_table(strict), T_RALT, true)
+    assert !t_feed(mut st, t_table(strict), T_K, true).swallow
+    let _ = t_feed(mut st, t_table(strict), T_K, false)
+    assert t_feed(mut st, t_table(allowed), T_K, true).swallow
+    let _ = t_feed(mut st, t_table(allowed), T_K, false)
+    // A real Left Ctrl + Right Alt still fires.
+    let real = HookState {}
+    let _ = t_feed(mut real, t_table(strict), T_LCTRL, true)
+    let _ = t_feed(mut real, t_table(strict), T_RALT, true)
+    assert t_feed(mut real, t_table(strict), T_K, true).swallow
+}
+
+test "our own injected events are never handled; foreign ones follow the setting" {
+    let subs = [t_sub(.Remap, T_A, 0u8, "r")]
+    let pass = t_table(subs)
+    let handle = input_compile(subs, "", false, true, false)
+    let st = HookState {}
+    let ours = InputEvent { vk: T_A, down: true, injected: true, extra: INPUT_OUR_TAG }
+    let d = input_decide(mut st, handle, ours, 8u64)
+    assert !d.swallow && !d.queue
+    assert !input_bit(st.down, T_A) && !input_bit(st.down_injected, T_A)
+    let foreign = InputEvent { vk: T_A, down: true, injected: true }
+    let up = InputEvent { vk: T_A, injected: true }
+    assert !input_decide(mut st, pass, foreign, 8u64).swallow
+    assert !input_decide(mut st, pass, up, 8u64).swallow
+    assert input_decide(mut st, handle, foreign, 8u64).swallow
+    // The setting changed mid-press: the up is still swallowed.
+    assert input_decide(mut st, pass, up, 8u64).swallow
+    // A press passed under "pass" is not captured by a later "handle".
+    assert !input_decide(mut st, pass, foreign, 8u64).swallow
+    assert !input_decide(mut st, handle, foreign, 8u64).swallow
+}
+
+test "a full ring passes the press and counts it, and always keeps room for key-ups" {
+    let subs = [t_sub(.Remap, T_A, 0u8, "r"), t_sub(.Remap, T_K, 0u8, "r")]
+    let table = t_table(subs)
+    let st = HookState {}
+    let d = input_decide(mut st, table, t_key(T_A, true), 1u64)
+    assert !d.swallow && !d.queue && st.drops == 1u64
+    let _ = input_decide(mut st, table, t_key(T_A, false), 1u64)
+    assert input_decide(mut st, table, t_key(T_A, true), 2u64).swallow
+    // One slot left, owed to A's key-up: K passes.
+    assert !input_decide(mut st, table, t_key(T_K, true), 1u64).swallow
+    let repeat = input_decide(mut st, table, t_key(T_A, true), 1u64)
+    assert repeat.swallow && !repeat.queue
+    let up = input_decide(mut st, table, t_key(T_A, false), 1u64)
+    assert up.swallow && up.queue
+}
+
+test "excluded apps match the exact file name, ASCII case ignored" {
+    let subs = [Subscription { tool: "a", class: .Remap, vk: T_A, effect: .Swallow, excluded_apps: ["Game.exe"] }]
+    assert input_compile(subs, "game.EXE", false, false, false).len == 0u64
+    assert input_compile(subs, "game.exe.bak", false, false, false).len == 1u64
+    assert input_compile(subs, "", false, false, false).len == 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_decide_without_heap(table: InputTable) -> u64 {
+    let st = HookState {}
+    let swallowed = 0u64
+    for i in 0u64..1000u64 {
+        let vk = 0x41u32 + (i % 26u64).to_u32()
+        if input_decide(mut st, table, t_key(vk, true), INPUT_RING_LEN).swallow {
+            swallowed += 1u64
+        }
+        let _ = input_decide(mut st, table, t_key(vk, false), INPUT_RING_LEN)
+    }
+    swallowed
+}
+
+test "the decide step allocates nothing" {
+    let subs = [t_sub(.Remap, T_A, 0u8, "r"), Subscription { tool: "rec", class: .Recorder, any_key: true, effect: .Swallow }]
+    assert t_decide_without_heap(t_table(subs)) == 1000u64
+}
+
+test "event records unpack" {
+    let k = input_kbd_event(0x41u32, 30u32, 0x91u32, 7u32, 9u64)
+    assert !k.down && k.injected && k.extended && k.extra == 9u64 && k.time_ms == 7u32
+    assert input_mouse_event(0x200u64, 0u32, 0u32, 0u32, 0u64) is .None
+    let .Some(x2) = input_mouse_event(0x20Bu64, 0x20000u32, 1u32, 0u32, 0u64) else {
+        assert false
+        return
+    }
+    assert x2.vk == 6u32 && x2.down && x2.injected && x2.device == INPUT_DEV_MOUSE
+    let both = input_raw_buttons(3u32)
+    assert both.len() == 2u64 && both[0].0 == 1u32 && both[0].1 && !both[1].1
+    assert input_raw_key(0x36u32, 0u32, 0x10u32, 0u32) is .Some(_)
+    assert input_raw_key(0u32, 0u32, 255u32, 0u32) is .None
+    assert input_normalize_vk(0x10u32, 0x36u32, false) == 0xA1u32
+    assert input_normalize_vk(0x11u32, 0u32, true) == T_RCTRL
+    assert input_normalize_vk(0x12u32, 0u32, false) == T_LALT
+    let buckets: [u32; 4] = [98u32, 1u32, 0u32, 1u32]
+    assert input_p99_us(buckets) == 1u64
+}
+
+test "the table, state and ring fit their places in the page" {
+    assert std.mem.size_of<InputTable>() <= PAGE_TABLE_B - PAGE_TABLE_A
+    assert PAGE_TABLE_B + std.mem.size_of<InputTable>() <= PAGE_STATE
+    assert std.mem.size_of<HookState>() <= STATE_BYTES && PAGE_STATE + STATE_BYTES <= PAGE_RING
+    assert PAGE_RING + std.mem.size_of<RingItem>() * INPUT_RING_LEN <= PAGE_HIST
+    assert PAGE_HIST + PAGE_HIST_LEN * 4u64 <= INPUT_PAGE_BYTES
+}
+
+// ---- Recorded-event replay -------------------------------------------------
+
+/// Deterministic xorshift so a failing sequence replays from its number.
+priv fn t_next(mut seed: u64) -> u64 {
+    seed ^= seed << 13u32
+    seed ^= seed >> 7u32
+    seed ^= seed << 17u32
+    seed
+}
+
+/// The bus resyncs from `GetAsyncKeyState`: passed keys still held (or injected
+/// and not released) read as down. A passed press it reports up is over.
+priv fn t_sync(mut st: HookState, mut press: [u8; 512], physical: [bool; 10], keys: [u32; 10], why: SyncReason) {
+    let real = [0u64; 4]
+    for i in 0u64..10u64 {
+        let vk = keys[i].to_u64()
+        if (physical[i] && press[vk] == 1u8) || press[vk + 256u64] == 1u8 {
+            input_bit_put(mut real, keys[i], true)
+        }
+    }
+    input_state_sync(mut st, real, why)
+    for i in 0u64..10u64 {
+        if !input_bit(real, keys[i]) && press[keys[i].to_u64()] == 1u8 {
+            press[keys[i].to_u64()] = 0u8
+        }
+    }
+}
+
+/// What Windows and the bus believe about one press: 0 none, 1 passed, 2 swallowed.
+priv fn t_check(mut st: HookState, table: InputTable, ev: InputEvent, free: u64, mut press: [u8; 512], mut owner: [u32; 512], mut last: [u32; 512], mut queued: u64) {
+    let slot = (ev.vk + if ev.injected { 256u32 } else { 0u32 }).to_u64()
+    let before_down = st.down
+    let before_swallowed = st.swallowed
+    // A held key auto-repeats; a down this long after the last one is a new press.
+    if ev.extra != INPUT_OUR_TAG && press[slot] == 2u8 && ev.down && ev.time_ms.wrapping_sub(last[slot]) > INPUT_REPEAT_MS {
+        press[slot] = 0u8
+    }
+    if ev.extra != INPUT_OUR_TAG && ev.down {
+        last[slot] = ev.time_ms
+    }
+    let d = input_decide(mut st, table, ev, free)
+    if ev.extra == INPUT_OUR_TAG {
+        // Never handled and never changes state.
+        assert !d.swallow && !d.queue
+        assert st.down[1] == before_down[1] && st.down[2] == before_down[2] && st.swallowed[1] == before_swallowed[1] && st.swallowed[2] == before_swallowed[2]
+        return
+    }
+    if d.queue {
+        assert free > 0u64
+        queued += 1u64
+    }
+    if press[slot] == 2u8 {
+        // Repeat or up of a swallowed press; its up is always queued.
+        assert d.swallow
+        // R5: the repeat and the up reach whoever got the down.
+        assert d.item.sub == owner[slot]
+        if !ev.down {
+            assert d.queue
+        }
+    } else if press[slot] == 1u8 {
+        assert !d.swallow
+    } else if d.swallow {
+        assert ev.down && d.queue && !d.item.repeat
+        assert !(ev.vk == T_L && d.item.mods == MOD_BIT_WIN)
+        assert !(ev.vk == T_DEL && (d.item.mods & 3u8) == 3u8)
+    }
+    if press[slot] == 0u8 && d.swallow {
+        owner[slot] = d.item.sub
+    }
+    press[slot] = if !ev.down { 0u8 } else if d.swallow { 2u8 } else { 1u8 }
+}
+
+test "replay of 600 recorded sequences leaves nothing stuck" {
+    let keys: [u32; 10] = [T_LCTRL, T_RCTRL, T_LSHIFT, T_LALT, T_RALT, T_LWIN, T_A, T_K, T_L, T_DEL]
+    let subs = [
+        t_sub(.Remap, T_A, 0u8, "r"),
+        t_sub(.Hotkey, T_K, MOD_BIT_CTRL, "h"),
+        t_sub(.Hotkey, T_K, MOD_BIT_CTRL | MOD_BIT_ALT, "h2"),
+        t_sub(.Remap, T_L, MOD_BIT_WIN, "l"),
+        t_sub(.Remap, T_LWIN, 0u8, "w"),
+    ]
+    let recorder = [Subscription { tool: "rec", class: .Recorder, any_key: true, effect: .Swallow, key: 90u32 }]
+    for i in 0u64..subs.len() {
+        subs[i].key = 10u32 + i.to_u32()
+    }
+    let tables_subs = [t_table(subs), t_table(recorder), input_compile(subs, "", true, false, false), input_compile(subs, "", false, true, false), t_table([])]
+    let lost_total = 0u64
+    let refreshed = 0u64
+    let swallowed_total = 0u64
+    for n in 0u64..600u64 {
+        let seed = 0x9E37_79B9_7F4A_7C15u64 ^ (n + 1u64)
+        let st = HookState {}
+        let press: [u8; 512] = [0u8; 512]
+        let owner: [u32; 512] = [0u32; 512]
+        let last: [u32; 512] = [0u32; 512]
+        let physical: [bool; 10] = [false; 10]
+        let table = tables_subs[n % 5u64]
+        let queued = 0u64
+        // A real ring, tiny in every other group so it fills between drains.
+        let capacity = if (n / 4u64) % 2u64 == 0u64 { 6u64 } else { INPUT_RING_LEN }
+        let now = 0u32
+        for step in 0u64..120u64 {
+            let r = t_next(mut seed)
+            let k = (r % 10u64)
+            let kind = (r >> 8u32) % 16u64
+            let free = capacity - queued
+            if kind == 0u64 {
+                table = tables_subs[(r >> 12u32) % 5u64]
+            } else if kind == 1u64 && physical[k] {
+                // Lost key-up: released, but the hook never hears of it.
+                physical[k] = false
+                lost_total += 1u64
+            } else if kind == 2u64 || kind == 3u64 {
+                // Another program's injected event, interleaved.
+                let ev = InputEvent { vk: keys[k], down: (r >> 30u32) % 2u64 == 0u64, injected: true, time_ms: now }
+                t_check(mut st, table, ev, free, mut press, mut owner, mut last, mut queued)
+            } else if kind == 4u64 {
+                let ev = InputEvent { vk: keys[k], down: (r >> 30u32) % 2u64 == 0u64, injected: true, extra: INPUT_OUR_TAG, time_ms: now }
+                t_check(mut st, table, ev, free, mut press, mut owner, mut last, mut queued)
+            } else if kind == 5u64 {
+                queued = 0u64
+            } else if kind == 14u64 {
+                // Reinstall: Windows reports passed keys as down, swallowed as up.
+                t_sync(mut st, mut press, physical, keys, .Install)
+            } else if kind == 15u64 && (r >> 40u32) % 4u64 == 0u64 {
+                // Lost key-up, then a foreground change, then the next press.
+                if press[keys[k].to_u64()] != 0u8 {
+                    physical[k] = false
+                    t_sync(mut st, mut press, physical, keys, .Foreground)
+                    now = now.wrapping_add(5000u32)
+                    let ev = InputEvent { time_ms: now, vk: keys[k], down: true, scan: if keys[k] == T_LCTRL { 0x1Du32 } else { 0u32 }, extended: keys[k] == T_RCTRL || keys[k] == T_RALT }
+                    // It is a new press: forget the lost one.
+                    press[keys[k].to_u64()] = 0u8
+                    physical[k] = true
+                    let d = input_decide(mut st, table, ev, capacity - queued)
+                    assert !d.item.repeat
+                    if d.queue {
+                        queued += 1u64
+                    }
+                    press[keys[k].to_u64()] = if d.swallow { 2u8 } else { 1u8 }
+                    owner[keys[k].to_u64()] = d.item.sub
+                    last[keys[k].to_u64()] = now
+                    refreshed += 1u64
+                }
+            } else {
+                // Press, auto-repeat or release.
+                let down = !physical[k] || kind == 6u64
+                physical[k] = down
+                let was = press[keys[k].to_u64()]
+                now = now.wrapping_add(10u32)
+                let ev = t_key(keys[k], down)
+                ev.time_ms = now
+                t_check(mut st, table, ev, free, mut press, mut owner, mut last, mut queued)
+                if was == 0u8 && press[keys[k].to_u64()] == 2u8 {
+                    swallowed_total += 1u64
+                }
+            }
+            assert queued <= capacity
+        }
+        // Everything still open gets its key-up.
+        for i in 0u64..512u64 {
+            if press[i] != 0u8 {
+                let ev = InputEvent { vk: (i % 256u64).to_u32(), injected: i >= 256u64, time_ms: now }
+                t_check(mut st, table, ev, capacity - queued, mut press, mut owner, mut last, mut queued)
+            }
+        }
+        assert input_outstanding(st) == 0u64
+        for w in 0u64..4u64 {
+            assert st.swallowed[w] == 0u64 && st.swallowed_injected[w] == 0u64
+        }
+        // Modifiers balanced: none left down by a key that got its key-up.
+        for i in 0u64..10u64 {
+            assert !(press[keys[i].to_u64()] != 0u8)
+            if input_bit(st.down, keys[i]) {
+                assert false
+            }
+        }
+        assert input_mods(st.down, 0u32) == 0u8
+    }
+    // The generator really exercised both paths.
+    assert lost_total > 1000u64 && swallowed_total > 1000u64 && refreshed > 100u64
+}
+
+test "R3: injected records carry our tag where Windows reads it" {
+    // KEYBDINPUT.dwExtraInfo is at byte 24, MOUSEINPUT.dwExtraInfo at byte 32.
+    let k = input_record(0x41u32, true, 30u32)
+    assert k[0] == 1u32 && k[2] == (0x41u32 | (30u32 << 16u32)) && k[3] == 0u32
+    assert k[6] == 0xD7015A17u32 && k[7] == 0x0000B100u32 && k[8] == 0u32 && k[9] == 0u32
+    let m = input_record(1u32, false, 0u32)
+    assert m[0] == 0u32 && m[5] == 4u32
+    assert m[8] == 0xD7015A17u32 && m[9] == 0x0000B100u32 && m[6] == 0u32 && m[7] == 0u32
+}
+
+test "R9: a swallowed key-down marks the key as seen, without adding up" {
+    let table = t_table([t_sub(.Remap, T_A, 0u8, "r")])
+    let st = HookState {}
+    for i in 0u64..3u64 {
+        assert t_feed(mut st, table, T_A, true).swallow
+    }
+    assert st.seen[T_A.to_u64()] == 1u8
+}

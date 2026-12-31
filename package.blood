@@ -11,6 +11,43 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: [
             "blood_ui_post_event",
+            "CallNextHookEx",
+            "SetWindowsHookExW",
+            "UnhookWindowsHookEx",
+            "VirtualAlloc",
+            "VirtualFree",
+            "GetModuleHandleW",
+            "MsgWaitForMultipleObjectsEx",
+            "CreateWindowExW",
+            "SetWindowLongPtrW",
+            "DefWindowProcW",
+            "PostMessageW",
+            "WTSRegisterSessionNotification",
+            "WTSUnRegisterSessionNotification",
+            "RegisterRawInputDevices",
+            "GetRawInputData",
+            "SetWinEventHook",
+            "UnhookWinEvent",
+            "OpenProcess",
+            "QueryFullProcessImageNameW",
+            "GetKeyboardLayoutList",
+            "VkKeyScanExW",
+            "GetAsyncKeyState",
+            "OpenInputDesktop",
+            "CloseDesktop",
+            "MapVirtualKeyW",
+            "SendInput",
+            "CreateThread",
+            "CreateToolhelp32Snapshot",
+            "Process32FirstW",
+            "Process32NextW",
+            "bt_input_kbd",
+            "bt_input_kbd_timed",
+            "bt_input_mouse",
+            "bt_input_mouse_timed",
+            "bt_input_wndproc",
+            "bt_input_winevent",
+            "bt_input_inject_worker",
             "RegisterHotKey",
             "UnregisterHotKey",
             "PeekMessageW",
@@ -131,7 +168,7 @@ Package {
             "bt_raw_write_u16",
         ]
         windows: Link {
-            libs: ["user32", "shcore", "psapi", "ole32", "shell32", "windowsapp", "advapi32"]
+            libs: ["user32", "shcore", "psapi", "ole32", "shell32", "windowsapp", "advapi32", "wtsapi32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

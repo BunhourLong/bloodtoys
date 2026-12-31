@@ -21,9 +21,11 @@ pub struct StringArg {
 }
 
 /// The English string table (v1 ships English; task 80 adds more languages).
-pub const EN_STRING_COUNT: u64 = 274
-pub const EN_STRINGS: [StringEntry; 274] = [
+pub const EN_STRING_COUNT: u64 = 276
+pub const EN_STRINGS: [StringEntry; 276] = [
     StringEntry { key: "group.launch", text: "Launch" },
+    StringEntry { key: "input.panic.paused", text: "Input tools are paused. Hold both Ctrl and both Shift for 3 seconds to turn them back on." },
+    StringEntry { key: "input.panic.resumed", text: "Input tools are back on." },
     StringEntry { key: "group.windows", text: "Windows" },
     StringEntry { key: "group.mouse", text: "Mouse" },
     StringEntry { key: "group.keyboard", text: "Keyboard" },

@@ -1,0 +1,146 @@
+namespace bloodtoys
+
+// PowerToys settings are untrusted input (C8): bounded size and depth, bad JSON = no finding.
+
+pub const POWERTOYS_MAX_BYTES: u64 = 262_144u64
+pub const POWERTOYS_MAX_DEPTH: u64 = 32u64
+
+/// A PowerToys hotkey object (`win`, `ctrl`, `alt`, `shift`, `code`).
+@derive(Copy, Eq, Show)
+pub struct PowerToysHotkey {
+    pub mods: u8 = 0u8
+    pub vk: u32 = 0u32
+}
+
+priv fn powertoys_parse(text: str) -> Option<std.json.Value> {
+    if text.len() > POWERTOYS_MAX_BYTES {
+        return .None
+    }
+    // Refuse deep nesting before the recursive parser sees it.
+    let depth = 0u64
+    let in_str = false
+    let escaped = false
+    let bytes: [u8] = text
+    for b in bytes {
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '{' || b == '[' {
+            depth += 1u64
+            if depth > POWERTOYS_MAX_DEPTH {
+                return .None
+            }
+        } else if (b == '}' || b == ']') && depth > 0u64 {
+            depth -= 1u64
+        }
+    }
+    try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn powertoys_name_safe(name: str) -> bool {
+    name.len() > 0u64 && name.len() <= 64u64 && !name.contains("/") && !name.contains("\\") && !name.contains(":") && !name.contains("..")
+}
+
+/// Enabled module names from the general `settings.json`.
+pub fn powertoys_enabled(general: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(doc) = powertoys_parse(general) else {
+        return out
+    }
+    if doc.get_view("enabled") is .Some(section) {
+        if section is .Object { keys, values } {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if (values[i].as_bool() ?? false) && powertoys_name_safe(keys[i]) {
+                    out.push(keys[i].clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn powertoys_flag(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn powertoys_walk(v: std.json.Value, depth: u64, mut out: Vec<PowerToysHotkey>) {
+    if depth > POWERTOYS_MAX_DEPTH {
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            let code = match v.get_view("code") {
+                .Some(c) => c.as_u64() ?? 0u64,
+                .None => 0u64,
+            }
+            if code > 0u64 && code < 256u64 && v.get_view("win") is .Some(_) {
+                let mods = 0u8
+                if powertoys_flag(v, "alt") { mods |= MOD_BIT_ALT }
+                if powertoys_flag(v, "ctrl") { mods |= MOD_BIT_CTRL }
+                if powertoys_flag(v, "shift") { mods |= MOD_BIT_SHIFT }
+                if powertoys_flag(v, "win") { mods |= MOD_BIT_WIN }
+                out.push(PowerToysHotkey { mods, vk: code.to_u32() })
+            }
+            for i in 0u64..values.len() {
+                powertoys_walk(values[i], depth + 1u64, mut out)
+            }
+        }
+        .List { items } => for i in 0u64..items.len() {
+            powertoys_walk(items[i], depth + 1u64, mut out)
+        },
+        _ => (),
+    }
+}
+
+/// Every hotkey object in one module's `settings.json`.
+pub fn powertoys_hotkeys(module_json: str) -> Vec<PowerToysHotkey> {
+    let out: Vec<PowerToysHotkey> = []
+    if powertoys_parse(module_json) is .Some(doc) {
+        powertoys_walk(doc, 0u64, mut out)
+    }
+    out
+}
+
+/// One of our hotkeys that a PowerToys module also uses.
+@derive(Eq, Show)
+pub struct PowerToysConflict {
+    pub tool: str
+    pub combo: Combo
+    pub module: str
+}
+
+/// Our hotkey as `(tool, combo)`.
+@derive(Eq, Show)
+pub struct OwnedCombo {
+    pub tool: str
+    pub combo: Combo
+}
+
+pub fn powertoys_conflicts(ours: [OwnedCombo], module: str, module_json: str) -> Vec<PowerToysConflict> {
+    let out: Vec<PowerToysConflict> = []
+    let theirs = powertoys_hotkeys(module_json)
+    for o in ours {
+        for t in theirs {
+            if t.vk == combo_vk(o.combo) && t.mods == combo_input_mods(o.combo) {
+                out.push(PowerToysConflict { tool: o.tool.clone(), combo: o.combo, module: module.clone() })
+                break
+            }
+        }
+    }
+    out
+}

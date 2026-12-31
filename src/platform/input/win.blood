@@ -1,0 +1,958 @@
+namespace bloodtoys
+
+// Win32 side of the input bus. The hook callbacks allocate nothing, take no
+// lock and call only `CallNextHookEx` (spec A15, S1).
+
+// shortcut: Blood has no mutable statics, so the callbacks find their state in
+// a page reserved at a fixed address; use a static once Blood has one.
+pub const INPUT_PAGE_ADDR: u64 = 0x5A10_0000_0000u64
+pub const INPUT_PAGE_BYTES: u64 = 65_536u64
+// Page layout.
+const PAGE_TABLE_PTR: u64 = 0u64
+const PAGE_HEAD: u64 = 8u64
+const PAGE_TAIL: u64 = 12u64
+const PAGE_MAX_NS: u64 = 16u64
+pub const PAGE_TABLE_A: u64 = 64u64
+pub const PAGE_TABLE_B: u64 = 4096u64
+pub const PAGE_STATE: u64 = 8192u64
+pub const PAGE_RING: u64 = 16_384u64
+pub const PAGE_HIST: u64 = 32_768u64
+pub const PAGE_HIST_LEN: u64 = 1024u64
+
+// The table and state are copied field by field, so neither needs `Copy`.
+const TABLE_LEN: u64 = 0u64
+const TABLE_INJECTED: u64 = 8u64
+const TABLE_SLOTS: u64 = 16u64
+const STATE_DOWN: u64 = 0u64
+const STATE_DOWN_INJECTED: u64 = 32u64
+const STATE_SWALLOWED: u64 = 64u64
+const STATE_SWALLOWED_INJECTED: u64 = 96u64
+const STATE_SEEN: u64 = 128u64
+const STATE_OWNER: u64 = 384u64
+const STATE_DOWN_MS: u64 = 2432u64
+const STATE_ALTGR: u64 = 4480u64
+const STATE_DROPS: u64 = 4488u64
+/// End of the state copy inside the page (tested against the next region).
+pub const STATE_BYTES: u64 = 4496u64
+
+const WM_QUIT_MSG: u32 = 0x0012u32
+const WM_HOTKEY_MSG: u32 = 0x0312u32
+const WM_INPUT_MSG: u32 = 0x00FFu32
+/// Thread messages: a command waits; a session, power or window change.
+pub const WM_BUS_COMMAND: u32 = 0x8001u32
+const WM_BUS_SESSION: u32 = 0x8002u32
+const WM_BUS_POWER: u32 = 0x8003u32
+const WM_BUS_WINEVENT: u32 = 0x8004u32
+
+const PROBE_KEYBOARD: u32 = 13u32
+const PROBE_MOUSE: u32 = 14u32
+
+/// The only call the normal hook callbacks make.
+shareable extern service WinHookNext {
+    @target(os = "windows")
+    fn CallNextHookEx(hook: u64, code: i32, wparam: u64, lparam: i64) -> i64 = "CallNextHookEx"
+}
+
+shareable extern service WinInputSyms {
+    @c_symbol("bt_input_kbd")
+    fn kbd() -> std.ffi.CFn<fn(i32, u64, u64) -> i64>
+    @c_symbol("bt_input_kbd_timed")
+    fn kbd_timed() -> std.ffi.CFn<fn(i32, u64, u64) -> i64>
+    @c_symbol("bt_input_mouse")
+    fn mouse() -> std.ffi.CFn<fn(i32, u64, u64) -> i64>
+    @c_symbol("bt_input_mouse_timed")
+    fn mouse_timed() -> std.ffi.CFn<fn(i32, u64, u64) -> i64>
+    @c_symbol("bt_input_wndproc")
+    fn wndproc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("bt_input_winevent")
+    fn winevent() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>
+    @c_symbol("bt_input_inject_worker")
+    fn worker() -> std.ffi.CFn<fn(u64) -> u32>
+}
+
+@repr(C) @derive(Copy)
+pub struct WinRawDevice {
+    usage_page: u16 = 1u16
+    usage: u16 = 0u16
+    flags: u32 = 0u32
+    hwnd: u64 = 0u64
+}
+
+/// `RAWINPUT`: 24-byte header and up to 24 bytes of keyboard or mouse data.
+@repr(C) @derive(Copy)
+pub struct WinRawInput {
+    kind: u32 = 0u32
+    size: u32 = 0u32
+    device: u64 = 0u64
+    wparam: u64 = 0u64
+    d0: u32 = 0u32
+    d1: u32 = 0u32
+    d2: u32 = 0u32
+    d3: u32 = 0u32
+    d4: u32 = 0u32
+    d5: u32 = 0u32
+}
+
+shareable extern service WinInput {
+    @target(os = "windows")
+    fn SetWindowsHookExW(id: i32, proc: std.ffi.CFn<fn(i32, u64, u64) -> i64>, module: u64, thread: u32) -> u64 = "SetWindowsHookExW"
+    @target(os = "windows")
+    fn UnhookWindowsHookEx(hook: u64) -> i32 = "UnhookWindowsHookEx"
+    @target(os = "windows")
+    fn VirtualAlloc(addr: u64, size: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
+    @target(os = "windows")
+    fn VirtualFree(addr: u64, size: u64, kind: u32) -> i32 = "VirtualFree"
+    @target(os = "windows")
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
+    @target(os = "windows")
+    fn MsgWaitForMultipleObjectsEx(count: u32, handles: u64, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx"
+    @target(os = "windows")
+    fn PeekMessageW(mut msg: WinMsg, hwnd: u64, filter_min: u32, filter_max: u32, remove: u32) -> i32 = "PeekMessageW"
+    @target(os = "windows")
+    fn DispatchMessageW(msg: WinMsg) -> i64 = "DispatchMessageW"
+    @target(os = "windows")
+    fn PostThreadMessageW(thread: u32, message: u32, wparam: u64, lparam: i64) -> i32 = "PostThreadMessageW"
+    @target(os = "windows")
+    fn GetCurrentThreadId() -> u32 = "GetCurrentThreadId"
+    @target(os = "windows")
+    fn CreateWindowExW(ex: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW"
+    @target(os = "windows")
+    fn DestroyWindow(hwnd: u64) -> i32 = "DestroyWindow"
+    @target(os = "windows")
+    fn SetWindowLongPtrW(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    @target(os = "windows")
+    fn DefWindowProcW(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "DefWindowProcW"
+    @target(os = "windows")
+    fn PostMessageW(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW"
+    @target(os = "windows")
+    fn WTSRegisterSessionNotification(hwnd: u64, flags: u32) -> i32 = "WTSRegisterSessionNotification"
+    @target(os = "windows")
+    fn WTSUnRegisterSessionNotification(hwnd: u64) -> i32 = "WTSUnRegisterSessionNotification"
+    @target(os = "windows")
+    fn RegisterRawInputDevices(device: WinRawDevice, count: u32, size: u32) -> i32 = "RegisterRawInputDevices"
+    @target(os = "windows")
+    fn GetRawInputData(handle: u64, command: u32, mut data: WinRawInput, mut size: u32, header: u32) -> u32 = "GetRawInputData"
+    @target(os = "windows")
+    fn SetWinEventHook(min: u32, max: u32, module: u64, proc: std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>, pid: u32, thread: u32, flags: u32) -> u64 = "SetWinEventHook"
+    @target(os = "windows")
+    fn UnhookWinEvent(hook: u64) -> i32 = "UnhookWinEvent"
+    @target(os = "windows")
+    fn GetForegroundWindow() -> u64 = "GetForegroundWindow"
+    @target(os = "windows")
+    fn GetWindowThreadProcessId(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    @target(os = "windows")
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    @target(os = "windows")
+    fn QueryFullProcessImageNameW(process: u64, flags: u32, @ptr mut name: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW"
+    @target(os = "windows")
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle"
+    @target(os = "windows")
+    fn GetKeyboardLayoutList(count: i32, @ptr mut list: [u64]) -> i32 = "GetKeyboardLayoutList"
+    @target(os = "windows")
+    fn VkKeyScanExW(ch: u16, layout: u64) -> i16 = "VkKeyScanExW"
+    @target(os = "windows")
+    fn GetAsyncKeyState(vk: i32) -> i16 = "GetAsyncKeyState"
+    @target(os = "windows")
+    fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> u64 = "OpenInputDesktop"
+    @target(os = "windows")
+    fn CloseDesktop(desktop: u64) -> i32 = "CloseDesktop"
+    @target(os = "windows")
+    fn MapVirtualKeyW(code: u32, kind: u32) -> u32 = "MapVirtualKeyW"
+    @target(os = "windows")
+    fn SendInput(count: u32, inputs: u64, size: i32) -> u32 = "SendInput"
+    @target(os = "windows")
+    fn CreateThread(attrs: u64, stack: u64, start: std.ffi.CFn<fn(u64) -> u32>, param: u64, flags: u32, thread: u64) -> u64 = "CreateThread"
+    @target(os = "windows")
+    fn CreateEventW(attrs: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW"
+    @target(os = "windows")
+    fn SetEvent(handle: u64) -> i32 = "SetEvent"
+    @target(os = "windows")
+    fn WaitForSingleObject(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    @target(os = "windows")
+    fn GetProcessHeap() -> u64 = "GetProcessHeap"
+    @target(os = "windows")
+    fn HeapAlloc(heap: u64, flags: u32, size: u64) -> u64 = "HeapAlloc"
+    @target(os = "windows")
+    fn HeapFree(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    @target(os = "windows")
+    fn AcquireSRWLockExclusive(lock: u64) = "AcquireSRWLockExclusive"
+    @target(os = "windows")
+    fn ReleaseSRWLockExclusive(lock: u64) = "ReleaseSRWLockExclusive"
+}
+
+// ---- Hook callbacks -------------------------------------------------------
+
+@inline(always)
+priv fn input_table_read(at: u64) -> InputTable needs { std.Unsafe } {
+    InputTable {
+        len: std.ffi.Ptr.from_raw<u64>(at.wrapping_add(TABLE_LEN)).read()
+        handle_injected: std.ffi.Ptr.from_raw<bool>(at.wrapping_add(TABLE_INJECTED)).read()
+        slots: std.ffi.Ptr.from_raw<[InputSlot; 128]>(at.wrapping_add(TABLE_SLOTS)).read()
+    }
+}
+
+priv fn input_table_write(at: u64, table: InputTable) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(at + TABLE_LEN).write(table.len)
+    std.ffi.MutPtr.from_raw<bool>(at + TABLE_INJECTED).write(table.handle_injected)
+    std.ffi.MutPtr.from_raw<[InputSlot; 128]>(at + TABLE_SLOTS).write(table.slots)
+}
+
+@inline(always)
+priv fn input_state_read(at: u64) -> HookState needs { std.Unsafe } {
+    HookState {
+        down: std.ffi.Ptr.from_raw<[u64; 4]>(at.wrapping_add(STATE_DOWN)).read()
+        down_injected: std.ffi.Ptr.from_raw<[u64; 4]>(at.wrapping_add(STATE_DOWN_INJECTED)).read()
+        swallowed: std.ffi.Ptr.from_raw<[u64; 4]>(at.wrapping_add(STATE_SWALLOWED)).read()
+        swallowed_injected: std.ffi.Ptr.from_raw<[u64; 4]>(at.wrapping_add(STATE_SWALLOWED_INJECTED)).read()
+        seen: std.ffi.Ptr.from_raw<[u8; 256]>(at.wrapping_add(STATE_SEEN)).read()
+        owner: std.ffi.Ptr.from_raw<[u32; 512]>(at.wrapping_add(STATE_OWNER)).read()
+        down_ms: std.ffi.Ptr.from_raw<[u32; 512]>(at.wrapping_add(STATE_DOWN_MS)).read()
+        altgr_ctrl: std.ffi.Ptr.from_raw<bool>(at.wrapping_add(STATE_ALTGR)).read()
+        drops: std.ffi.Ptr.from_raw<u64>(at.wrapping_add(STATE_DROPS)).read()
+    }
+}
+
+@inline(always)
+priv fn input_state_write(at: u64, state: HookState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<[u64; 4]>(at.wrapping_add(STATE_DOWN)).write(state.down)
+    std.ffi.MutPtr.from_raw<[u64; 4]>(at.wrapping_add(STATE_DOWN_INJECTED)).write(state.down_injected)
+    std.ffi.MutPtr.from_raw<[u64; 4]>(at.wrapping_add(STATE_SWALLOWED)).write(state.swallowed)
+    std.ffi.MutPtr.from_raw<[u64; 4]>(at.wrapping_add(STATE_SWALLOWED_INJECTED)).write(state.swallowed_injected)
+    std.ffi.MutPtr.from_raw<[u8; 256]>(at.wrapping_add(STATE_SEEN)).write(state.seen)
+    std.ffi.MutPtr.from_raw<[u32; 512]>(at.wrapping_add(STATE_OWNER)).write(state.owner)
+    std.ffi.MutPtr.from_raw<[u32; 512]>(at.wrapping_add(STATE_DOWN_MS)).write(state.down_ms)
+    std.ffi.MutPtr.from_raw<bool>(at.wrapping_add(STATE_ALTGR)).write(state.altgr_ctrl)
+    std.ffi.MutPtr.from_raw<u64>(at.wrapping_add(STATE_DROPS)).write(state.drops)
+}
+
+/// Reads the page, decides, queues. True: swallow. `stamp_ns` is 0 unless timed.
+@inline(always)
+priv fn input_hook_decide(ev: InputEvent, stamp_ns: u64) -> bool needs { std.Unsafe } {
+    let table = input_table_read(std.ffi.Ptr.from_raw<u64>(INPUT_PAGE_ADDR.wrapping_add(PAGE_TABLE_PTR)).read())
+    let head_ptr = std.ffi.MutPtr.from_raw<u32>(INPUT_PAGE_ADDR.wrapping_add(PAGE_HEAD))
+    let head = head_ptr.read()
+    let used = head.wrapping_sub(std.ffi.Ptr.from_raw<u32>(INPUT_PAGE_ADDR.wrapping_add(PAGE_TAIL)).read()).to_u64()
+    let free = INPUT_RING_LEN.saturating_sub(used)
+    let state = input_state_read(INPUT_PAGE_ADDR.wrapping_add(PAGE_STATE))
+    let decision = input_decide(mut state, table, ev, free)
+    input_state_write(INPUT_PAGE_ADDR.wrapping_add(PAGE_STATE), state)
+    if decision.queue {
+        let item = decision.item
+        item.stamp_ns = stamp_ns
+        std.ffi.MutPtr.from_raw<RingItem>(INPUT_PAGE_ADDR.wrapping_add(PAGE_RING)).write_at(head.to_u64() % INPUT_RING_LEN, item)
+        head_ptr.write(head.wrapping_add(1u32))
+    }
+    decision.swallow
+}
+
+@inline(always)
+priv fn input_hook_kbd(lparam: u64, stamp_ns: u64) -> bool needs { std.Unsafe } {
+    input_hook_decide(input_kbd_event(
+        std.ffi.Ptr.from_raw<u32>(lparam).read(),
+        std.ffi.Ptr.from_raw<u32>(lparam.wrapping_add(4u64)).read(),
+        std.ffi.Ptr.from_raw<u32>(lparam.wrapping_add(8u64)).read(),
+        std.ffi.Ptr.from_raw<u32>(lparam.wrapping_add(12u64)).read(),
+        std.ffi.Ptr.from_raw<u64>(lparam.wrapping_add(16u64)).read(),
+    ), stamp_ns)
+}
+
+@inline(always)
+priv fn input_hook_mouse(message: u64, lparam: u64, stamp_ns: u64) -> bool needs { std.Unsafe } {
+    match input_mouse_event(
+        message,
+        std.ffi.Ptr.from_raw<u32>(lparam.wrapping_add(8u64)).read(),
+        std.ffi.Ptr.from_raw<u32>(lparam.wrapping_add(12u64)).read(),
+        std.ffi.Ptr.from_raw<u32>(lparam.wrapping_add(16u64)).read(),
+        std.ffi.Ptr.from_raw<u64>(lparam.wrapping_add(24u64)).read(),
+    ) {
+        .Some(ev) => input_hook_decide(ev, stamp_ns),
+        .None => false,
+    }
+}
+
+/// Diagnostic only (`--input-soak`): records one callback time.
+priv fn input_hook_time(start_ns: u64) needs { std.Unsafe } {
+    let ns = std.perf.now_ns().wrapping_sub(start_ns)
+    let max = std.ffi.MutPtr.from_raw<u64>(INPUT_PAGE_ADDR + PAGE_MAX_NS)
+    if ns > max.read() {
+        max.write(ns)
+    }
+    let us = ns / 1000u64
+    let i = if us < PAGE_HIST_LEN { us } else { PAGE_HIST_LEN - 1u64 }
+    let bucket = std.ffi.MutPtr.from_raw<u32>(INPUT_PAGE_ADDR + PAGE_HIST + i * 4u64)
+    bucket.write(bucket.read().wrapping_add(1u32))
+}
+
+@target(os = "windows")
+@c_fn("bt_input_kbd")
+fn bt_input_kbd(code: i32, wparam: u64, lparam: u64) -> i64 {
+    provide { std.Unsafe } {
+        provide { WinHookNext } {
+            if code == 0i32 && input_hook_kbd(lparam, 0u64) {
+                return 1i64
+            }
+            WinHookNext.CallNextHookEx(0u64, code, wparam, lparam.to_i64())
+        }
+    }
+}
+
+@target(os = "windows")
+@c_fn("bt_input_mouse")
+fn bt_input_mouse(code: i32, wparam: u64, lparam: u64) -> i64 {
+    provide { std.Unsafe } {
+        provide { WinHookNext } {
+            if code == 0i32 && input_hook_mouse(wparam, lparam, 0u64) {
+                return 1i64
+            }
+            WinHookNext.CallNextHookEx(0u64, code, wparam, lparam.to_i64())
+        }
+    }
+}
+
+@target(os = "windows")
+@c_fn("bt_input_kbd_timed")
+fn bt_input_kbd_timed(code: i32, wparam: u64, lparam: u64) -> i64 {
+    provide { std.Unsafe } {
+        provide { WinHookNext } {
+            let start = std.perf.now_ns()
+            let swallow = code == 0i32 && input_hook_kbd(lparam, start)
+            input_hook_time(start)
+            if swallow {
+                return 1i64
+            }
+            WinHookNext.CallNextHookEx(0u64, code, wparam, lparam.to_i64())
+        }
+    }
+}
+
+@target(os = "windows")
+@c_fn("bt_input_mouse_timed")
+fn bt_input_mouse_timed(code: i32, wparam: u64, lparam: u64) -> i64 {
+    provide { std.Unsafe } {
+        provide { WinHookNext } {
+            let start = std.perf.now_ns()
+            let swallow = code == 0i32 && input_hook_mouse(wparam, lparam, start)
+            input_hook_time(start)
+            if swallow {
+                return 1i64
+            }
+            WinHookNext.CallNextHookEx(0u64, code, wparam, lparam.to_i64())
+        }
+    }
+}
+
+// ---- Notifications (not hook callbacks) -----------------------------------
+
+/// Session and power messages are sent, not posted: repost them to the loop.
+@target(os = "windows")
+@c_fn("bt_input_wndproc")
+fn bt_input_wndproc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { std.Unsafe } {
+        provide { WinInput } {
+            if message == 0x02B1u32 {
+                let _ = WinInput.PostMessageW(hwnd, WM_BUS_SESSION, wparam, 0i64)
+            } else if message == 0x0218u32 {
+                let _ = WinInput.PostMessageW(hwnd, WM_BUS_POWER, wparam, 0i64)
+            }
+            WinInput.DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+    }
+}
+
+@target(os = "windows")
+@c_fn("bt_input_winevent")
+fn bt_input_winevent(hook: u64, event: u32, hwnd: u64, object: i32, child: i32, thread: u32, time: u32) {
+    let _ = hook
+    let _ = child
+    let _ = thread
+    let _ = time
+    provide { std.Unsafe } {
+        provide { WinInput } {
+            // Location changes arrive for every window; only the foreground one matters.
+            if event != EVENT_OBJECT_LOCATIONCHANGE || (object == 0i32 && hwnd == WinInput.GetForegroundWindow()) {
+                let _ = WinInput.PostThreadMessageW(WinInput.GetCurrentThreadId(), WM_BUS_WINEVENT, event.to_u64(), 0i64)
+            }
+        }
+    }
+}
+
+// ---- Injection worker -----------------------------------------------------
+
+// Control block: SRWLOCK @0, event @8, thread @16, head @24, tail @32, quit @40.
+// Batch block: next @0, count u32 @8, `count` 40-byte `INPUT` records @16.
+// The otherwise unused padding word of a record (@4) marks a key-down.
+const INJECT_BYTES: u64 = 48u64
+const BATCH_HEAD: u64 = 16u64
+const INPUT_RECORD: u64 = 40u64
+
+@target(os = "windows")
+@c_fn("bt_input_inject_worker")
+fn bt_input_inject_worker(block: u64) -> u32 {
+    provide { std.Unsafe } {
+        provide { WinInput } {
+            let head = std.ffi.MutPtr.from_raw<u64>(block + 24u64)
+            let tail = std.ffi.MutPtr.from_raw<u64>(block + 32u64)
+            let quit = std.ffi.Ptr.from_raw<u32>(block + 40u64)
+            let event = std.ffi.Ptr.from_raw<u64>(block + 8u64).read()
+            while true {
+                let _ = WinInput.WaitForSingleObject(event, 0xFFFF_FFFFu32)
+                while true {
+                    WinInput.AcquireSRWLockExclusive(block)
+                    let batch = head.read()
+                    if batch != 0u64 {
+                        let next = std.ffi.Ptr.from_raw<u64>(batch).read()
+                        head.write(next)
+                        if next == 0u64 {
+                            tail.write(0u64)
+                        }
+                    }
+                    WinInput.ReleaseSRWLockExclusive(block)
+                    if batch == 0u64 {
+                        break
+                    }
+                    let count = std.ffi.Ptr.from_raw<u32>(batch + 8u64).read()
+                    if count > 0u32 {
+                        let _ = WinInput.SendInput(count, batch + BATCH_HEAD, 40i32)
+                    }
+                    let _ = WinInput.HeapFree(WinInput.GetProcessHeap(), 0u32, batch)
+                }
+                WinInput.AcquireSRWLockExclusive(block)
+                let done = quit.read() != 0u32 && head.read() == 0u64
+                WinInput.ReleaseSRWLockExclusive(block)
+                if done {
+                    break
+                }
+            }
+            0u32
+        }
+    }
+}
+
+/// Starts the worker; 0 on failure.
+priv fn input_worker_start() -> u64 needs { std.Unsafe, WinInput, WinInputSyms } {
+    let block = WinInput.HeapAlloc(WinInput.GetProcessHeap(), 0x08u32, INJECT_BYTES)
+    if block == 0u64 {
+        return 0u64
+    }
+    let event = WinInput.CreateEventW(0u64, 0i32, 0i32, 0u64)
+    std.ffi.MutPtr.from_raw<u64>(block + 8u64).write(event)
+    let thread = if event == 0u64 { 0u64 } else { WinInput.CreateThread(0u64, 0u64, WinInputSyms.worker(), block, 0u32, 0u64) }
+    if thread == 0u64 {
+        if event != 0u64 {
+            let _ = WinInput.CloseHandle(event)
+        }
+        let _ = WinInput.HeapFree(WinInput.GetProcessHeap(), 0u32, block)
+        return 0u64
+    }
+    std.ffi.MutPtr.from_raw<u64>(block + 16u64).write(thread)
+    block
+}
+
+/// Appends one batch. False when it cannot be allocated: nothing was queued.
+priv fn input_worker_push(block: u64, keys: [InjectKey]) -> bool needs { std.Unsafe, WinInput } {
+    let n = keys.len()
+    let batch = WinInput.HeapAlloc(WinInput.GetProcessHeap(), 0x08u32, BATCH_HEAD + n * INPUT_RECORD)
+    if batch == 0u64 {
+        return false
+    }
+    std.ffi.MutPtr.from_raw<u32>(batch + 8u64).write(n.to_u32())
+    for i in 0u64..n {
+        let k = keys[i]
+        let scan = if k.vk <= 6u32 { 0u32 } else { WinInput.MapVirtualKeyW(k.vk, 0u32) }
+        let record = input_record(k.vk, k.down, scan)
+        record[1] = if k.down { 1u32 } else { 0u32 }
+        std.ffi.MutPtr.from_raw<[u32; 10]>(batch + BATCH_HEAD + i * INPUT_RECORD).write(record)
+    }
+    WinInput.AcquireSRWLockExclusive(block)
+    let tail = std.ffi.MutPtr.from_raw<u64>(block + 32u64)
+    let last = tail.read()
+    let link = if last == 0u64 { block + 24u64 } else { last }
+    std.ffi.MutPtr.from_raw<u64>(link).write(batch)
+    tail.write(batch)
+    WinInput.ReleaseSRWLockExclusive(block)
+    let _ = WinInput.SetEvent(std.ffi.Ptr.from_raw<u64>(block + 8u64).read())
+    true
+}
+
+/// Removes queued key-downs and keeps queued key-ups.
+priv fn input_worker_flush(block: u64) needs { std.Unsafe, WinInput } {
+    WinInput.AcquireSRWLockExclusive(block)
+    let batch = std.ffi.Ptr.from_raw<u64>(block + 24u64).read()
+    while batch != 0u64 {
+        let count = std.ffi.MutPtr.from_raw<u32>(batch + 8u64)
+        let kept = 0u32
+        for i in 0u64..count.read().to_u64() {
+            let record = std.ffi.Ptr.from_raw<[u32; 10]>(batch + BATCH_HEAD + i * INPUT_RECORD).read()
+            if record[1] == 0u32 {
+                std.ffi.MutPtr.from_raw<[u32; 10]>(batch + BATCH_HEAD + kept.to_u64() * INPUT_RECORD).write(record)
+                kept += 1u32
+            }
+        }
+        count.write(kept)
+        batch = std.ffi.Ptr.from_raw<u64>(batch).read()
+    }
+    WinInput.ReleaseSRWLockExclusive(block)
+}
+
+priv fn input_worker_stop(block: u64) needs { std.Unsafe, WinInput } {
+    WinInput.AcquireSRWLockExclusive(block)
+    std.ffi.MutPtr.from_raw<u32>(block + 40u64).write(1u32)
+    WinInput.ReleaseSRWLockExclusive(block)
+    let _ = WinInput.SetEvent(std.ffi.Ptr.from_raw<u64>(block + 8u64).read())
+    let thread = std.ffi.Ptr.from_raw<u64>(block + 16u64).read()
+    let done = WinInput.WaitForSingleObject(thread, 1000u32) == 0u32
+    let _ = WinInput.CloseHandle(thread)
+    // A worker still running keeps its block; the process is exiting anyway.
+    if done {
+        let _ = WinInput.CloseHandle(std.ffi.Ptr.from_raw<u64>(block + 8u64).read())
+        let _ = WinInput.HeapFree(WinInput.GetProcessHeap(), 0u32, block)
+    }
+}
+
+// ---- Live InputOs ---------------------------------------------------------
+
+/// Characters that exist on AltGr in the layouts that have it: Latin ranges, Greek,
+/// Cyrillic and the euro sign.
+priv fn input_layouts_have_altgr() -> bool needs { WinInput } {
+    let layouts = Vec.filled<u64>(32u64, 0u64)
+    let n = WinInput.GetKeyboardLayoutList(32i32, mut layouts)
+    for i in 0u64..std.num.clamp(n, 0i32, 32i32).to_u64() {
+        for ch in 0x20u32..0x0531u32 {
+            let code = if ch == 0x0530u32 { 0x20ACu32 } else { ch }
+            let state = (WinInput.VkKeyScanExW(code.to_u16(), layouts[i]).to_u16() >> 8u16)
+            if state == 6u16 || state == 7u16 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn input_foreground_exe() -> str needs { WinInput } {
+    let pid = 0u32
+    let _ = WinInput.GetWindowThreadProcessId(WinInput.GetForegroundWindow(), mut pid)
+    let process = WinInput.OpenProcess(0x1000u32, 0i32, pid)
+    if process == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u16>(1024u64, 0u16)
+    let size = 1024u32
+    let ok = WinInput.QueryFullProcessImageNameW(process, 0u32, mut buf, mut size) != 0i32
+    let _ = WinInput.CloseHandle(process)
+    if !ok || size > 1024u32 {
+        return ""
+    }
+    let start = 0u64
+    for i in 0u64..size.to_u64() {
+        if buf[i] == 0x5Cu16 {
+            start = i + 1u64
+        }
+    }
+    std.utf16.utf16_to_utf8_lossy(buf.view_of()[start..size.to_u64()])
+}
+
+pub layer LiveInputOs: InputOs needs { std.Unsafe, WinInput, WinInputSyms, WinHotkey, WinFullscreen } {
+    fn reserve_page() -> bool {
+        if !(std.os.target() is .Windows) {
+            return false
+        }
+        // MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE.
+        let got = WinInput.VirtualAlloc(INPUT_PAGE_ADDR, INPUT_PAGE_BYTES, 0x3000u32, 0x04u32)
+        if got != 0u64 && got != INPUT_PAGE_ADDR {
+            let _ = WinInput.VirtualFree(got, 0u64, 0x8000u32)
+        }
+        if got != INPUT_PAGE_ADDR {
+            return false
+        }
+        input_table_write(INPUT_PAGE_ADDR + PAGE_TABLE_A, InputTable {})
+        std.ffi.MutPtr.from_raw<u64>(INPUT_PAGE_ADDR + PAGE_TABLE_PTR).write(INPUT_PAGE_ADDR + PAGE_TABLE_A)
+        input_state_write(INPUT_PAGE_ADDR + PAGE_STATE, HookState {})
+        true
+    }
+    fn publish_table(table: InputTable) {
+        // Write the unused copy, then swap with one pointer store.
+        let current = std.ffi.Ptr.from_raw<u64>(INPUT_PAGE_ADDR + PAGE_TABLE_PTR).read()
+        let next = INPUT_PAGE_ADDR + if current == INPUT_PAGE_ADDR + PAGE_TABLE_A { PAGE_TABLE_B } else { PAGE_TABLE_A }
+        input_table_write(next, table)
+        std.ffi.MutPtr.from_raw<u64>(INPUT_PAGE_ADDR + PAGE_TABLE_PTR).write(next)
+    }
+    fn set_hook(device: u8, old: u64, on: bool, timing: bool) -> u64 {
+        if !(std.os.target() is .Windows) {
+            return 0u64
+        }
+        if old != 0u64 {
+            let _ = WinInput.UnhookWindowsHookEx(old)
+        }
+        if !on {
+            return 0u64
+        }
+        let kbd = device == INPUT_DEV_KEYBOARD
+        let proc = if kbd {
+            if timing { WinInputSyms.kbd_timed() } else { WinInputSyms.kbd() }
+        } else {
+            if timing { WinInputSyms.mouse_timed() } else { WinInputSyms.mouse() }
+        }
+        let id = if kbd { PROBE_KEYBOARD } else { PROBE_MOUSE }
+        WinInput.SetWindowsHookExW(id.to_i32(), proc, WinInput.GetModuleHandleW(0u64), 0u32)
+    }
+    fn set_window(old: u64, on: bool) -> u64 {
+        if !(std.os.target() is .Windows) {
+            return 0u64
+        }
+        if old != 0u64 {
+            let _ = WinInput.WTSUnRegisterSessionNotification(old)
+            let _ = WinInput.DestroyWindow(old)
+        }
+        if !on {
+            return 0u64
+        }
+        // Hidden top-level window: power broadcasts skip message-only windows.
+        let class = std.utf16.utf8_to_utf16("STATIC\0")
+        let hwnd = WinInput.CreateWindowExW(0x80u32, class.view_of(), 0u64, 0x8000_0000u32, 0i32, 0i32, 0i32, 0i32, 0u64, 0u64, 0u64, 0u64)
+        if hwnd != 0u64 {
+            let _ = WinInput.SetWindowLongPtrW(hwnd, -4i32, std.ffi.CFn.raw(WinInputSyms.wndproc()))
+            let _ = WinInput.WTSRegisterSessionNotification(hwnd, 0u32)
+        }
+        hwnd
+    }
+    fn set_raw(window: u64, device: u8, on: bool) -> bool {
+        if !(std.os.target() is .Windows) || (on && window == 0u64) {
+            return false
+        }
+        // RIDEV_INPUTSINK to receive in the background; RIDEV_REMOVE takes no window.
+        let usage: u16 = if device == INPUT_DEV_KEYBOARD { 6u16 } else { 2u16 }
+        let dev = WinRawDevice { usage, flags: if on { 0x100u32 } else { 0x1u32 }, hwnd: if on { window } else { 0u64 } }
+        WinInput.RegisterRawInputDevices(dev, 1u32, 16u32) != 0i32
+    }
+    fn set_winevent(old: u64, event: u32, pid: u32, on: bool) -> u64 {
+        if !(std.os.target() is .Windows) {
+            return 0u64
+        }
+        if on && old != 0u64 {
+            return old
+        }
+        if old != 0u64 {
+            let _ = WinInput.UnhookWinEvent(old)
+        }
+        if !on {
+            return 0u64
+        }
+        WinInput.SetWinEventHook(event, event, 0u64, WinInputSyms.winevent(), pid, 0u32, 0u32)
+    }
+    fn register(id: u32, mods: u32, vk: u32) -> bool {
+        std.os.target() is .Windows && WinHotkey.RegisterHotKey(0u64, id.to_i32(), mods, vk) != 0i32
+    }
+    fn unregister(id: u32) {
+        if std.os.target() is .Windows {
+            let _ = WinHotkey.UnregisterHotKey(0u64, id.to_i32())
+        }
+    }
+    fn worker_start() -> u64 {
+        if std.os.target() is .Windows { input_worker_start() } else { 0u64 }
+    }
+    fn inject(worker: u64, keys: [InjectKey]) -> bool { input_worker_push(worker, keys) }
+    fn inject_flush(worker: u64) { input_worker_flush(worker) }
+    fn worker_stop(worker: u64) { input_worker_stop(worker) }
+    fn take_ring() -> Vec<RingItem> {
+        let out: Vec<RingItem> = []
+        let head = std.ffi.Ptr.from_raw<u32>(INPUT_PAGE_ADDR + PAGE_HEAD).read()
+        let tail_ptr = std.ffi.MutPtr.from_raw<u32>(INPUT_PAGE_ADDR + PAGE_TAIL)
+        let tail = tail_ptr.read()
+        while tail != head {
+            out.push(std.ffi.Ptr.from_raw<RingItem>(INPUT_PAGE_ADDR + PAGE_RING).read_at(tail.to_u64() % INPUT_RING_LEN))
+            tail = tail.wrapping_add(1u32)
+        }
+        tail_ptr.write(tail)
+        out
+    }
+    fn load_state() -> HookState { input_state_read(INPUT_PAGE_ADDR + PAGE_STATE) }
+    fn store_state(move state: HookState) { input_state_write(INPUT_PAGE_ADDR + PAGE_STATE, state) }
+    fn callback_timing() -> (u64, u64) {
+        let buckets = Vec.with_capacity<u32>(PAGE_HIST_LEN)
+        for i in 0u64..PAGE_HIST_LEN {
+            buckets.push(std.ffi.Ptr.from_raw<u32>(INPUT_PAGE_ADDR + PAGE_HIST + i * 4u64).read())
+        }
+        (input_p99_us(buckets.view_of()), std.ffi.Ptr.from_raw<u64>(INPUT_PAGE_ADDR + PAGE_MAX_NS).read() / 1000u64)
+    }
+    fn altgr_layout() -> bool { std.os.target() is .Windows && input_layouts_have_altgr() }
+    fn real_down(vk: u32) -> bool { std.os.target() is .Windows && WinInput.GetAsyncKeyState(vk.to_i32()) < 0i16 }
+    fn desktop_ours() -> bool {
+        if !(std.os.target() is .Windows) {
+            return true
+        }
+        let desktop = WinInput.OpenInputDesktop(0u32, 0i32, 1u32)
+        if desktop == 0u64 {
+            return false
+        }
+        let _ = WinInput.CloseDesktop(desktop)
+        true
+    }
+    fn foreground_exe() -> str {
+        if std.os.target() is .Windows { input_foreground_exe() } else { "" }
+    }
+    fn foreground_pid() -> u32 {
+        if !(std.os.target() is .Windows) {
+            return 0u32
+        }
+        let pid = 0u32
+        let _ = WinInput.GetWindowThreadProcessId(WinInput.GetForegroundWindow(), mut pid)
+        pid
+    }
+    fn fullscreen() -> bool {
+        provide { LiveFullscreenProbe } {
+            FullscreenProbe.active()
+        }
+    }
+}
+
+// ---- Input thread ---------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct BusHotkeyRequest {
+    pub tool: str
+    pub id: str
+    pub combo: Combo
+}
+
+/// What the input thread starts with.
+pub struct BusSetup {
+    pub settings: InputSettings = InputSettings {}
+    /// The first one's status is the reply.
+    pub hotkeys: Vec<BusHotkeyRequest> = []
+    pub subs: Vec<Subscription> = []
+    pub timing: bool = false
+    /// Stop by itself after this long (`--input-soak`).
+    pub run_for_ms: Option<u64> = .None
+}
+
+/// The shared handles between the input thread and its owner.
+pub struct BusIo {
+    /// UI window to wake; 0 for none.
+    pub host: u64 = 0u64
+    /// `status_code` of the first hotkey, sent once everything is installed.
+    pub reply: std.sync.Channel<u32>
+    pub events: std.sync.Channel<BusEvent>
+    pub commands: std.sync.Channel<BusCommand>
+    pub thread: std.sync.Shared<std.sync.Atomic<u32>>
+    pub stop: std.sync.Shared<std.sync.Atomic<bool>>
+    /// `WM_HOTKEY` arrival time of the launcher hotkey (P1).
+    pub arrival: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn bus_io_new(host: u64) -> BusIo {
+    BusIo {
+        host
+        reply: std.sync.Channel.new<u32>(1u64)
+        events: std.sync.Channel.new<BusEvent>(256u64)
+        commands: std.sync.Channel.new<BusCommand>(64u64)
+        thread: std.sync.Shared.new_atomic<u32>(0u32)
+        stop: std.sync.Shared.new_atomic<bool>(false)
+        arrival: std.sync.Shared.new_atomic<u64>(0u64)
+    }
+}
+
+pub fn bus_io_release(move io: BusIo) {
+    let BusIo { host, reply, events, commands, thread, stop, arrival } = move io
+    let _ = host
+    std.sync.Channel.release(move reply)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move commands)
+    thread.release_atomic()
+    stop.release_atomic()
+    arrival.release_atomic()
+}
+
+priv fn input_now_ms() -> u64 {
+    std.perf.now_ns() / 1_000_000u64
+}
+
+priv fn input_raw_read(mut bus: Bus, handle: u64) needs { InputOs, WinInput } {
+    let data = WinRawInput {}
+    let size = 48u32
+    // RID_INPUT; the header is 24 bytes.
+    let got = WinInput.GetRawInputData(handle, 0x1000_0003u32, mut data, mut size, 24u32)
+    if got == 0u32 || got > 48u32 {
+        return
+    }
+    let now = input_now_ms()
+    let time = (now & 0xFFFF_FFFFu64).to_u32()
+    let physical = data.device != 0u64
+    if data.kind == 1u32 {
+        if input_raw_key(data.d0 & 0xFFFFu32, data.d0 >> 16u32, data.d1 >> 16u32, time) is .Some(ev) {
+            // Raw input keeps only the low half of `dwExtraInfo`.
+            if data.d3 != (INPUT_OUR_TAG & 0xFFFF_FFFFu64).to_u32() {
+                bus_on_raw(mut bus, ev, physical, now)
+            }
+        }
+    } else if data.kind == 0u32 && data.d5 != (INPUT_OUR_TAG & 0xFFFF_FFFFu64).to_u32() {
+        for (vk, down) in input_raw_buttons(data.d1 & 0xFFFFu32) {
+            bus_on_raw(mut bus, InputEvent { device: INPUT_DEV_MOUSE, vk, down, time_ms: time }, physical, now)
+        }
+    }
+}
+
+/// Sends queued events to the owner.
+priv fn input_flush(mut bus: Bus, io: BusIo) needs { UiInbox } {
+    let wake = false
+    for e in bus.events {
+        if e is .Hotkey { tool, id } && tool == "launch" && id == "launch.show" {
+            // The hook path has no WM_HOTKEY: stamp it here.
+            io.arrival.with { a => { let _ = a.compare_exchange(0u64, std.perf.now_ns(), .AcqRel, .Acquire) } }
+            if io.host != 0u64 {
+                let _ = UiInbox.post_event(io.host, ui.engine.EV_HOTKEY.to_u64(), 0u64, HOTKEY_ID.to_i64(), 0i64)
+            }
+        } else {
+            // A full channel drops the event: the owner is not draining.
+            if io.events.try_send(e.clone()) is .Ok(()) {
+                wake = true
+            }
+        }
+    }
+    bus.events.clear()
+    if wake && io.host != 0u64 {
+        let _ = UiInbox.post_event(io.host, ui.engine.EV_HOTKEY.to_u64(), 0u64, BUS_WAKE_HOTKEY_ID.to_i64(), 0i64)
+    }
+}
+
+priv fn input_loop(mut bus: Bus, io: BusIo, stop_at: Option<u64>) needs { InputOs, std.Unsafe, WinInput, WinInputSyms, UiInbox } {
+    let msg = WinMsg {}
+    while true {
+        input_flush(mut bus, io)
+        let now = input_now_ms()
+        if stop_at is .Some(at) && now >= at {
+            break
+        }
+        // Infinite unless the panic gesture or a soak deadline is pending (R2).
+        let wait = 0xFFFF_FFFFu64
+        if bus_deadline(bus) is .Some(at) {
+            wait = at.saturating_sub(now)
+        }
+        if stop_at is .Some(at) {
+            wait = std.num.min(wait, at.saturating_sub(now))
+        }
+        // QS_ALLINPUT, MWMO_INPUTAVAILABLE. Hook calls run inside this wait and PeekMessageW.
+        let _ = WinInput.MsgWaitForMultipleObjectsEx(0u32, 0u64, (wait & 0xFFFF_FFFFu64).to_u32(), 0x04FFu32, 0x0004u32)
+        while WinInput.PeekMessageW(mut msg, 0u64, 0u32, 0u32, 1u32) != 0i32 {
+            if msg.message == WM_QUIT_MSG {
+                return
+            } else if msg.message == WM_HOTKEY_MSG {
+                // P1: the arrival time is taken here, on the input thread.
+                io.arrival.with { a => a.store(std.perf.now_ns(), .Release) }
+                bus_on_hotkey(mut bus, (msg.w_param & 0xFFFF_FFFFu64).to_u32())
+                input_flush(mut bus, io)
+            } else if msg.message == WM_INPUT_MSG {
+                input_raw_read(mut bus, msg.l_param.to_u64())
+            } else if msg.message == WM_BUS_COMMAND {
+                while io.commands.try_recv() is .Ok(command) {
+                    bus_command(mut bus, move command)
+                }
+            } else if msg.message == WM_BUS_SESSION {
+                // WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK.
+                if msg.w_param == 7u64 {
+                    bus_on_system(mut bus, .Lock)
+                } else if msg.w_param == 8u64 {
+                    bus_on_system(mut bus, .Unlock)
+                } else if msg.w_param == 1u64 || msg.w_param == 3u64 {
+                    bus_on_system(mut bus, .SessionConnect)
+                }
+            } else if msg.message == WM_BUS_POWER {
+                // PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC.
+                if msg.w_param == 0x04u64 {
+                    bus_on_system(mut bus, .Suspend)
+                } else if msg.w_param == 0x12u64 {
+                    bus_on_system(mut bus, .Resume)
+                }
+            } else if msg.message == WM_BUS_WINEVENT {
+                let event = (msg.w_param & 0xFFFF_FFFFu64).to_u32()
+                if event == EVENT_SYSTEM_DESKTOPSWITCH {
+                    bus_on_system(mut bus, .DesktopSwitch)
+                } else if event == EVENT_SYSTEM_FOREGROUND {
+                    bus_on_system(mut bus, .Foreground)
+                } else {
+                    bus_on_system(mut bus, .Moved)
+                }
+            } else {
+                let _ = WinInput.DispatchMessageW(msg)
+            }
+        }
+        bus_drain(mut bus)
+        bus_tick(mut bus, input_now_ms())
+    }
+}
+
+/// The input thread: owns hooks, table, hotkeys, raw input and notifications
+/// until `WM_QUIT` (or the soak deadline). Off Windows it only replies.
+pub fn run_input_thread(setup: BusSetup, io: BusIo) -> BusStats needs { std.Unsafe, WinInput, WinInputSyms, WinHotkey, WinFullscreen, UiInbox } {
+    provide { LiveInputOs } {
+        input_thread_body(setup, io)
+    }
+}
+
+priv fn input_thread_body(setup: BusSetup, io: BusIo) -> BusStats needs { InputOs, std.Unsafe, WinInput, WinInputSyms, UiInbox } {
+    if !(std.os.target() is .Windows) {
+        let _ = io.reply.try_send(status_code(.Unsupported))
+        return BusStats { unavailable: true }
+    }
+    let msg = WinMsg {}
+    // Create the message queue before publishing the thread id, then check for a
+    // stop that was requested before the id was visible.
+    let _ = WinInput.PeekMessageW(mut msg, 0u64, 0u32, 0u32, 0u32)
+    let thread = WinInput.GetCurrentThreadId()
+    io.thread.with { a => a.store(thread, .SeqCst) }
+    if (io.stop.with { a => a.load(.SeqCst) }) {
+        return BusStats {}
+    }
+    let bus = bus_new(setup.settings.clone())
+    bus.timing = setup.timing
+    let status: HotkeyStatus = .Ok
+    for i in 0u64..setup.hotkeys.len() {
+        let h = setup.hotkeys[i]
+        let got = bus_set_hotkey(mut bus, h.tool, h.id, h.combo)
+        if i == 0u64 {
+            status = got
+        }
+    }
+    for s in setup.subs {
+        bus_subscribe(mut bus, s.clone())
+    }
+    let _ = io.reply.try_send(status_code(status))
+    let stop_at: Option<u64> = match setup.run_for_ms {
+        .Some(ms) => .Some(input_now_ms() + ms),
+        .None => .None,
+    }
+    input_loop(mut bus, io, stop_at)
+    let stats = bus_stats(bus)
+    bus_stop(mut bus)
+    input_flush(mut bus, io)
+    stats
+}
+
+/// Asks the input thread to leave its loop, even if it has not started yet.
+pub fn input_thread_stop(io: BusIo) needs { WinInput } {
+    io.stop.with { a => a.store(true, .SeqCst) }
+    let thread = io.thread.with { a => a.load(.SeqCst) }
+    if thread != 0u32 && std.os.target() is .Windows {
+        let _ = WinInput.PostThreadMessageW(thread, WM_QUIT_MSG, 0u64, 0i64)
+    }
+}
+
+/// Waits (at most 2 s) for the launcher hotkey status. A thread that never
+/// answers is `unsupported`, never mislabelled `taken`.
+pub fn input_thread_status(io: BusIo) -> HotkeyStatus {
+    match io.reply.recv_timeout(2_000_000_000u64) {
+        .Ok(code) => status_from_code(code),
+        .Err(_) => .Unsupported,
+    }
+}
+
+/// Hands a command to the input thread. False when it is full or not running.
+pub fn input_thread_send(io: BusIo, move command: BusCommand) -> bool needs { WinInput } {
+    let thread = io.thread.with { a => a.load(.SeqCst) }
+    if thread == 0u32 || !(std.os.target() is .Windows) {
+        return false
+    }
+    if !(io.commands.try_send(command) is .Ok(())) {
+        return false
+    }
+    WinInput.PostThreadMessageW(thread, WM_BUS_COMMAND, 0u64, 0i64) != 0i32
+}

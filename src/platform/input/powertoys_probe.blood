@@ -1,0 +1,122 @@
+namespace bloodtoys
+
+/// Is PowerToys running? Its settings files are read with `std.sys.Fs`.
+pub service PowerToysProbe {
+    fn running() -> bool
+}
+
+pub layer FakePowerToysProbe(running: bool): PowerToysProbe {
+    fn running() -> bool { running }
+}
+
+/// `PROCESSENTRY32W` (568 bytes).
+@repr(C) pub struct WinProcessEntry {
+    size: u32 = 568u32
+    usage: u32 = 0u32
+    pid: u32 = 0u32
+    _pad0: u32 = 0u32
+    heap: u64 = 0u64
+    module: u32 = 0u32
+    threads: u32 = 0u32
+    parent: u32 = 0u32
+    priority: i32 = 0i32
+    flags: u32 = 0u32
+    exe: [u16; 260] = [0u16; 260]
+}
+
+shareable extern service WinToolhelp {
+    @target(os = "windows")
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    @target(os = "windows")
+    fn Process32FirstW(snapshot: u64, mut entry: WinProcessEntry) -> i32 = "Process32FirstW"
+    @target(os = "windows")
+    fn Process32NextW(snapshot: u64, mut entry: WinProcessEntry) -> i32 = "Process32NextW"
+    @target(os = "windows")
+    fn CloseHandle(handle: u64) -> i32 = "CloseHandle"
+}
+
+priv fn powertoys_entry_matches(entry: WinProcessEntry) -> bool {
+    let name = std.utf16.utf8_to_utf16("PowerToys.exe")
+    for i in 0u64..name.len() {
+        // ASCII case folding is enough for this fixed name.
+        if (entry.exe[i] | 0x20u16) != (name[i] | 0x20u16) {
+            return false
+        }
+    }
+    entry.exe[name.len()] == 0u16
+}
+
+pub layer LivePowerToysProbe: PowerToysProbe needs { WinToolhelp } {
+    fn running() -> bool {
+        if !(std.os.target() is .Windows) {
+            return false
+        }
+        // TH32CS_SNAPPROCESS.
+        let snapshot = WinToolhelp.CreateToolhelp32Snapshot(2u32, 0u32)
+        if snapshot == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            return false
+        }
+        let entry = WinProcessEntry {}
+        let found = false
+        let more = WinToolhelp.Process32FirstW(snapshot, mut entry) != 0i32
+        while more && !found {
+            found = powertoys_entry_matches(entry)
+            more = WinToolhelp.Process32NextW(snapshot, mut entry) != 0i32
+        }
+        let _ = WinToolhelp.CloseHandle(snapshot)
+        found
+    }
+}
+
+/// Text of a settings file up to the size limit; anything else is `.None`.
+priv fn powertoys_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.bytes.Bytes.into_str(std.sys.Fs.read_regular_bounded(path, POWERTOYS_MAX_BYTES)?)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Which of `ours` an enabled PowerToys module also uses, while PowerToys runs.
+pub fn powertoys_probe(local_app_data: str, ours: [OwnedCombo]) -> Vec<PowerToysConflict> needs { PowerToysProbe, std.sys.Fs } {
+    let out: Vec<PowerToysConflict> = []
+    if ours.len() == 0u64 || !PowerToysProbe.running() {
+        return out
+    }
+    let root = "$local_app_data/Microsoft/PowerToys"
+    let .Some(general) = powertoys_read("$root/settings.json") else {
+        return out
+    }
+    for module in powertoys_enabled(general) {
+        if powertoys_read("$root/$module/settings.json") is .Some(text) {
+            for c in powertoys_conflicts(ours, module, text) {
+                out.push(PowerToysConflict { tool: c.tool.clone(), combo: c.combo, module: c.module.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Puts the conflicts into the bus event channel. False: nothing to wake for.
+pub fn powertoys_report(local_app_data: str, ours: [OwnedCombo], io: BusIo) -> bool needs { PowerToysProbe, std.sys.Fs } {
+    let any = false
+    if (io.stop.with { a => a.load(.SeqCst) }) {
+        return any
+    }
+    for c in powertoys_probe(local_app_data, ours) {
+        any = io.events.try_send(BusEvent.PowerToys { tool: c.tool.clone(), combo: format_combo(c.combo), module: c.module.clone() }) is .Ok(()) || any
+    }
+    any
+}
+
+/// The PowerToys conflict check, run off the input thread once the panel is ready.
+// shortcut: a pool fork may start late when the machine has few slots; a
+// finding is then late or skipped, never blocking.
+pub fn run_powertoys_check(local_app_data: str, ours: [OwnedCombo], io: BusIo) needs { std.sys.Fs, WinToolhelp, UiInbox } {
+    provide { LivePowerToysProbe } {
+        if powertoys_report(local_app_data, ours, io) && io.host != 0u64 {
+            let _ = UiInbox.post_event(io.host, ui.engine.EV_HOTKEY.to_u64(), 0u64, BUS_WAKE_HOTKEY_ID.to_i64(), 0i64)
+        }
+    }
+}

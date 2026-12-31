@@ -1,0 +1,31 @@
+namespace bloodtoys
+
+test "input settings default, parse and keep unknown keys quiet" {
+    let .Ok(d) = input_settings_resolve(.None) else {
+        assert false
+        return
+    }
+    assert !d.game_mode && !d.altgr_hotkeys && !d.handle_injected && d.panic_key && d.excluded.len() == 0u64
+    let .Ok(s) = input_settings_resolve(.Some("[input]\ngame_mode = true\naltgr_hotkeys = true\nforeign_injected = \"handle\"\npanic_key = false\nfuture = 1\n\n[tools.keys]\nenabled = true\nexcluded_apps = [\"game.exe\"]\n")) else {
+        assert false
+        return
+    }
+    assert s.game_mode && s.altgr_hotkeys && s.handle_injected && !s.panic_key
+    let apps = input_excluded_apps(s, "keys")
+    assert apps.len() == 1u64 && apps[0] == "game.exe"
+    assert input_excluded_apps(s, "zones").len() == 0u64
+}
+
+test "wrong input setting types are config errors" {
+    let bad = ["input = 3", "[input]\ngame_mode = \"yes\"", "[input]\nforeign_injected = \"drop\"", "[input]\nforeign_injected = true", "[tools.keys]\nexcluded_apps = \"game.exe\"", "[tools.keys]\nexcluded_apps = [1]", "[tools.keys]\nexcluded_apps = [\"\"]", "[input\n"]
+    for text in bad {
+        assert input_settings_resolve(.Some(text.clone())) is .Err(_)
+    }
+    let many = std.text.with_capacity(1024u64)
+    many.push("[tools.keys]\nexcluded_apps = [")
+    for i in 0u64..65u64 {
+        many.push("\"a.exe\",")
+    }
+    many.push("]")
+    assert input_settings_resolve(.Some(many)) is .Err(_)
+}

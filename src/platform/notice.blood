@@ -27,7 +27,7 @@ pub fn hotkey_failure_notice(status: HotkeyStatus, normal_hidden_start: bool) ->
     match status {
         .Ok => .None,
         .Taken => .Some(.HotkeyTaken),
-        .Unsupported => .Some(.HotkeyUnavailable),
+        .Unsupported | .Reserved => .Some(.HotkeyUnavailable),
     }
 }
 

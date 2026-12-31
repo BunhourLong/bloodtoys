@@ -1,0 +1,116 @@
+namespace bloodtoys
+
+/// Priority classes of subscriptions.
+@derive(Copy, Eq, Show)
+pub enum InputClass {
+    Recorder
+    Safety
+    Remap
+    Hold
+    Hotkey
+    Watcher
+}
+
+/// The fixed priority order, first wins. Registration order never matters.
+pub const INPUT_CLASS_ORDER: [InputClass; 6] = [.Recorder, .Safety, .Remap, .Hold, .Hotkey, .Watcher]
+
+@derive(Copy, Eq, Show)
+pub enum InputEffect {
+    Swallow
+    Observe
+}
+
+/// One tool's interest in keys or buttons. `any_key` ignores `vk` and `mods`.
+@derive(Eq, Show)
+pub struct Subscription {
+    pub tool: str
+    pub id: str = ""
+    pub class: InputClass = .Watcher
+    pub device: u8 = 0u8
+    pub any_key: bool = false
+    pub vk: u32 = 0u32
+    pub mods: u8 = 0u8
+    pub effect: InputEffect = .Observe
+    pub excluded_apps: Vec<str> = []
+    pub allow_altgr: bool = false
+    /// Set by the bus; stays with the subscription while the table is rebuilt.
+    pub key: u32 = 0u32
+}
+
+/// Exact file name, ASCII case ignored.
+pub fn input_app_excluded(excluded: [str], exe: str) -> bool {
+    for name in excluded {
+        if std.text.eq_ignore_ascii_case(name, exe) {
+            return true
+        }
+    }
+    false
+}
+
+/// Compiles the swallow subscriptions that apply to the foreground app into the
+/// callback table, in priority order. Observers are served from raw input.
+priv fn input_compile(subs: [Subscription], fg_exe: str, paused: bool, handle_injected: bool, timing: bool) -> InputTable {
+    let table = InputTable { handle_injected, timing }
+    if paused {
+        return table
+    }
+    for rank in 0u64..6u64 {
+        let class = INPUT_CLASS_ORDER[rank]
+        let i = 0u64
+        while i < subs.len() {
+            let s = subs[i]
+            if s.class == class && s.effect == .Swallow && !input_app_excluded(s.excluded_apps.view_of(), fg_exe) && table.len < INPUT_MAX_SLOTS {
+                table.slots[table.len] = InputSlot { vk: s.vk, sub: s.key, mods: s.mods, device: s.device, any_key: s.any_key, allow_altgr: s.allow_altgr }
+                table.len += 1u64
+            }
+            i += 1u64
+        }
+    }
+    table
+}
+
+/// Observers of one raw event, highest priority first.
+pub fn input_observers(subs: [Subscription], fg_exe: str, device: u8, vk: u32, mods: u8) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for rank in 0u64..6u64 {
+        let class = INPUT_CLASS_ORDER[rank]
+        let i = 0u64
+        while i < subs.len() {
+            let s = subs[i]
+            let key = s.any_key || (s.vk == vk && s.mods == mods)
+            if s.class == class && s.effect == .Observe && s.device == device && key && !input_app_excluded(s.excluded_apps.view_of(), fg_exe) {
+                out.push(i)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Registration outcome of one hotkey.
+@derive(Copy, Eq, Show)
+pub enum HotkeyStatus {
+    Ok
+    Taken
+    Reserved
+    Unsupported
+}
+
+/// Any F12 combination (debugger), Win+L and Ctrl+Alt+Del belong to Windows.
+pub fn hotkey_reserved(c: Combo) -> bool {
+    let vk = combo_vk(c)
+    vk == 0x7Bu32
+        || (vk == 0x4Cu32 && c.win && !c.ctrl && !c.alt && !c.shift)
+        || (vk == 0x2Eu32 && c.ctrl && c.alt && !c.shift && !c.win)
+}
+
+/// A Ctrl+Alt hotkey goes through the hook when a loaded layout types with
+/// AltGr, because `RegisterHotKey` would eat the typed character.
+priv fn hotkey_needs_hook(c: Combo, altgr_layout: bool, altgr_allowed: bool) -> bool {
+    c.ctrl && c.alt && altgr_layout && !altgr_allowed
+}
+
+pub fn combo_input_mods(c: Combo) -> u8 {
+    // The bus modifier bits are the Win32 MOD_* values.
+    combo_mods(c).to_u8()
+}

@@ -42,3 +42,11 @@ test "configured combo labels status lines and reaches the hotkey service" {
         assert Hotkeys.check_registration(c) is .Ok
     }
 }
+
+test "reserved status has its own text, exit code and thread code" {
+    assert status_text_for(default_combo(), .Reserved) == "hotkey Alt+Space: reserved\n"
+    assert status_exit_code(.Reserved) == 6
+    for s in [HotkeyStatus.Ok, .Taken, .Reserved, .Unsupported] {
+        assert status_from_code(status_code(s)) == s
+    }
+}

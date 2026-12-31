@@ -1,0 +1,59 @@
+namespace bloodtoys
+
+test "the probe reads only enabled modules, and only while PowerToys runs" {
+    let .Ok(combo) = parse_combo("Win+Alt+Z") else {
+        assert false
+        return
+    }
+    let ours = [OwnedCombo { tool: "zones", combo }]
+    let hit = "{\"h\":{\"win\":true,\"alt\":true,\"code\":90}}"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("local/Microsoft/PowerToys/FancyZones")?
+        std.sys.Fs.make_dir_all("local/Microsoft/PowerToys/Off")?
+        std.sys.write_text("local/Microsoft/PowerToys/settings.json", "{\"enabled\":{\"FancyZones\":true,\"Off\":false,\"Missing\":true}}")?
+        std.sys.write_text("local/Microsoft/PowerToys/FancyZones/settings.json", hit)?
+        std.sys.write_text("local/Microsoft/PowerToys/Off/settings.json", hit)?
+        provide { FakePowerToysProbe(true) } {
+            let got = powertoys_probe("local", ours)
+            assert got.len() == 1u64 && got[0].module == "FancyZones"
+        }
+        provide { FakePowerToysProbe(false) } {
+            assert powertoys_probe("local", ours).len() == 0u64
+        }
+    }
+}
+
+test "R10: a settings link to a file over the cap is not read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        let root = std.r#test.TempDir.keep(move dir)
+        let big = "$root/big.json"
+        let link = "$root/settings.json"
+        std.sys.write_text(big, "x".repeat(POWERTOYS_MAX_BYTES + 1u64))?
+        provide { std.os.Libc } {
+            std.os.symlink(big, link)?
+        }
+        assert powertoys_read(link) is .None
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "R10: the report sends findings to the bus channel and stops first" {
+    let .Ok(combo) = parse_combo("Win+Alt+Z") else {
+        assert false
+        return
+    }
+    let ours = [OwnedCombo { tool: "zones", combo }]
+    provide { std.sys.MemFs, FakePowerToysProbe(true) } {
+        std.sys.Fs.make_dir_all("local/Microsoft/PowerToys/FancyZones")?
+        std.sys.write_text("local/Microsoft/PowerToys/settings.json", "{\"enabled\":{\"FancyZones\":true}}")?
+        std.sys.write_text("local/Microsoft/PowerToys/FancyZones/settings.json", "{\"h\":{\"win\":true,\"alt\":true,\"code\":90}}")?
+        let io = bus_io_new(0u64)
+        assert powertoys_report("local", ours, io)
+        assert io.events.try_recv() is .Ok(.PowerToys { .. })
+        io.stop.with { a => a.store(true, .SeqCst) }
+        assert !powertoys_report("local", ours, io)
+        assert io.events.try_recv() is .Err(_)
+        bus_io_release(move io)
+    }
+}

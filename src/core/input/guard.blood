@@ -1,0 +1,165 @@
+namespace bloodtoys
+
+// Hook health, injection bookkeeping and the panic key. All pure.
+
+/// Misses before the first immediate reinstall.
+pub const HEALTH_MISS_LIMIT: u64 = 2u64
+/// Minimum event time between later reinstalls.
+pub const HEALTH_RETRY_MS: u32 = 1000u32
+
+@derive(Copy, Eq, Show)
+pub struct HookHealth {
+    pub misses: u64 = 0u64
+    pub retried: bool = false
+    pub last_retry_ms: u32 = 0u32
+    pub total_misses: u64 = 0u64
+    pub reinstalls: u64 = 0u64
+}
+
+/// One physical raw key-down; `seen` is whether the hook saw it. True: reinstall now.
+pub fn health_raw_down(mut h: HookHealth, seen: bool, time_ms: u32) -> bool {
+    if seen {
+        h.misses = 0u64
+        h.retried = false
+        return false
+    }
+    h.misses += 1u64
+    h.total_misses += 1u64
+    if h.misses < HEALTH_MISS_LIMIT {
+        return false
+    }
+    if h.retried && time_ms.wrapping_sub(h.last_retry_ms) < HEALTH_RETRY_MS {
+        return false
+    }
+    h.retried = true
+    h.last_retry_ms = time_ms
+    true
+}
+
+/// One key to inject.
+@derive(Copy, Eq, Show)
+pub struct InjectKey {
+    pub vk: u32
+    pub down: bool
+}
+
+@derive(Eq, Show)
+pub struct InjectHold {
+    pub owner: str
+    pub vk: u32
+}
+
+/// Keys we pressed: `held` not released yet, `unsure` released while Windows
+/// may have refused the input (lock screen, UAC).
+@derive(Eq, Show)
+pub struct InjectLedger {
+    pub held: Vec<InjectHold> = []
+    pub unsure: Vec<u32> = []
+}
+
+priv fn ledger_find(l: InjectLedger, vk: u32) -> Option<u64> {
+    for i in 0u64..l.held.len() {
+        if l.held[i].vk == vk {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Records what `owner` is about to send.
+pub fn ledger_record(mut l: InjectLedger, owner: str, keys: [InjectKey]) {
+    for k in keys {
+        match ledger_find(l, k.vk) {
+            .Some(_) => if !k.down {
+                let vk = k.vk
+                l.held.retain { h => h.vk != vk }
+            },
+            .None => if k.down {
+                l.held.push(InjectHold { owner: owner.clone(), vk: k.vk })
+            },
+        }
+    }
+}
+
+/// Key-ups for everything `owner` holds, or everything with `.None`, newest first.
+/// `blind` keeps them for the stuck-key guard because the send may fail.
+pub fn ledger_release(mut l: InjectLedger, owner: Option<str>, blind: bool) -> Vec<InjectKey> {
+    let out: Vec<InjectKey> = []
+    let i = l.held.len()
+    while i > 0u64 {
+        i -= 1u64
+        let mine = match owner {
+            .Some(o) => l.held[i].owner == o,
+            .None => true,
+        }
+        if mine {
+            let vk = l.held[i].vk
+            out.push(InjectKey { vk, down: false })
+            if blind {
+                l.unsure.push(vk)
+            }
+        }
+    }
+    match owner {
+        .Some(o) => l.held.retain { h => h.owner != o },
+        .None => l.held.truncate(0u64),
+    }
+    out
+}
+
+/// Stuck-key guard: of the keys we injected, release those Windows still reports down.
+pub fn ledger_stuck(mut l: InjectLedger, real_down: [u64; 4]) -> Vec<InjectKey> {
+    let out: Vec<InjectKey> = []
+    for h in l.held {
+        if input_bit(real_down, h.vk) {
+            out.push(InjectKey { vk: h.vk, down: false })
+        }
+    }
+    for vk in l.unsure {
+        if input_bit(real_down, vk) {
+            out.push(InjectKey { vk, down: false })
+        }
+    }
+    l.held.clear()
+    l.unsure.clear()
+    out
+}
+
+pub const PANIC_HOLD_MS: u64 = 3000u64
+
+/// Both Ctrl and both Shift held together.
+@derive(Copy, Eq, Show)
+pub struct PanicTracker {
+    pub held: u8 = 0u8
+    pub deadline_ms: Option<u64> = .None
+}
+
+/// Feeds one physical key; arms the one-shot deadline only while all four are down.
+pub fn panic_key(mut p: PanicTracker, vk: u32, down: bool, now_ms: u64) {
+    let bit: u8 = match vk {
+        0xA0u32 => 1u8,
+        0xA1u32 => 2u8,
+        0xA2u32 => 4u8,
+        0xA3u32 => 8u8,
+        _ => return,
+    }
+    let was = p.held
+    p.held = if down { was | bit } else { was & (15u8 ^ bit) }
+    if p.held != 15u8 {
+        p.deadline_ms = .None
+    } else if was != 15u8 {
+        p.deadline_ms = .Some(now_ms + PANIC_HOLD_MS)
+    }
+}
+
+/// True once, when the four keys have been held long enough.
+pub fn panic_due(mut p: PanicTracker, now_ms: u64) -> bool {
+    match p.deadline_ms {
+        .Some(d) => if now_ms >= d {
+            p.deadline_ms = .None
+            return true
+        },
+        .None => (),
+    }
+    false
+}

@@ -100,8 +100,8 @@ fn panel_scene_usable(mut runner: ui.app.Runner<PanelWin, PanelMsg>) -> bool {
     ok
 }
 
-/// Simulates the hotkey listener thread: waits for a cycle token, stamps the arrival time, and
-/// posts the same `EV_HOTKEY` inbox event `run_hotkey_listener` posts at `WM_HOTKEY`.
+/// Simulates the input thread: waits for a cycle token, stamps the arrival time, and
+/// posts the same `EV_HOTKEY` inbox event `run_input_thread` posts at `WM_HOTKEY`.
 fn bench_hotkey_sender(
     host: u64,
     go: std.sync.Shared<std.sync.Atomic<u64>>,

@@ -1,0 +1,179 @@
+namespace bloodtoys
+
+/// Everything the bus asks Windows for. Used only on the input thread; handles
+/// stay in `Bus`, so layers hold no state.
+pub service InputOs {
+    /// Reserves the fixed page the hook callbacks read. False: install no hook.
+    fn reserve_page() -> bool
+    fn publish_table(table: InputTable)
+    /// Installs (`on`) or removes the low-level hook of one device; returns its handle or 0.
+    fn set_hook(device: u8, old: u64, on: bool, timing: bool) -> u64
+    fn set_window(old: u64, on: bool) -> u64
+    fn set_raw(window: u64, device: u8, on: bool) -> bool
+    fn set_winevent(old: u64, event: u32, pid: u32, on: bool) -> u64
+    fn register(id: u32, mods: u32, vk: u32) -> bool
+    fn worker_start() -> u64
+    /// Queues one batch, sent with one `SendInput`. False: nothing was queued.
+    fn inject(worker: u64, keys: [InjectKey]) -> bool
+    fn inject_flush(worker: u64)
+    fn worker_stop(worker: u64)
+    fn unregister(id: u32)
+    fn take_ring() -> Vec<RingItem>
+    /// The hook state, read and written only on the input thread (where the
+    /// callbacks also run). Needs a reserved page.
+    fn load_state() -> HookState
+    fn store_state(move state: HookState)
+    /// Callback p99 and max in microseconds (diagnostic timing only).
+    fn callback_timing() -> (u64, u64)
+    fn altgr_layout() -> bool
+    fn real_down(vk: u32) -> bool
+    /// False while the secure desktop (lock, UAC) has the input.
+    fn desktop_ours() -> bool
+    fn foreground_exe() -> str
+    fn foreground_pid() -> u32
+    fn fullscreen() -> bool
+}
+
+priv fn input_state_clone(s: HookState) -> HookState {
+    HookState { down: s.down, down_injected: s.down_injected, swallowed: s.swallowed, swallowed_injected: s.swallowed_injected, seen: s.seen, owner: s.owner, down_ms: s.down_ms, altgr_ctrl: s.altgr_ctrl, drops: s.drops }
+}
+
+/// The fake's Windows: scripted answers plus the hook state, table, ring and key
+/// state that the real `input_decide` runs over.
+pub struct FakeInput {
+    pub taken_vk: u32 = 0u32
+    pub page_ok: bool = true
+    pub hooks_ok: bool = true
+    pub window_ok: bool = true
+    pub raw_ok: bool = true
+    pub altgr: bool = false
+    pub secure_desktop: bool = false
+    pub exe: str = ""
+    pub pid: u32 = 1u32
+    pub fullscreen: bool = false
+    pub state: HookState = HookState {}
+    pub table: InputTable = InputTable {}
+    pub kbd_hook: bool = false
+    pub mouse_hook: bool = false
+    pub ring: Vec<RingItem> = []
+    /// What `GetAsyncKeyState` reports.
+    pub real: [u64; 4] = [0u64; 4]
+    /// Every `SetWinEventHook` as `(event, pid)`.
+    pub winevents: Vec<(u32, u32)> = []
+    pub alloc_ok: bool = true
+    /// Batches waiting for the injection worker.
+    pub queued: Vec<Vec<InjectKey>> = []
+}
+
+/// Releases one handle of the fake's world.
+priv fn fake_release(move world: std.sync.Shared<std.sync.Mutex<FakeInput>>) {
+    std.sync.Shared.release_mutex<FakeInput>(move world)
+}
+
+priv fn fake_input(move f: FakeInput) -> std.sync.Shared<std.sync.Mutex<FakeInput>> {
+    std.sync.Shared.new_mutex<FakeInput>(f)
+}
+
+/// One key or button reaching the fake's low-level hook. True: swallowed. Like
+/// Windows, a swallowed key never changes the async key state.
+priv fn fake_event(world: std.sync.Shared<std.sync.Mutex<FakeInput>>, ev: InputEvent) -> bool {
+    std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| {
+        let hooked = if ev.device == INPUT_DEV_KEYBOARD { w.kbd_hook } else { w.mouse_hook }
+        let swallow = false
+        if hooked {
+            let d = input_decide(mut w.state, w.table, ev, INPUT_RING_LEN - w.ring.len())
+            if d.queue {
+                w.ring.push(d.item)
+            }
+            swallow = d.swallow
+        }
+        if !swallow {
+            input_bit_put(mut w.real, input_normalize_vk(ev.vk, ev.scan, ev.extended), ev.down)
+        }
+        swallow
+    })
+}
+
+pub layer FakeInputOs(move world: std.sync.Shared<std.sync.Mutex<FakeInput>>): InputOs {
+    defer fake_release(move world)
+    fn reserve_page() -> bool { std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| w.page_ok) }
+    fn publish_table(table: InputTable) {
+        std.sync.Shared.with_mutex<FakeInput, ()>(world, |mut w: FakeInput| { w.table = InputTable { len: table.len, handle_injected: table.handle_injected, timing: table.timing, slots: table.slots } })
+    }
+    fn set_hook(device: u8, old: u64, on: bool, timing: bool) -> u64 {
+        let _ = old
+        let _ = timing
+        std.sync.Shared.with_mutex<FakeInput, u64>(world, |mut w: FakeInput| {
+            let got = on && w.hooks_ok
+            if device == INPUT_DEV_KEYBOARD { w.kbd_hook = got } else { w.mouse_hook = got }
+            if got { 100u64 + device.to_u64() } else { 0u64 }
+        })
+    }
+    fn set_window(old: u64, on: bool) -> u64 {
+        let _ = old
+        std.sync.Shared.with_mutex<FakeInput, u64>(world, |mut w: FakeInput| if on && w.window_ok { 200u64 } else { 0u64 })
+    }
+    fn set_raw(window: u64, device: u8, on: bool) -> bool {
+        let _ = device
+        std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| !on || (window != 0u64 && w.raw_ok))
+    }
+    fn set_winevent(old: u64, event: u32, pid: u32, on: bool) -> u64 {
+        if !on {
+            return 0u64
+        }
+        if old != 0u64 {
+            return old
+        }
+        std.sync.Shared.with_mutex<FakeInput, u64>(world, |mut w: FakeInput| {
+            w.winevents.push((event, pid))
+            event.to_u64()
+        })
+    }
+    fn register(id: u32, mods: u32, vk: u32) -> bool {
+        let _ = id
+        let _ = mods
+        std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| vk != w.taken_vk)
+    }
+    fn unregister(id: u32) { let _ = id }
+    fn worker_start() -> u64 { 1u64 }
+    fn inject(worker: u64, keys: [InjectKey]) -> bool {
+        let _ = worker
+        let batch: Vec<InjectKey> = []
+        for k in keys {
+            batch.push(k)
+        }
+        std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| {
+            if w.alloc_ok {
+                w.queued.push(batch.clone())
+            }
+            w.alloc_ok
+        })
+    }
+    fn inject_flush(worker: u64) {
+        let _ = worker
+        std.sync.Shared.with_mutex<FakeInput, ()>(world, |mut w: FakeInput| {
+            for i in 0u64..w.queued.len() {
+                w.queued[i].retain { k => !k.down }
+            }
+        })
+    }
+    fn worker_stop(worker: u64) { let _ = worker }
+    fn take_ring() -> Vec<RingItem> {
+        std.sync.Shared.with_mutex<FakeInput, Vec<RingItem>>(world, |mut w: FakeInput| {
+            std.mem.take(mut w.ring)
+        })
+    }
+    fn load_state() -> HookState {
+        std.sync.Shared.with_mutex<FakeInput, HookState>(world, |mut w: FakeInput| input_state_clone(w.state))
+    }
+    fn store_state(move state: HookState) {
+        std.sync.Shared.with_mutex<FakeInput, ()>(world, |mut w: FakeInput| { w.state = input_state_clone(state) })
+    }
+    fn callback_timing() -> (u64, u64) { (0u64, 0u64) }
+    fn altgr_layout() -> bool { std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| w.altgr) }
+    fn real_down(vk: u32) -> bool { std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| input_bit(w.real, vk)) }
+    fn desktop_ours() -> bool { std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| !w.secure_desktop) }
+    fn foreground_exe() -> str { std.sync.Shared.with_mutex<FakeInput, str>(world, |mut w: FakeInput| w.exe.clone()) }
+    fn foreground_pid() -> u32 { std.sync.Shared.with_mutex<FakeInput, u32>(world, |mut w: FakeInput| w.pid) }
+    fn fullscreen() -> bool { std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| w.fullscreen) }
+}

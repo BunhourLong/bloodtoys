@@ -50,6 +50,7 @@ pub fn draw_panel(s: PanelState, mut v: ui.View<PanelMsg>) {
     v.key(ui.KeyIn.Hotkey { id: HOTKEY_ID }, ui.Mods {}, PanelMsg.Hotkey)
     v.key(ui.KeyIn.Hotkey { id: SHOW_COMMAND_HOTKEY_ID }, ui.Mods {}, PanelMsg.OpenInitial)
     v.key(ui.KeyIn.Hotkey { id: HOST_PIPE_WAKE_HOTKEY_ID }, ui.Mods {}, PanelMsg.HostWake)
+    v.key(ui.KeyIn.Hotkey { id: BUS_WAKE_HOTKEY_ID }, ui.Mods {}, PanelMsg.HostWake)
     v.end(move root)
 }
 

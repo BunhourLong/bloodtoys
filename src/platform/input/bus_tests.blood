@@ -1,0 +1,751 @@
+namespace bloodtoys
+
+priv fn b_combo(text: str) -> Combo {
+    match parse_combo(text) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            default_combo()
+        }
+    }
+}
+
+priv fn b_key(world: std.sync.Shared<std.sync.Mutex<FakeInput>>, vk: u32, down: bool, time_ms: u32) -> bool {
+    fake_event(world, InputEvent { vk, down, extended: vk == 0xA3u32 || vk == 0xA5u32, time_ms })
+}
+
+priv fn b_bits(vks: [u32]) -> [u64; 4] {
+    let set = [0u64; 4]
+    for vk in vks {
+        input_bit_put(mut set, vk, true)
+    }
+    set
+}
+
+/// Everything queued for the injection worker, in order.
+priv fn b_sent(world: std.sync.Shared<std.sync.Mutex<FakeInput>>) -> Vec<InjectKey> {
+    std.sync.Shared.with_mutex<FakeInput, Vec<InjectKey>>(world, |mut w: FakeInput| {
+        let out: Vec<InjectKey> = []
+        for batch in w.queued {
+            for k in batch {
+                out.push(k)
+            }
+        }
+        w.queued.clear()
+        out
+    })
+}
+
+priv fn b_sub(tool: str, vk: u32) -> Subscription {
+    Subscription { tool: tool.clone(), id: "s", class: .Remap, vk, effect: .Swallow }
+}
+
+priv fn b_nothing_but_hotkeys(bus: Bus) -> bool {
+    !bus.page && bus.window == 0u64 && bus.kbd_hook == 0u64 && bus.mouse_hook == 0u64 && !bus.raw_kbd && !bus.raw_mouse
+        && bus.desktop_event == 0u64 && bus.foreground_event == 0u64 && bus.location_event == 0u64
+}
+
+/// The page stays reserved once a hook was ever on; nothing else is left.
+priv fn b_nothing_but_hotkeys_and_page(bus: Bus) -> bool {
+    bus.window == 0u64 && bus.kbd_hook == 0u64 && bus.mouse_hook == 0u64 && !bus.raw_kbd && !bus.raw_mouse
+        && bus.desktop_event == 0u64 && bus.foreground_event == 0u64 && bus.location_event == 0u64
+}
+
+/// Holds both Ctrl and both Shift for three seconds, then releases them.
+priv fn b_panic(mut bus: Bus, at: u64) needs { InputOs } {
+    let four: [u32; 4] = [0xA2u32, 0xA3u32, 0xA0u32, 0xA1u32]
+    for vk in four {
+        bus_on_raw(mut bus, InputEvent { vk, down: true }, true, at)
+    }
+    bus_tick(mut bus, at + 3000u64)
+    for vk in four {
+        bus_on_raw(mut bus, InputEvent { vk }, true, at + 3100u64)
+    }
+}
+
+test "Launch alone registers one hotkey and installs nothing else" {
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings {})
+        assert bus_set_hotkey(mut bus, "launch", "launch.show", default_combo()) == .Ok
+        assert bus.hotkeys.len() == 1u64 && bus.hotkeys[0].registered
+        assert b_nothing_but_hotkeys(bus)
+        assert bus_deadline(bus) is .None
+        bus_on_hotkey(mut bus, bus.hotkeys[0].reg_id)
+        assert bus.events.len() == 1u64 && bus.events[0] is .Hotkey { .. }
+        bus_stop(mut bus)
+        assert bus.hotkeys.len() == 0u64 && bus.worker == 0u64
+    }
+}
+
+test "hotkeys report ok, taken and reserved, and can be changed and cleared" {
+    provide { FakeInputOs(fake_input(FakeInput { taken_vk: 0x4Au32 })) } {
+        let bus = bus_new(InputSettings {})
+        assert bus_set_hotkey(mut bus, "a", "h", b_combo("Win+Alt+J")) == .Taken
+        assert bus_set_hotkey(mut bus, "a", "h", b_combo("Win+Alt+K")) == .Ok
+        assert bus.hotkeys.len() == 1u64
+        // Another of our tools already holds it.
+        assert bus_set_hotkey(mut bus, "b", "h", b_combo("Win+Alt+K")) == .Taken
+        for text in ["Ctrl+F12", "Win+F12", "Win+L", "Ctrl+Alt+Delete"] {
+            assert bus_set_hotkey(mut bus, "c", "h", b_combo(text)) == .Reserved
+        }
+        // Zones' default is not the lock chord.
+        assert bus_set_hotkey(mut bus, "c", "h", b_combo("Win+Alt+L")) == .Ok
+        bus_clear_hotkey(mut bus, "a", "h")
+        assert bus_set_hotkey(mut bus, "b", "h", b_combo("Win+Alt+K")) == .Ok
+    }
+}
+
+test "hooks and raw input exist only while something needs them" {
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, Subscription { tool: "w", any_key: true })
+        assert bus.kbd_hook == 0u64 && bus.raw_kbd && !bus.raw_mouse && bus.window != 0u64 && !bus.page
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        assert bus.kbd_hook != 0u64 && bus.mouse_hook == 0u64 && bus.page && bus.desktop_event != 0u64
+        bus_command(mut bus, BusCommand.RemoveTool("keys"))
+        assert bus.kbd_hook == 0u64 && bus.raw_kbd
+        bus_command(mut bus, BusCommand.RemoveTool("w"))
+        assert bus.window == 0u64 && !bus.raw_kbd && bus.desktop_event == 0u64
+    }
+}
+
+test "no page or no hook means unavailable, reported once" {
+    provide { FakeInputOs(fake_input(FakeInput { page_ok: false })) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        bus_subscribe(mut bus, b_sub("keys", 0x42u32))
+        assert bus.kbd_hook == 0u64 && bus.unavailable
+        assert bus.events.len() == 1u64 && bus.events[0] is .Unavailable
+    }
+    provide { FakeInputOs(fake_input(FakeInput { hooks_ok: false, altgr: true })) } {
+        let bus = bus_new(InputSettings {})
+        assert bus_set_hotkey(mut bus, "a", "h", b_combo("Ctrl+Alt+K")) == .Unsupported
+    }
+}
+
+test "a Ctrl+Alt hotkey uses the hook only when a layout types with AltGr" {
+    let combo = b_combo("Ctrl+Alt+K")
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings {})
+        assert bus_set_hotkey(mut bus, "a", "h", combo) == .Ok
+        assert bus.hotkeys[0].registered && bus.kbd_hook == 0u64
+    }
+    provide { FakeInputOs(fake_input(FakeInput { altgr: true })) } {
+        let bus = bus_new(InputSettings { altgr_hotkeys: true })
+        assert bus_set_hotkey(mut bus, "a", "h", combo) == .Ok
+        assert bus.hotkeys[0].registered && bus.kbd_hook == 0u64
+    }
+    let world = fake_input(FakeInput { altgr: true })
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        assert bus_set_hotkey(mut bus, "a", "h", combo) == .Ok
+        assert !bus.hotkeys[0].registered && bus.kbd_hook != 0u64 && bus.raw_kbd
+        bus.events.clear()
+        assert !b_key(world, 0xA2u32, true, 0u32) && !b_key(world, 0xA4u32, true, 0u32)
+        assert b_key(world, 0x4Bu32, true, 0u32) && b_key(world, 0x4Bu32, true, 30u32) && b_key(world, 0x4Bu32, false, 60u32)
+        bus_drain(mut bus)
+        // One activation: repeats and the key-up are not presses.
+        assert bus.events.len() == 1u64 && bus.events[0] is .Hotkey { .. }
+    }
+    fake_release(move world)
+    // Windows says another program owns it: the hook must not steal it.
+    provide { FakeInputOs(fake_input(FakeInput { altgr: true, taken_vk: 0x4Bu32 })) } {
+        let bus = bus_new(InputSettings {})
+        assert bus_set_hotkey(mut bus, "a", "h", combo) == .Taken
+        assert bus.kbd_hook == 0u64
+    }
+}
+
+test "injection is ledgered and released on stop, lock, desktop switch and tool failure" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        assert bus_inject(mut bus, "keys", [InjectKey { vk: 0xA2u32, down: true }])
+        assert bus_inject(mut bus, "lock", [InjectKey { vk: 1u32, down: true }])
+        let _ = b_sent(world)
+        bus_command(mut bus, BusCommand.ReleaseOwner("lock"))
+        let one = b_sent(world)
+        assert one.len() == 1u64 && one[0].vk == 1u32 && !one[0].down
+        bus_on_system(mut bus, .Lock)
+        assert b_sent(world).len() == 1u64 && bus.ledger.held.len() == 0u64 && bus.ledger.unsure.len() == 1u64
+        let _ = bus_inject(mut bus, "keys", [InjectKey { vk: 0x5Bu32, down: true }])
+        let _ = b_sent(world)
+        bus_stop(mut bus)
+        let last = b_sent(world)
+        assert last.len() == 1u64 && last[0].vk == 0x5Bu32
+    }
+    fake_release(move world)
+}
+
+test "after unlock only the injected keys still down are released, and hooks reinstall" {
+    let held = fake_input(FakeInput { real: b_bits([0xA2u32]) })
+    provide { FakeInputOs(held.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        let _ = bus_inject(mut bus, "keys", [InjectKey { vk: 0xA2u32, down: true }, InjectKey { vk: 0xA0u32, down: true }])
+        bus_on_system(mut bus, .Lock)
+        let _ = b_sent(held)
+        bus_on_system(mut bus, .Unlock)
+        let ups = b_sent(held)
+        assert ups.len() == 1u64 && ups[0].vk == 0xA2u32
+        assert bus.stats.reinstalls == 1u64 && bus.kbd_hook != 0u64 && bus.ledger.unsure.len() == 0u64
+        bus_on_system(mut bus, .Resume)
+        bus_on_system(mut bus, .SessionConnect)
+        assert bus.stats.reinstalls == 3u64
+    }
+    fake_release(move held)
+    let secure = fake_input(FakeInput { secure_desktop: true })
+    provide { FakeInputOs(secure.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        let _ = bus_inject(mut bus, "keys", [InjectKey { vk: 0xA2u32, down: true }])
+        let _ = b_sent(secure)
+        bus_on_system(mut bus, .DesktopSwitch)
+        // Going to the secure desktop releases blind and does not reinstall yet.
+        assert b_sent(secure).len() == 1u64 && bus.ledger.unsure.len() == 1u64 && bus.stats.reinstalls == 0u64
+    }
+    fake_release(move secure)
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        bus_on_system(mut bus, .DesktopSwitch)
+        assert bus.stats.reinstalls == 1u64
+    }
+}
+
+test "raw keys the hook missed reinstall it; injected and our own do not count" {
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        let down = InputEvent { vk: 0x42u32, down: true, time_ms: 5u32 }
+        bus_on_raw(mut bus, down, false, 5u64)
+        bus_on_raw(mut bus, InputEvent { vk: 0x42u32, down: true, extra: INPUT_OUR_TAG }, true, 5u64)
+        bus_on_raw(mut bus, down, true, 5u64)
+        assert bus.stats.reinstalls == 0u64
+        bus_on_raw(mut bus, down, true, 6u64)
+        assert bus.stats.reinstalls == 1u64 && bus.stats.misses == 2u64
+        assert bus.events[bus.events.len() - 1u64] is .Reinstalled { .. }
+    }
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        for i in 0u64..10u64 {
+            let _ = b_key(world, 0x42u32, true, i.to_u32())
+            bus_on_raw(mut bus, InputEvent { vk: 0x42u32, down: true }, true, i)
+        }
+        assert bus.stats.reinstalls == 0u64
+    }
+    fake_release(move world)
+}
+
+test "watchers see raw events with modifiers, and foreign injection follows the setting" {
+    let watch = Subscription { tool: "w", id: "all", any_key: true }
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, watch.clone())
+        bus_on_raw(mut bus, InputEvent { vk: 0x11u32, down: true }, true, 0u64)
+        bus_on_raw(mut bus, InputEvent { vk: 0x41u32, down: true }, true, 1u64)
+        bus_on_raw(mut bus, InputEvent { vk: 0x42u32, down: true }, false, 2u64)
+        assert bus.events.len() == 2u64
+        let .Key { tool, vk, mods, .. } = bus.events[1] else {
+            assert false
+            return
+        }
+        assert tool == "w" && vk == 0x41u32 && mods == MOD_BIT_CTRL
+    }
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings { handle_injected: true })
+        bus_subscribe(mut bus, watch.clone())
+        bus_on_raw(mut bus, InputEvent { vk: 0x42u32, down: true }, false, 2u64)
+        assert bus.events.len() == 1u64
+    }
+}
+
+test "the panic key pauses every input tool, releases, and the same gesture resumes" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        assert bus_set_hotkey(mut bus, "launch", "launch.show", default_combo()) == .Ok
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        let _ = bus_inject(mut bus, "keys", [InjectKey { vk: 0x5Bu32, down: true }])
+        let four: [u32; 4] = [0xA2u32, 0xA3u32, 0xA0u32, 0xA1u32]
+        for vk in four {
+            bus_on_raw(mut bus, InputEvent { vk, down: true }, true, 0u64)
+        }
+        assert bus_deadline(bus) is .Some(3000u64)
+        bus_tick(mut bus, 2999u64)
+        assert !bus.panicked
+        let _ = b_sent(world)
+        bus_tick(mut bus, 3000u64)
+        assert bus.panicked && bus.kbd_hook == 0u64 && bus.raw_kbd && !bus.hotkeys[0].registered
+        let ups = b_sent(world)
+        assert ups.len() == 1u64 && !ups[0].down
+        assert bus.events[bus.events.len() - 1u64] is .Paused
+        assert !bus_inject(mut bus, "keys", [InjectKey { vk: 0x41u32, down: true }])
+        for vk in four {
+            bus_on_raw(mut bus, InputEvent { vk }, true, 4000u64)
+        }
+        for vk in four {
+            bus_on_raw(mut bus, InputEvent { vk, down: true }, true, 5000u64)
+        }
+        bus_tick(mut bus, 8000u64)
+        assert !bus.panicked && bus.kbd_hook != 0u64 && bus.hotkeys[0].registered
+        assert bus.events[bus.events.len() - 1u64] is .Resumed
+    }
+    fake_release(move world)
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings { panic_key: false })
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        for vk in [0xA2u32, 0xA3u32, 0xA0u32, 0xA1u32] {
+            bus_on_raw(mut bus, InputEvent { vk, down: true }, true, 0u64)
+        }
+        assert bus_deadline(bus) is .None
+    }
+}
+
+test "game mode pauses hotkeys and hooks while a full-screen app is in front" {
+    provide { FakeInputOs(fake_input(FakeInput { fullscreen: true })) } {
+        let bus = bus_new(InputSettings { game_mode: true })
+        let _ = bus_set_hotkey(mut bus, "launch", "launch.show", default_combo())
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        assert !bus.hotkeys[0].registered && bus.kbd_hook == 0u64 && !bus.raw_kbd
+        assert bus.foreground_event != 0u64 && bus.location_event != 0u64
+    }
+    // A swallowed key is still waiting for its key-up: the hook stays for it.
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings { game_mode: true })
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        assert b_key(world, 0x41u32, true, 0u32)
+        std.sync.Shared.with_mutex<FakeInput, ()>(world, |mut w: FakeInput| { w.fullscreen = true })
+        bus_on_system(mut bus, .Foreground)
+        assert bus.kbd_hook != 0u64
+        assert b_key(world, 0x41u32, false, 50u32)
+        bus_drain(mut bus)
+        assert bus.kbd_hook == 0u64
+    }
+    fake_release(move world)
+    // Off by default: nothing watches the foreground.
+    provide { FakeInputOs(fake_input(FakeInput { fullscreen: true })) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        // Foreground changes resync key state (R6); no location hook without game mode.
+        assert bus.kbd_hook != 0u64 && bus.foreground_event != 0u64 && bus.location_event == 0u64
+    }
+}
+
+test "an excluded app in front unregisters that tool's hotkey and rules" {
+    let settings = InputSettings { excluded: [ToolExclusion { tool: "keys", apps: ["game.exe"] }] }
+    provide { FakeInputOs(fake_input(FakeInput { exe: "GAME.exe" })) } {
+        let bus = bus_new(settings)
+        let _ = bus_set_hotkey(mut bus, "keys", "h", b_combo("Win+Alt+K"))
+        let _ = bus_set_hotkey(mut bus, "launch", "launch.show", default_combo())
+        assert !bus.hotkeys[0].registered && bus.hotkeys[1].registered
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        assert bus.compiled.len() == 1u64
+        assert input_compile(bus.compiled.view_of(), bus.fg_exe, false, false, false).len == 0u64
+        assert bus.foreground_event != 0u64 && bus.location_event == 0u64
+    }
+}
+
+test "the soak subscriptions install both hooks and never match" {
+    provide { FakeInputOs(fake_input(FakeInput {})) } {
+        let bus = bus_new(InputSettings {})
+        for s in soak_subscriptions() {
+            bus_subscribe(mut bus, s.clone())
+        }
+        assert bus.kbd_hook != 0u64 && bus.mouse_hook != 0u64 && bus.raw_kbd && bus.raw_mouse
+        let table = input_compile(bus.compiled.view_of(), "", false, false, true)
+        let st = HookState {}
+        assert !input_decide(mut st, table, InputEvent { vk: 0x41u32, down: true }, 256u64).swallow
+    }
+    let report = soak_report_text(BusStats { downs: 2u64, ups: 2u64 }, true)
+    assert report.contains("input hooks: ok\n") && report.contains("keys seen: 4\n") && report.contains("still held: 0\n")
+}
+
+// ---- Repair round 1 --------------------------------------------------------
+
+priv fn b_world_set(world: std.sync.Shared<std.sync.Mutex<FakeInput>>, f: |mut FakeInput| -> ()) {
+    std.sync.Shared.with_mutex<FakeInput, ()>(world, f)
+}
+
+priv fn b_keys(bus: Bus) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in bus.events {
+        if e is .Key { tool, down, repeat, .. } {
+            out.push("$tool $down $repeat")
+        }
+    }
+    out
+}
+
+test "R2: a failed window or raw input registration is unavailable" {
+    provide { FakeInputOs(fake_input(FakeInput { window_ok: false })) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        assert bus.unavailable && bus_stats(bus).unavailable
+    }
+    provide { FakeInputOs(fake_input(FakeInput { raw_ok: false })) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, Subscription { tool: "w", any_key: true })
+        assert bus.unavailable && bus.events.len() == 1u64 && bus.events[0] is .Unavailable
+    }
+}
+
+test "R4: a batch that cannot be queued never enters the ledger" {
+    provide { FakeInputOs(fake_input(FakeInput { alloc_ok: false })) } {
+        let bus = bus_new(InputSettings {})
+        assert !bus_inject(mut bus, "keys", [InjectKey { vk: 0xA2u32, down: true }])
+        assert bus.ledger.held.len() == 0u64
+    }
+}
+
+test "R4: the panic flush removes queued downs and keeps queued ups" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("keys", 0x41u32))
+        let _ = bus_inject(mut bus, "keys", [InjectKey { vk: 0x42u32, down: true }, InjectKey { vk: 0x42u32, down: false }])
+        for vk in [0xA2u32, 0xA3u32, 0xA0u32, 0xA1u32] {
+            bus_on_raw(mut bus, InputEvent { vk, down: true }, true, 0u64)
+        }
+        bus_tick(mut bus, 3000u64)
+        let sent = b_sent(world)
+        assert sent.len() == 1u64 && sent[0].vk == 0x42u32 && !sent[0].down
+    }
+    fake_release(move world)
+}
+
+test "R5: the key-up reaches the tool that got the key-down, or nobody" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("z", 0x42u32))
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert b_key(world, 0x41u32, true, 0u32)
+        bus_drain(mut bus)
+        // The table is compiled again and every index moves.
+        bus_remove_tool(mut bus, "z")
+        bus_subscribe(mut bus, Subscription { tool: "new", id: "n", class: .Safety, vk: 0x41u32, effect: .Swallow })
+        assert b_key(world, 0x41u32, false, 40u32)
+        bus_drain(mut bus)
+        let keys = b_keys(bus)
+        assert keys.len() == 2u64 && keys[0] == "a true false" && keys[1] == "a false false"
+        // Tool gone between down and up: swallowed, delivered to nobody.
+        bus.events.clear()
+        assert b_key(world, 0x41u32, true, 100u32)
+        bus_drain(mut bus)
+        bus.events.clear()
+        bus_remove_tool(mut bus, "new")
+        bus_subscribe(mut bus, b_sub("other", 0x41u32))
+        assert b_key(world, 0x41u32, false, 140u32)
+        bus_drain(mut bus)
+        assert b_keys(bus).len() == 0u64
+    }
+    fake_release(move world)
+}
+
+test "R6: a modifier already held counts from the moment the hook is installed" {
+    let world = fake_input(FakeInput { real: b_bits([0xA2u32]) })
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, Subscription { tool: "k", class: .Remap, vk: 0x4Bu32, mods: MOD_BIT_CTRL, effect: .Swallow })
+        assert b_key(world, 0x4Bu32, true, 0u32)
+    }
+    fake_release(move world)
+}
+
+test "R6: a swallowed key held over a reinstall keeps its key-up swallowed" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert b_key(world, 0x41u32, true, 0u32)
+        for t in 0u64..2u64 {
+            bus_on_raw(mut bus, InputEvent { vk: 0x42u32, down: true, time_ms: 5u32 }, true, t)
+        }
+        assert bus.stats.reinstalls == 1u64
+        assert b_key(world, 0x41u32, false, 40u32)
+    }
+    fake_release(move world)
+}
+
+test "R6: after a lost key-up and a foreground change the next press is normal" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        // A passed key loses its key-up: the hook never sees it.
+        assert !b_key(world, 0x4Bu32, true, 0u32)
+        b_world_set(world, { mut w: FakeInput => input_bit_put(mut w.real, 0x4Bu32, false) })
+        bus_subscribe(mut bus, b_sub("k", 0x4Bu32))
+        bus_on_system(mut bus, .Foreground)
+        assert b_key(world, 0x4Bu32, true, 5000u32)
+        assert b_key(world, 0x4Bu32, false, 5040u32)
+        // A swallowed one too: the next press is a new press, not a repeat.
+        assert b_key(world, 0x41u32, true, 6000u32)
+        bus_drain(mut bus)
+        bus.events.clear()
+        bus_on_system(mut bus, .Foreground)
+        assert b_key(world, 0x41u32, true, 9000u32)
+        bus_drain(mut bus)
+        assert b_keys(bus).len() == 1u64 && b_keys(bus)[0] == "a true false"
+    }
+    fake_release(move world)
+}
+
+test "R7: a late raw key-up does not forget a key that is down again" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert !b_key(world, 0xA2u32, true, 0u32)
+        // Raw input delivers the previous press's key-up only now.
+        bus_on_raw(mut bus, InputEvent { vk: 0xA2u32 }, true, 1u64)
+        let down = std.sync.Shared.with_mutex<FakeInput, bool>(world, |mut w: FakeInput| input_bit(w.state.down, 0xA2u32))
+        assert down
+    }
+    fake_release(move world)
+}
+
+test "R8: the panic key works with a mouse hook only and with swallowed keys" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, Subscription { tool: "m", class: .Hold, device: INPUT_DEV_MOUSE, vk: 1u32, effect: .Swallow })
+        assert bus.raw_kbd
+    }
+    let held = fake_input(FakeInput {})
+    provide { FakeInputOs(held.share()) } {
+        let bus = bus_new(InputSettings {})
+        let four: [u32; 4] = [0xA2u32, 0xA3u32, 0xA0u32, 0xA1u32]
+        for vk in four {
+            bus_subscribe(mut bus, b_sub("keys", vk))
+        }
+        // Exact rules with no other modifier: only the first one matches, so
+        // swallow all four through the ring directly.
+        for vk in four {
+            b_world_set(held, { mut w: FakeInput => w.ring.push(RingItem { vk, down: true }) })
+        }
+        bus_drain(mut bus)
+        assert bus_deadline(bus) is .Some(_)
+        // Raw input reporting them too changes nothing.
+        let deadline = bus_deadline(bus)
+        for vk in four {
+            bus_on_raw(mut bus, InputEvent { vk, down: true }, true, 10u64)
+        }
+        assert bus_deadline(bus) == deadline
+    }
+    fake_release(move world)
+    fake_release(move held)
+}
+
+test "R11: location changes are watched for the foreground process only" {
+    let world = fake_input(FakeInput { pid: 7u32 })
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings { game_mode: true })
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        b_world_set(world, { mut w: FakeInput => w.pid = 9u32 })
+        bus_on_system(mut bus, .Foreground)
+        bus_on_system(mut bus, .Foreground)
+        let pids = std.sync.Shared.with_mutex<FakeInput, Vec<u32>>(world, |mut w: FakeInput| {
+            let out: Vec<u32> = []
+            for (event, pid) in w.winevents {
+                if event == EVENT_OBJECT_LOCATIONCHANGE {
+                    out.push(pid)
+                }
+            }
+            out
+        })
+        assert pids.len() == 2u64 && pids[0] == 7u32 && pids[1] == 9u32
+    }
+    fake_release(move world)
+}
+
+test "R12: the soak counts typed injected keys and what its swallowed key showed" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(soak_settings())
+        for s in soak_subscriptions() {
+            bus_subscribe(mut bus, s.clone())
+        }
+        assert fake_event(world, InputEvent { vk: 0x13u32, down: true })
+        assert fake_event(world, InputEvent { vk: 0x13u32 })
+        b_world_set(world, { mut w: FakeInput =>
+            for i in 0u64..w.ring.len() {
+                w.ring[i].stamp_ns = 1u64
+            }
+        })
+        bus_on_raw(mut bus, InputEvent { vk: 0x41u32, down: true }, false, 0u64)
+        bus_on_raw(mut bus, InputEvent { vk: 0x41u32 }, false, 0u64)
+        bus_on_raw(mut bus, InputEvent { vk: 0x13u32, down: true }, true, 0u64)
+        bus_drain(mut bus)
+        let s = bus_stats(bus)
+        assert s.downs == 2u64 && s.ups == 1u64
+        assert s.delivered == 1u64 && s.max_delivery_us > 0u64 && s.raw_swallowed
+    }
+    fake_release(move world)
+}
+
+test "S1: removing the last rule mid-press keeps the hook until the key-up" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert b_key(world, 0x41u32, true, 0u32)
+        bus_drain(mut bus)
+        bus_remove_tool(mut bus, "a")
+        bus_drain(mut bus)
+        assert bus.kbd_hook != 0u64
+        assert b_key(world, 0x41u32, true, 30u32)
+        assert b_key(world, 0x41u32, false, 60u32)
+        bus_drain(mut bus)
+        assert b_nothing_but_hotkeys_and_page(bus)
+    }
+    fake_release(move world)
+}
+
+test "S1: setting the same hook hotkey again mid-press does not fire it again" {
+    let world = fake_input(FakeInput { altgr: true })
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        let combo = b_combo("Ctrl+Alt+K")
+        assert bus_set_hotkey(mut bus, "a", "h", combo) == .Ok
+        assert !b_key(world, 0xA2u32, true, 0u32)
+        assert !b_key(world, 0xA4u32, true, 0u32)
+        assert b_key(world, 0x4Bu32, true, 10u32)
+        bus_drain(mut bus)
+        bus.events.clear()
+        assert bus_set_hotkey(mut bus, "a", "h", combo) == .Ok
+        assert b_key(world, 0x4Bu32, true, 40u32)
+        assert b_key(world, 0x4Bu32, false, 70u32)
+        bus_drain(mut bus)
+        for e in bus.events {
+            assert !(e is .Hotkey { .. })
+        }
+        assert bus.kbd_hook != 0u64
+    }
+    fake_release(move world)
+}
+
+test "S1: stop and panic mid-press remove the hooks at once" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert b_key(world, 0x41u32, true, 0u32)
+        bus_stop(mut bus)
+        assert b_nothing_but_hotkeys_and_page(bus)
+    }
+    let held = fake_input(FakeInput {})
+    provide { FakeInputOs(held.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert b_key(held, 0x41u32, true, 0u32)
+        b_panic(mut bus, 0u64)
+        assert bus.kbd_hook == 0u64 && bus.mouse_hook == 0u64 && bus.raw_kbd
+    }
+    fake_release(move world)
+    fake_release(move held)
+}
+
+test "S1: replay with one rule removed and added again mid-press stays paired" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        let keys: [u32; 2] = [0x41u32, 0x42u32]
+        // 0 up, 1 the app saw the press, 2 swallowed.
+        let press: [u8; 2] = [0u8; 2]
+        let added = false
+        let mid_press = 0u64
+        let now = 0u32
+        let seed = 0x9E37_79B9_7F4A_7C15u64
+        for step in 0u64..4000u64 {
+            seed ^= seed << 13u32
+            seed ^= seed >> 7u32
+            seed ^= seed << 17u32
+            let kind = seed % 5u64
+            if kind == 0u64 {
+                if press[0] == 2u8 {
+                    mid_press += 1u64
+                }
+                if added { bus_remove_tool(mut bus, "a") } else { bus_subscribe(mut bus, b_sub("a", 0x41u32)) }
+                added = !added
+            } else {
+                let k = (seed >> 8u32) % 2u64
+                let down = press[k] == 0u8 || kind == 1u64
+                now = now.wrapping_add(10u32)
+                let swallowed = b_key(world, keys[k], down, now)
+                if press[k] != 0u8 {
+                    // Repeats and the key-up go where the press went.
+                    assert swallowed == (press[k] == 2u8)
+                }
+                press[k] = if !down { 0u8 } else if swallowed { 2u8 } else { 1u8 }
+                bus_drain(mut bus)
+            }
+        }
+        assert mid_press > 100u64
+    }
+    fake_release(move world)
+}
+
+test "S2: a key already held when a hook installs or reinstalls is not swallowed" {
+    let world = fake_input(FakeInput { real: b_bits([0x41u32]) })
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert !b_key(world, 0x41u32, true, 0u32)
+        // Lost by the state, held on the keyboard: a resync finds it again.
+        b_world_set(world, { mut w: FakeInput => input_bit_put(mut w.state.down, 0x41u32, false) })
+        bus_on_system(mut bus, .Unlock)
+        assert !b_key(world, 0x41u32, true, 30u32)
+        assert !b_key(world, 0x41u32, false, 60u32)
+        assert b_key(world, 0x41u32, true, 90u32)
+    }
+    fake_release(move world)
+}
+
+test "S3: a foreground change keeps the seen marks raw input still needs" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert !b_key(world, 0x42u32, true, 0u32)
+        bus_on_system(mut bus, .Foreground)
+        bus_on_raw(mut bus, InputEvent { vk: 0x42u32, down: true }, true, 1u64)
+        assert bus.stats.misses == 0u64
+    }
+    fake_release(move world)
+}
+
+test "S4: while panicked raw keyboard is on only while something can be resumed" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        b_panic(mut bus, 0u64)
+        assert bus.panicked && bus.raw_kbd
+        bus_remove_tool(mut bus, "a")
+        assert b_nothing_but_hotkeys_and_page(bus)
+        bus_subscribe(mut bus, b_sub("a", 0x41u32))
+        assert bus.panicked && bus.raw_kbd && bus.kbd_hook == 0u64
+        b_panic(mut bus, 10000u64)
+        assert !bus.panicked && bus.kbd_hook != 0u64
+    }
+    fake_release(move world)
+}
+
+test "S5: swapped mouse buttons are not counted as misses" {
+    let world = fake_input(FakeInput {})
+    provide { FakeInputOs(world.share()) } {
+        let bus = bus_new(InputSettings {})
+        bus_subscribe(mut bus, Subscription { tool: "m", class: .Hold, device: INPUT_DEV_MOUSE, vk: 4u32, effect: .Swallow })
+        for (seen, raw) in [(2u32, 1u32), (1u32, 2u32)] {
+            assert !fake_event(world, InputEvent { vk: seen, down: true, device: INPUT_DEV_MOUSE })
+            bus_on_raw(mut bus, InputEvent { vk: raw, down: true, device: INPUT_DEV_MOUSE }, true, 1u64)
+        }
+        assert bus.stats.misses == 0u64
+    }
+    fake_release(move world)
+}

@@ -1,0 +1,66 @@
+namespace bloodtoys
+
+test "two misses reinstall at once, then at most once per second of event time" {
+    let h = HookHealth {}
+    assert !health_raw_down(mut h, false, 10u32)
+    assert health_raw_down(mut h, false, 11u32)
+    assert !health_raw_down(mut h, false, 500u32)
+    assert !health_raw_down(mut h, false, 1010u32)
+    assert health_raw_down(mut h, false, 1011u32)
+    // A key the hook saw clears the alarm.
+    assert !health_raw_down(mut h, true, 1012u32)
+    assert !health_raw_down(mut h, false, 1013u32)
+    assert health_raw_down(mut h, false, 1014u32)
+    assert h.total_misses == 7u64
+}
+
+test "the ledger releases what we pressed, newest first, by owner or all" {
+    let l = InjectLedger {}
+    ledger_record(mut l, "keys", [InjectKey { vk: 0xA2u32, down: true }, InjectKey { vk: 0x41u32, down: true }, InjectKey { vk: 0x41u32, down: false }])
+    ledger_record(mut l, "lock", [InjectKey { vk: 0x01u32, down: true }])
+    ledger_record(mut l, "keys", [InjectKey { vk: 0xA0u32, down: true }])
+    assert l.held.len() == 3u64
+    let ups = ledger_release(mut l, .Some("keys"), false)
+    assert ups.len() == 2u64 && ups[0].vk == 0xA0u32 && ups[1].vk == 0xA2u32 && !ups[0].down
+    let rest = ledger_release(mut l, .None, false)
+    assert rest.len() == 1u64 && rest[0].vk == 1u32
+    assert l.held.len() == 0u64 && l.unsure.len() == 0u64
+}
+
+test "the stuck-key guard releases only injected keys that are really down" {
+    let l = InjectLedger {}
+    ledger_record(mut l, "keys", [InjectKey { vk: 0xA2u32, down: true }, InjectKey { vk: 0xA0u32, down: true }])
+    // Released on the lock screen, where Windows may refuse the input.
+    let _ = ledger_release(mut l, .None, true)
+    ledger_record(mut l, "keys", [InjectKey { vk: 0x42u32, down: true }])
+    let down = [0u64; 4]
+    input_bit_put(mut down, 0xA2u32, true)
+    input_bit_put(mut down, 0x42u32, true)
+    // Down too, but not ours.
+    input_bit_put(mut down, 0x43u32, true)
+    let ups = ledger_stuck(mut l, down)
+    assert ups.len() == 2u64 && ups[0].vk == 0x42u32 && ups[1].vk == 0xA2u32
+    assert l.held.len() == 0u64 && l.unsure.len() == 0u64
+}
+
+test "the panic key needs all four for three seconds, once per hold" {
+    let p = PanicTracker {}
+    panic_key(mut p, 0xA2u32, true, 0u64)
+    panic_key(mut p, 0xA3u32, true, 0u64)
+    panic_key(mut p, 0xA0u32, true, 0u64)
+    assert p.deadline_ms is .None
+    panic_key(mut p, 0xA1u32, true, 100u64)
+    assert p.deadline_ms is .Some(3100u64)
+    // Auto-repeat does not push the deadline away.
+    panic_key(mut p, 0xA1u32, true, 2000u64)
+    assert !panic_due(mut p, 3099u64)
+    assert panic_due(mut p, 3100u64)
+    assert !panic_due(mut p, 9000u64)
+    panic_key(mut p, 0xA1u32, true, 9000u64)
+    assert p.deadline_ms is .None
+    panic_key(mut p, 0xA1u32, false, 9100u64)
+    panic_key(mut p, 0xA1u32, true, 9200u64)
+    assert p.deadline_ms is .Some(12200u64)
+    panic_key(mut p, 0xA0u32, false, 9300u64)
+    assert p.deadline_ms is .None
+}

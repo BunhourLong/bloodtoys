@@ -1,0 +1,108 @@
+namespace bloodtoys
+
+// Unpacking of the Win32 event records into `InputEvent`.
+
+/// `KBDLLHOOKSTRUCT` fields.
+pub fn input_kbd_event(vk: u32, scan: u32, flags: u32, time_ms: u32, extra: u64) -> InputEvent {
+    InputEvent {
+        device: INPUT_DEV_KEYBOARD
+        vk
+        scan
+        extended: (flags & 0x01u32) != 0u32
+        down: (flags & 0x80u32) == 0u32
+        injected: (flags & 0x10u32) != 0u32
+        extra
+        time_ms
+    }
+}
+
+/// `MSLLHOOKSTRUCT` of a button message. `.None` for moves and wheels, which pass.
+pub fn input_mouse_event(message: u64, data: u32, flags: u32, time_ms: u32, extra: u64) -> Option<InputEvent> {
+    let x = if (data >> 16u32) == 2u32 { 0x06u32 } else { 0x05u32 }
+    let (vk, down) = match message {
+        0x201u64 => (0x01u32, true),
+        0x202u64 => (0x01u32, false),
+        0x204u64 => (0x02u32, true),
+        0x205u64 => (0x02u32, false),
+        0x207u64 => (0x04u32, true),
+        0x208u64 => (0x04u32, false),
+        0x20Bu64 => (x, true),
+        0x20Cu64 => (x, false),
+        _ => return .None,
+    }
+    .Some(InputEvent { device: INPUT_DEV_MOUSE, vk, down, injected: (flags & 0x01u32) != 0u32, extra, time_ms })
+}
+
+/// The buttons of one `RAWMOUSE.usButtonFlags`, as `(vk, down)`.
+pub fn input_raw_buttons(flags: u32) -> Vec<(u32, bool)> {
+    let vks: [u32; 5] = [0x01u32, 0x02u32, 0x04u32, 0x05u32, 0x06u32]
+    let out: Vec<(u32, bool)> = []
+    for i in 0u64..5u64 {
+        let shift = (i * 2u64).to_u32()
+        if (flags & (1u32 << shift)) != 0u32 {
+            out.push((vks[i], true))
+        }
+        if (flags & (2u32 << shift)) != 0u32 {
+            out.push((vks[i], false))
+        }
+    }
+    out
+}
+
+/// Raw keyboard record. `.None` for the fake `VKey` 255 of escaped sequences.
+pub fn input_raw_key(make: u32, flags: u32, vkey: u32, time_ms: u32) -> Option<InputEvent> {
+    if vkey == 0u32 || vkey >= 255u32 {
+        return .None
+    }
+    .Some(InputEvent { device: INPUT_DEV_KEYBOARD, vk: vkey, scan: make, extended: (flags & 2u32) != 0u32, down: (flags & 1u32) == 0u32, time_ms })
+}
+
+/// Mouse buttons are injected as mouse input; keys that need `KEYEVENTF_EXTENDEDKEY`.
+pub fn input_key_extended(vk: u32) -> bool {
+    (vk >= 0x21u32 && vk <= 0x28u32) || vk == 0x2Du32 || vk == 0x2Eu32 || vk == 0x5Bu32 || vk == 0x5Cu32 || vk == 0x90u32 || vk == 0xA3u32 || vk == 0xA5u32
+}
+
+/// One `INPUT` record (40 bytes as ten little-endian words) for an injected
+/// key or button. `scan` is `MapVirtualKeyW(vk)` and is unused for buttons.
+pub fn input_record(vk: u32, down: bool, scan: u32) -> [u32; 10] {
+    let r = [0u32; 10]
+    if vk <= 6u32 {
+        // MOUSEINPUT: mouseData @16, dwFlags @20; X buttons name themselves in mouseData.
+        r[4] = if vk == 5u32 { 1u32 } else if vk == 6u32 { 2u32 } else { 0u32 }
+        let base: u32 = if vk == 1u32 { 0x0002u32 } else if vk == 2u32 { 0x0008u32 } else if vk == 4u32 { 0x0020u32 } else { 0x0080u32 }
+        r[5] = if down { base } else { base << 1u32 }
+        // MOUSEINPUT.dwExtraInfo @32.
+        r[8] = (INPUT_OUR_TAG & 0xFFFF_FFFFu64).to_u32()
+        r[9] = (INPUT_OUR_TAG >> 32u32).to_u32()
+    } else {
+        // KEYBDINPUT: wVk and wScan @8, dwFlags @12.
+        r[0] = 1u32
+        r[2] = (vk & 0xFFFFu32) | ((scan & 0xFFFFu32) << 16u32)
+        let flags: u32 = if input_key_extended(vk) { 1u32 } else { 0u32 }
+        r[3] = if down { flags } else { flags | 2u32 }
+        // KEYBDINPUT.dwExtraInfo @24.
+        r[6] = (INPUT_OUR_TAG & 0xFFFF_FFFFu64).to_u32()
+        r[7] = (INPUT_OUR_TAG >> 32u32).to_u32()
+    }
+    r
+}
+
+/// Latency at quantile 99 from 1 µs buckets (the last bucket is "that or more").
+pub fn input_p99_us(buckets: [u32]) -> u64 {
+    let total = 0u64
+    for b in buckets {
+        total += b.to_u64()
+    }
+    if total == 0u64 {
+        return 0u64
+    }
+    let need = (total * 99u64 + 99u64) / 100u64
+    let seen = 0u64
+    for i in 0u64..buckets.len() {
+        seen += buckets[i].to_u64()
+        if seen >= need {
+            return i
+        }
+    }
+    buckets.len()
+}

@@ -1,0 +1,114 @@
+namespace bloodtoys
+
+pub const INPUT_MAX_EXCLUDED: u64 = 64u64
+pub const INPUT_MAX_EXE_BYTES: u64 = 260u64
+
+@derive(Eq, Show)
+pub struct ToolExclusion {
+    pub tool: str
+    pub apps: Vec<str>
+}
+
+/// `[input]` plus each tool's `excluded_apps`.
+@derive(Eq, Show)
+pub struct InputSettings {
+    pub game_mode: bool = false
+    pub altgr_hotkeys: bool = false
+    /// `foreign_injected = "handle"`: treat other programs' injected events as typed.
+    pub handle_injected: bool = false
+    pub panic_key: bool = true
+    pub excluded: Vec<ToolExclusion> = []
+}
+
+pub fn input_excluded_apps(s: InputSettings, tool: str) -> Vec<str> {
+    for e in s.excluded {
+        if e.tool == tool {
+            return e.apps.clone()
+        }
+    }
+    []
+}
+
+priv fn input_error(key: str, reason: str) -> ConfigError {
+    ConfigError { key: key.clone(), reason: reason.clone() }
+}
+
+priv fn input_bool(key: str, value: toml.Value) -> Result<bool, ConfigError> {
+    match value {
+        .Bool { v } => .Ok(v),
+        _ => .Err(input_error("input.$key", "expected boolean")),
+    }
+}
+
+priv fn input_app_list(path: str, value: toml.Value) -> Result<Vec<str>, ConfigError> {
+    let .Array { items } = value else {
+        return .Err(input_error(path, "expected array of file names"))
+    }
+    if items.len() > INPUT_MAX_EXCLUDED {
+        return .Err(input_error(path, "at most 64 names"))
+    }
+    let out: Vec<str> = []
+    for item in items {
+        match item {
+            .Str { v: s } => {
+                if s.len() == 0u64 || s.len() > INPUT_MAX_EXE_BYTES {
+                    return .Err(input_error(path, "each name must be 1-260 bytes"))
+                }
+                out.push(s.clone())
+            }
+            _ => return .Err(input_error(path, "expected array of file names")),
+        }
+    }
+    .Ok(out)
+}
+
+/// Reads the input settings from config `source`; unknown keys are ignored.
+pub fn input_settings_resolve(source: Option<str>) -> Result<InputSettings, ConfigError> {
+    let out = InputSettings {}
+    let text = match source {
+        .Some(t) => t,
+        .None => return .Ok(out),
+    }
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => return .Err(input_error("toml", "line $line, column $col: $msg")),
+    }
+    if doc.get("input") is .Some(section) {
+        let .Table { entries } = section else {
+            return .Err(input_error("input", "expected table"))
+        }
+        for e in entries {
+            if e.key == "game_mode" {
+                out.game_mode = input_bool(e.key, e.value)?
+            } else if e.key == "altgr_hotkeys" {
+                out.altgr_hotkeys = input_bool(e.key, e.value)?
+            } else if e.key == "panic_key" {
+                out.panic_key = input_bool(e.key, e.value)?
+            } else if e.key == "foreign_injected" {
+                let .Str { v } = e.value else {
+                    return .Err(input_error("input.foreign_injected", "expected \"pass\" or \"handle\""))
+                }
+                if v != "pass" && v != "handle" {
+                    return .Err(input_error("input.foreign_injected", "expected \"pass\" or \"handle\""))
+                }
+                out.handle_injected = v == "handle"
+            }
+        }
+    }
+    if doc.get("tools") is .Some(tools) {
+        if tools is .Table { entries } {
+            for t in entries {
+                if t.value is .Table { entries: rows } {
+                    for row in rows {
+                        if row.key == "excluded_apps" {
+                            let apps = input_app_list("tools.${t.key}.excluded_apps", row.value)?
+                            out.excluded.push(ToolExclusion { tool: t.key.clone(), apps })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(out)
+}

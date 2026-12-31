@@ -1,0 +1,32 @@
+namespace bloodtoys
+
+/// The script types with `SendInput`, so the soak counts injected keys as typed.
+pub fn soak_settings() -> InputSettings {
+    InputSettings { handle_injected: true }
+}
+
+/// `--input-soak`: both hooks, one watcher, and one swallowed harmless key
+/// (Pause) that shows the input loop waking and what raw input reports.
+pub fn soak_subscriptions() -> Vec<Subscription> {
+    [
+        Subscription { tool: "soak", id: "kbd", class: .Safety, effect: .Swallow },
+        Subscription { tool: "soak", id: "mouse", class: .Safety, device: INPUT_DEV_MOUSE, effect: .Swallow },
+        Subscription { tool: "soak", id: "watch", class: .Watcher, any_key: true },
+        Subscription { tool: "soak", id: "pause", class: .Safety, vk: 0x13u32, effect: .Swallow },
+    ]
+}
+
+pub fn soak_report_text(s: BusStats, hooks: bool) -> str {
+    let state = if hooks { "ok" } else { "unavailable" }
+    let raw = if s.raw_swallowed { "yes" } else { "no" }
+    "input hooks: $state\nswallowed presses delivered: ${s.delivered}\nlongest delivery us: ${s.max_delivery_us}\nraw input saw a swallowed key: $raw\nkeys seen: ${s.downs + s.ups}\ndowns: ${s.downs}\nups: ${s.ups}\nstill held: ${s.held}\nmisses: ${s.misses}\nreinstalls: ${s.reinstalls}\nring drops: ${s.drops}\ncallback p99 us: ${s.p99_us}\ncallback max us: ${s.max_us}\n"
+}
+
+/// Runs the diagnostic on the calling thread for `seconds`. The report and
+/// whether both hooks were installed.
+pub fn run_input_soak(seconds: u64) -> (str, bool) needs { std.Unsafe, WinInput, WinInputSyms, WinHotkey, WinFullscreen, UiInbox } {
+    let io = bus_io_new(0u64)
+    let stats = run_input_thread(BusSetup { settings: soak_settings(), subs: soak_subscriptions(), timing: true, run_for_ms: .Some(seconds * 1000u64) }, io)
+    bus_io_release(move io)
+    (soak_report_text(stats, !stats.unavailable), !stats.unavailable)
+}

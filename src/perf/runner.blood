@@ -83,7 +83,7 @@ fn bench_skip_source(env: BenchEnvironment, error: str, no_gpu: bool) -> str {
 /// Entry point for every `--bench*` invocation (called from `main`).
 pub fn run_bench_cli(args: [str], entry_ns: u64) -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
-    ui.WindowHost, WinMonitors, WinHotkey, UiInbox, PerfCounters, WinPerf
+    ui.WindowHost, WinMonitors, WinHotkey, UiInbox, PerfCounters, WinPerf, WinInput, WinInputSyms, WinFullscreen, std.Unsafe
 } {
     let opts = match parse_bench_args(args) {
         .Ok(o) => o,

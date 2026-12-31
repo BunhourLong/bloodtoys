@@ -10,6 +10,7 @@ pub enum AppMode {
     HotkeyCheck
     ConfigCheck
     PrintConfig
+    InputSoak
 }
 
 /// Parsed launcher invocation.
@@ -20,6 +21,7 @@ pub struct ParsedApp {
     pub exit_on_hide: bool
     pub report: Option<str> = .None
     pub config_path: Option<str> = .None
+    pub soak_seconds: u64 = 0u64
 }
 
 pub enum AppSelection {
@@ -31,11 +33,12 @@ pub enum AppParseError {
     UnknownFlag(str)
     MissingReportPath
     MissingConfigPath
+    BadSoakSeconds
 }
 
 /// Usage line covering both legacy and app flags (used by app-mode parse errors).
 pub fn app_usage_line() -> str {
-    "usage: BloodToys [--version] [--selftest] [--panel-demo] [--show] [--hotkey-check] [--config-check] [--print-config] [--config FILE] [--report FILE] | BloodToys tool ID COMMAND [--json] | BloodToys --tool ID"
+    "usage: BloodToys [--version] [--selftest] [--panel-demo] [--show] [--hotkey-check] [--config-check] [--print-config] [--input-soak SECONDS] [--config FILE] [--report FILE] | BloodToys tool ID COMMAND [--json] | BloodToys --tool ID"
 }
 
 pub fn parse_error_text(e: AppParseError) -> str {
@@ -43,6 +46,7 @@ pub fn parse_error_text(e: AppParseError) -> str {
         .UnknownFlag(flag) => "unknown flag: $flag",
         .MissingReportPath => "missing value for --report",
         .MissingConfigPath => "missing value for --config",
+        .BadSoakSeconds => "--input-soak needs a whole number of seconds from 1 to 3600",
     }
 }
 
@@ -54,7 +58,7 @@ pub fn parse_app_args(args: [str], windows: bool) -> Result<AppSelection, AppPar
     let has_config = false
     let has_legacy = false
     for a in args {
-        if a == "--panel-demo" || a == "--show" || a == "--hotkey-check" || a == "--config-check" || a == "--print-config" {
+        if a == "--panel-demo" || a == "--show" || a == "--hotkey-check" || a == "--config-check" || a == "--print-config" || a == "--input-soak" {
             has_new = true
         }
         if a == "--config" {
@@ -84,10 +88,27 @@ pub fn parse_app_args(args: [str], windows: bool) -> Result<AppSelection, AppPar
     let mode = AppMode.Run
     let report: Option<str> = .None
     let config_path: Option<str> = .None
+    let soak_seconds = 0u64
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
-        if a == "--panel-demo" {
+        if a == "--input-soak" {
+            if i + 1u64 >= args.len() {
+                return .Err(.BadSoakSeconds)
+            }
+            let seconds: u64 = try {
+                std.text.parse_u64(args[i + 1u64])?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if seconds == 0u64 || seconds > 3600u64 {
+                return .Err(.BadSoakSeconds)
+            }
+            soak_seconds = seconds
+            mode = .InputSoak
+            i += 2u64
+        } else if a == "--panel-demo" {
             mode = .PanelDemo
             i += 1u64
         } else if a == "--show" {
@@ -121,7 +142,7 @@ pub fn parse_app_args(args: [str], windows: bool) -> Result<AppSelection, AppPar
     let start_visible = mode is .PanelDemo || mode is .Show
     let use_hotkey = mode is .Show || mode is .Run
     let exit_on_hide = mode is .PanelDemo
-    .Ok(.Run(ParsedApp { mode: mode, start_visible: start_visible, use_hotkey: use_hotkey, exit_on_hide: exit_on_hide, report: report, config_path: config_path }))
+    .Ok(.Run(ParsedApp { mode: mode, start_visible: start_visible, use_hotkey: use_hotkey, exit_on_hide: exit_on_hide, report: report, config_path: config_path, soak_seconds: soak_seconds }))
 }
 
 /// Removes `--config FILE` pairs from legacy arguments (version/selftest don't read config).
@@ -169,10 +190,11 @@ fn emit_text(text: str, report: Option<str>) -> u8 needs { std.sys.Stdio, std.sy
 }
 
 /// `--hotkey-check`: tries to register the configured hotkey, prints
-/// `hotkey <COMBO>: ok|taken|unsupported` to stdout and `--report FILE`,
-/// exits 0 / 3 / 4.
+/// `hotkey <COMBO>: ok|taken|unsupported|reserved` to stdout and
+/// `--report FILE`, exits 0 / 3 / 4 / 6.
 pub fn run_hotkey_check_with(combo: Combo, report: Option<str>) -> u8 needs { Hotkeys, std.sys.Stdio, std.sys.Fs } {
-    let st = Hotkeys.check_registration(combo)
+    // Windows owns these; asking to register them would say nothing useful.
+    let st: HotkeyStatus = if hotkey_reserved(combo) { .Reserved } else { Hotkeys.check_registration(combo) }
     let code = emit_text(status_text_for(combo, st), report)
     if code != 0u8 {
         return code
@@ -186,6 +208,10 @@ pub fn run_config_check(path: str, report: Option<str>) -> u8 needs { FsAtomic, 
     let load = config_load_file(path)
     let exit_code = config_check_exit_code(load)
     let text = "${config_check_line(load, path)}\n"
+    if exit_code == 0u8 && input_settings_resolve(load.config.source) is .Err(e) {
+        exit_code = 1u8
+        text = "config: invalid ($path): ${config_error_text(e)}\n"
+    }
     let code = emit_text(text, report)
     if code != 0u8 {
         return code
@@ -209,7 +235,7 @@ pub fn run_print_config(path: str, report: Option<str>) -> u8 needs { FsAtomic, 
 
 /// Entry point for all CLI invocations (called by `main`).
 priv fn run_launch_from_config(path: str, load: ConfigLoad, p: ParsedApp) -> u8 needs {
-    std.sys.Env, std.sys.Fs, FsAtomic, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Notice, ToolPipe, ToolProcess, WinPipeApi, WinChildApi, RestoreJournal, RestoreUndo, ResidentTools, ToastOverlay, FullscreenProbe, Memory, CHeap
+    std.sys.Env, std.sys.Fs, FsAtomic, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, WinInput, WinInputSyms, WinFullscreen, WinToolhelp, std.Unsafe, Notice, ToolPipe, ToolProcess, WinPipeApi, WinChildApi, RestoreJournal, RestoreUndo, ResidentTools, ToastOverlay, FullscreenProbe, Memory, CHeap
 } {
     let entries = tool_registry()
     let configs = match tools_config_resolve(entries.view_of(), load.config.source, .Some(load.config.hotkey)) {
@@ -228,11 +254,11 @@ priv fn run_launch_from_config(path: str, load: ConfigLoad, p: ParsedApp) -> u8 
             }
         }
     }
-    run_launch_tool(entries, configs, p)
+    run_launch_tool(entries, configs, input_settings_or_default(load.config.source), p)
 }
 
 pub fn run_app(args: [str]) -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, Hotkeys, Notice, FsAtomic, ToolPipe, ToolProcess, WinPipeApi, WinChildApi, RestoreJournal, RestoreUndo, ResidentTools, ToastOverlay, FullscreenProbe, Memory, CHeap
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, WinMonitors, WinHotkey, UiInbox, WinInput, WinInputSyms, WinFullscreen, WinToolhelp, std.Unsafe, Hotkeys, Notice, FsAtomic, ToolPipe, ToolProcess, WinPipeApi, WinChildApi, RestoreJournal, RestoreUndo, ResidentTools, ToastOverlay, FullscreenProbe, Memory, CHeap
 } {
     if args.len() > 0u64 {
         if args[0] == "tool" {
@@ -287,6 +313,11 @@ pub fn run_app(args: [str]) -> u8 needs {
             .PrintConfig => {
                 let path = default_config_path(p.config_path)
                 run_print_config(path, p.report)
+            }
+            .InputSoak => {
+                let (text, hooks) = run_input_soak(p.soak_seconds)
+                let code = emit_text(text, p.report)
+                if code != 0u8 { code } else if hooks { 0u8 } else { 1u8 }
             }
             .PanelDemo => {
                 let path = default_config_path(p.config_path)
