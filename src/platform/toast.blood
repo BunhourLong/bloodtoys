@@ -78,7 +78,7 @@ shareable extern service WinFullscreen {
     @target(os = "windows")
     fn GetWindowRect(hwnd: u64, mut rect: WinToastRect) -> i32 = "GetWindowRect"
     @target(os = "windows")
-    fn GetClassNameW(hwnd: u64, mut buf: [u16], max: i32) -> i32 = "GetClassNameW"
+    fn GetClassNameW(hwnd: u64, @ptr mut buf: [u16], max: i32) -> i32 = "GetClassNameW"
     @target(os = "windows")
     fn MonitorFromWindow(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
     @target(os = "windows")

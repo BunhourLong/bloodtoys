@@ -1,0 +1,87 @@
+namespace bloodtoys
+
+/// Names of Windows extern functions that take a slice without `@ptr`: the
+/// slice then arrives as pointer and length, one argument too many.
+priv fn ffi_slice_without_ptr(source: str) -> Vec<str> {
+    let bad: Vec<str> = []
+    let windows = false
+    let decl = ""
+    for line in source.split("\n") {
+        let t = line.trim()
+        if t.starts_with("@target(os = \"windows\")") {
+            windows = true
+        } else if windows && (t.starts_with("fn ") || decl.len() > 0u64) {
+            decl = "$decl $t"
+            if decl.contains("= \"") {
+                if ffi_has_bare_slice(decl) {
+                    bad.push("${decl.trim()}")
+                }
+                decl = ""
+                windows = false
+            } else if decl.contains("{") {
+                // A function with a body is not an extern declaration.
+                decl = ""
+                windows = false
+            }
+        } else if !t.starts_with("@") && !t.starts_with("//") && t.len() > 0u64 {
+            windows = false
+        }
+    }
+    bad
+}
+
+priv fn ffi_has_bare_slice(decl: str) -> bool {
+    let parts: Vec<str> = []
+    for p in decl.split(": [") {
+        parts.push("$p")
+    }
+    // Every `name: [` that is not a fixed array `[T; N]` needs `@ptr` before its name.
+    for i in 1u64..parts.len() {
+        let mut_name = parts[i - 1u64]
+        let fixed = false
+        for c in parts[i].split("]") {
+            fixed = c.contains(";")
+            break
+        }
+        let last = ""
+        for piece in mut_name.split(",") {
+            last = "$piece"
+        }
+        if !fixed && !last.contains("@ptr") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ffi_scan(dir: str, mut bad: Vec<str>, mut files: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = "$dir/${e.name}"
+        if std.sys.Fs.stat(path)?.kind is .Dir {
+            ffi_scan(path, mut bad, mut files)?
+        } else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") {
+            files += 1u64
+            for d in ffi_slice_without_ptr(std.sys.Fs.read_text(path)?) {
+                bad.push("$path: $d")
+            }
+        }
+    }
+}
+
+test "the signature scan finds a slice without @ptr" {
+    let source = "    @target(os = \"windows\")\n    fn A(x: u32, class: [u16]) -> u64 = \"A\"\n    @target(os = \"windows\")\n    fn B(@ptr mut b: [u16], n: i32) -> i32 = \"B\"\n    @target(os = \"windows\")\n    fn C(\n        h: u64,\n        mut list: [u64],\n    ) -> i32 = \"C\"\n"
+    assert ffi_slice_without_ptr(source).len() == 2u64
+}
+
+test "no Windows extern function takes a slice without @ptr" {
+    let bad: Vec<str> = []
+    let files = 0u64
+    provide { std.sys.Host } {
+        ffi_scan("src", mut bad, mut files)?
+    }
+    for b in bad {
+        dbg("$b")
+    }
+    assert files > 50u64
+    assert bad.len() == 0u64
+}
